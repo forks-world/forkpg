@@ -2482,7 +2482,7 @@ test_prioritized_control_retirement(int with_seed)
 }
 
 static void
-test_many_control_layers_release_wal(int pinned, int generic_provider)
+test_control_layer_backlog(int pinned, int generic_provider, uint32_t versions, int benchmark)
 {
 	char store[TEST_STORE_PATH_MAX] = "pagestore-wal-many-control-XXXXXX";
 	uint64_t floor;
@@ -2498,14 +2498,14 @@ test_many_control_layers_release_wal(int pinned, int generic_provider)
 		  "create a retained old control checkpoint");
 	check(write_control_fence(WAL_TOTAL, WAL_SEGMENT / 2),
 		  "write the old checkpoint admission fence");
-	for (uint32_t i = 1; i < 70; i++)
+	for (uint32_t i = 1; i < versions; i++)
 		check(write_control(0, WAL_TOTAL + (uint64_t) i * 8192,
 							WAL_TOTAL + (uint64_t) (i - 1) * 8192) &&
 			  write_control_fence(WAL_TOTAL + (uint64_t) i * 8192,
 							WAL_TOTAL + (uint64_t) (i - 1) * 8192),
 			  "add a later control checkpoint in its own layer");
-	check(append_wal_bytes(0, WAL_TOTAL, 70 * 8192) &&
-		  wal_index_progress(0, WAL_TOTAL, WAL_TOTAL + 70 * 8192),
+	check(append_wal_bytes(0, WAL_TOTAL, versions * 8192) &&
+		  wal_index_progress(0, WAL_TOTAL, WAL_TOTAL + versions * 8192),
 		  "ship and index WAL beyond the later checkpoint versions");
 	close_store();
 	check(ps_core_open(store) == 0, "reopen more than 64 control layers");
@@ -2521,7 +2521,7 @@ test_many_control_layers_release_wal(int pinned, int generic_provider)
 						  WAL_TOTAL),
 			  "pin the view that still needs the oldest control checkpoint");
 	check(ps_test_control_note_plan(0, &oldest, &total, &kept, &oldest_kept) == 0 &&
-		  oldest == WAL_TOTAL && total == 70 && oldest_kept == pinned,
+		  oldest == WAL_TOTAL && total == versions && oldest_kept == pinned,
 		  "global control-chain proof drops the old note only without its pin");
 	fprintf(stderr, "BENCH global_note_plan total=%u kept=%u oldest_kept=%d\n",
 			total, kept, oldest_kept);
@@ -2533,14 +2533,34 @@ test_many_control_layers_release_wal(int pinned, int generic_provider)
 	 * before the controller's five-second legacy-budget backoff expires. */
 	{
 		struct timespec start, now;
+		unsigned int initial_segments = segment_count(store, 0);
 
 		clock_gettime(CLOCK_MONOTONIC, &start);
 		do
 		{
 			(void) ps_core_maintenance();
-			usleep(10000);
+			if (benchmark && segment_count(store, 0) < 3)
+				break;
+			if (!benchmark)
+				usleep(10000);
 			clock_gettime(CLOCK_MONOTONIC, &now);
-		} while (now.tv_sec - start.tv_sec < 12);
+		} while (now.tv_sec - start.tv_sec < (benchmark ? 120 : 12));
+		if (benchmark)
+		{
+			double seconds;
+			uint64_t reclaimed;
+
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			seconds = (double) (now.tv_sec - start.tv_sec) +
+				(double) (now.tv_nsec - start.tv_nsec) / 1e9;
+			reclaimed = (uint64_t) (initial_segments - segment_count(store, 0)) *
+				WAL_SEGMENT;
+			check(reclaimed > 0 && segment_count(store, 0) < 3,
+				  "benchmark physically reclaims the old control-dependent WAL");
+			fprintf(stderr, "WAL_RECLAIM versions=%u bytes=%llu seconds=%.6f bytes_per_second=%.3f\n",
+					versions, (unsigned long long) reclaimed, seconds,
+					seconds > 0 ? (double) reclaimed / seconds : 0);
+		}
 	}
 	fprintf(stderr, "BENCH compactions=%llu bounded=%llu pruned=%llu legacy_rejections=%llu due=%d\n",
 			(unsigned long long) ps_test_compaction_count(),
@@ -2581,6 +2601,13 @@ test_many_control_layers_release_wal(int pinned, int generic_provider)
 			  "restart preserves the advanced control floor and WAL reclamation");
 	close_store();
 	remove_tree(store);
+}
+
+
+static void
+test_many_control_layers_release_wal(int pinned, int generic_provider)
+{
+	test_control_layer_backlog(pinned, generic_provider, 70, 0);
 }
 
 static void
@@ -3643,6 +3670,7 @@ test_concurrent_admission(void)
 	pthread_t maintenance;
 	pthread_t pin;
 	unsigned int before;
+	unsigned int evaluations = 0;
 
 	configure_core();
 	memset(&gate, 0, sizeof(gate));
@@ -3652,6 +3680,7 @@ test_concurrent_admission(void)
 		  "construct concurrent-admission fixture");
 	before = segment_count(store, 0);
 	ps_test_set_admission_write_lock_hook(gate_admission_write, &gate);
+	ps_test_set_wal_reclaim_before_floor_hook(count_eval, &evaluations);
 	check(pthread_create(&maintenance, NULL, maintenance_thread, NULL) == 0,
 		  "start maintenance under admission gate");
 	pthread_mutex_lock(&gate.mutex);
@@ -3671,6 +3700,9 @@ test_concurrent_admission(void)
 	pthread_join(pin, NULL);
 	check(gate.pin_done && segment_count(store, 0) == before,
 		  "queued admission mutation interrupts reclaim before its cutover");
+	check(evaluations == 0,
+		  "queued mutation skips the already invalid WAL retention scan");
+	ps_test_set_wal_reclaim_before_floor_hook(NULL, NULL);
 	ps_test_set_admission_write_lock_hook(NULL, NULL);
 	ps_test_wal_reclaim_proof_changed();
 	usleep(30000);
@@ -4667,6 +4699,12 @@ main(int argc, char **argv)
 	if (argc == 2 && strcmp(argv[1], "--blocked-wal-floor") == 0)
 	{
 		test_blocked_wal_floor_yields_to_maintenance();
+		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
+		return failed != 0;
+	}
+	if (argc == 2 && strcmp(argv[1], "--control-reclaim-bench") == 0)
+	{
+		test_control_layer_backlog(0, 0, 1024, 1);
 		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
 		return failed != 0;
 	}
