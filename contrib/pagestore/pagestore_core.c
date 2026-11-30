@@ -17929,6 +17929,15 @@ wal_segment_reclaim_one(void)
 	if (admission_waiting_writers != 0)
 		__atomic_fetch_add(&admission_mutation_epoch, 1, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&admission_turnstile);
+	/* A queued mutation already invalidated this attempt. Release the gate
+	 * before traversing indexes and control layers: the final cutover would
+	 * reject the same epoch, so that proof I/O cannot reclaim anything. */
+	if (__atomic_load_n(&admission_mutation_epoch, __ATOMIC_ACQUIRE) !=
+		wal_reclaim_admission_epoch)
+	{
+		ps_admission_write_unlock();
+		return 0;
+	}
 	for (uint32_t pass = 0; pass < MAX_TIMELINES; pass++)
 	{
 		uint32_t tl = (wal_reclaim_cursor + pass) % MAX_TIMELINES;
@@ -24056,7 +24065,18 @@ control_note_layers_open(uint32_t timeline, const PsKey *key, ControlNoteLayers 
 	memset(index, 0, sizeof(*index));
 	range.start_key = range.end_key = *key;
 	range.start_block = range.end_block = PS_CONTROL_NOTE_BLOCK;
-	index->items = calloc(ps_layer_map.nlayers ? ps_layer_map.nlayers : 1,
+	/* Count only the control-note candidates. Most layers hold relation
+	 * pages and must not inflate this per-scan descriptor allocation. */
+	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+	{
+		PsLayerDesc *d = &ps_layer_map.layers[i];
+
+		if (d->kind == PS_LAYER_IMAGE && d->timeline == timeline &&
+			layer_matches_read_shard(d, shard) && !d->deleting &&
+			!ps_image_layer_ranges_disjoint(d, &range))
+			index->count++;
+	}
+	index->items = calloc(index->count ? index->count : 1,
 						 sizeof(*index->items));
 	index->scratch = malloc(page_size);
 	if (!index->items || !index->scratch)
@@ -24066,6 +24086,7 @@ control_note_layers_open(uint32_t timeline, const PsKey *key, ControlNoteLayers 
 		memset(index, 0, sizeof(*index));
 		return -1;
 	}
+	index->count = 0;
 	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
 	{
 		PsLayerDesc *d = &ps_layer_map.layers[i];
@@ -24103,28 +24124,31 @@ control_note_layers_read(ControlNoteLayers *index, const PsKey *key,
 	}
 	while (lo > 0 && index->items[lo - 1].prefix_end >= v->lsn)
 	{
-		PsLayerDesc d = index->items[--lo].desc;
+		PsLayerDesc *d = &index->items[--lo].desc;
 		uint64_t lsn, seq;
-		bool was_verified = d.data_verified;
+		/* Keep verification on this scan's descriptor. Its map lock or
+		 * cache-reader pin keeps the immutable local copy stable even if
+		 * the global verification cache evicts it. */
+		bool was_verified = d->data_verified;
 		int rc;
 
-		if (d.lsn_end < v->lsn)
+		if (d->lsn_end < v->lsn)
 			continue;
-		if (!was_verified && layer_verified_lookup(&d, 0))
-			d.data_verified = true;
-		rc = ps_image_layer_lookup_exact(&d, key, PS_CONTROL_NOTE_BLOCK,
+		if (!was_verified && layer_verified_lookup(d, 0))
+			d->data_verified = true;
+		rc = ps_image_layer_lookup_exact(d, key, PS_CONTROL_NOTE_BLOCK,
 			v->lsn, v->admission_seq, index->scratch, page_size, &lsn, &seq);
-		if (!was_verified && d.data_verified)
-			layer_verified_park(&d);
+		if (!was_verified && d->data_verified)
+			layer_verified_park(d);
 		if (rc < 0)
 			return -1;
 		if (rc == 1 && (!found || seq > best_seq ||
-			(seq == best_seq && d.layer_id > best_layer)))
+			(seq == best_seq && d->layer_id > best_layer)))
 		{
 			if (lsn != v->lsn)
 				continue;
 			best_seq = seq;
-			best_layer = d.layer_id;
+			best_layer = d->layer_id;
 			memcpy(out, index->scratch, page_size);
 			found = 1;
 		}
@@ -24196,10 +24220,9 @@ control_note_redo_cached(uint32_t timeline, const PsKey *key, const PageEnt *not
  * the shard write lock.
  */
 static int
-control_chain_plan(uint32_t timeline, const PsKey *key, uint32_t block,
-				   uint64_t floor, const PsHistoryFence *fences,
-				   uint32_t nfences, PsControlChainPlan *plan,
-				   const ControlRedoPrefetch *prefetch, PsControlRetirementStatus *blocker)
+control_chain_select(uint32_t timeline, const PsKey *key, uint32_t block,
+					 uint64_t floor, const PsHistoryFence *fences,
+					 uint32_t nfences, PsControlChainPlan *plan)
 {
 	PageEnt    *e = page_find(timeline, key, block);
 	unsigned char *keep;
@@ -24267,6 +24290,21 @@ control_chain_plan(uint32_t timeline, const PsKey *key, uint32_t block,
 		if (keep[i])
 			plan->kept[plan->nkept++] = plan->chain[i];
 	free(keep);
+	return 0;
+}
+
+static int
+control_chain_plan(uint32_t timeline, const PsKey *key, uint32_t block,
+				   uint64_t floor, const PsHistoryFence *fences,
+				   uint32_t nfences, PsControlChainPlan *plan,
+				   const ControlRedoPrefetch *prefetch, PsControlRetirementStatus *blocker)
+{
+	PageEnt *e = page_find(timeline, key, block);
+
+	if (control_chain_select(timeline, key, block, floor, fences, nfences, plan) != 0)
+		return -1;
+	if (plan->nchain == 0)
+		return 0;
 	/*
 	 * A checkpoint-completing control write publishes two restorable images:
 	 * one at the update LSN the plan judges, and an exact-redo twin at the
@@ -24921,7 +24959,7 @@ control_pair_candidates(uint32_t timeline, const PsKey *key,
 			PageVer *v = &entry->vers[i];
 			PsPruneVersion version = {v->lsn, v->admission_seq};
 
-			if (blocker && v->lsn != blocker->note_lsn)
+			if (blocker && v->lsn < blocker->note_lsn)
 				continue;
 			all[used].identity.key = *key;
 			all[used].identity.block = block;
@@ -24945,9 +24983,11 @@ control_pair_candidates(uint32_t timeline, const PsKey *key,
 			keep |= all[end].keep;
 			end++;
 		}
-		if (blocker && blocks != (1u << PS_CONTROL_PAIRED_BLOCKS) - 1)
+		if (blocker && all[first].identity.lsn == blocker->note_lsn &&
+			blocks != (1u << PS_CONTROL_PAIRED_BLOCKS) - 1)
 			blocker->reason = PS_CONTROL_RETIRE_INCOMPLETE;
-		else if (blocker && keep && blocker->reason == PS_CONTROL_RETIRE_DEFERRED)
+		else if (blocker && all[first].identity.lsn == blocker->note_lsn &&
+				 keep && blocker->reason == PS_CONTROL_RETIRE_DEFERRED)
 			blocker->reason = PS_CONTROL_RETIRE_CHECKPOINT;
 		if (!keep && blocks == (1u << PS_CONTROL_PAIRED_BLOCKS) - 1)
 			for (uint32_t i = first; i < end; i++)
@@ -24955,6 +24995,10 @@ control_pair_candidates(uint32_t timeline, const PsKey *key,
 					eligible[count++] = all[i].identity;
 		first = end;
 	}
+	/* A targeted pass must retire its blocker first. Later obsolete groups
+	 * only join that same proven publication; a pinned blocker still defers. */
+	if (blocker && (count == 0 || eligible[0].lsn != blocker->note_lsn))
+		count = 0;
 	*out = eligible;
 	*out_count = count;
 	eligible = NULL;
@@ -24978,6 +25022,11 @@ control_redo_prefetch_unlocked(uint32_t timeline, uint32_t shard,
 	const PsKey *key, uint64_t floor, ControlRedoPrefetch *prefetch)
 {
 	ControlNoteLayers index = {0};
+	PsControlChainPlan image_plan = {0};
+	PsHistoryFence *fences = NULL;
+	uint32_t nfences = 0;
+	unsigned char *needed = NULL;
+	PageVer **selections = NULL;
 	PageEnt *notes = page_find(timeline, key, PS_CONTROL_NOTE_BLOCK);
 	PageVer *versions = NULL;
 	unsigned char *page = NULL;
@@ -25001,6 +25050,36 @@ control_redo_prefetch_unlocked(uint32_t timeline, uint32_t shard,
 	prefetch->count = (uint32_t) notes->nver;
 	if (sizeof(*versions) > SIZE_MAX / (size_t) prefetch->count)
 		return -1;
+	/* Only selected images and positional fences need note payloads.
+	 * Obsolete history contributes metadata to the proof, but rereading every
+	 * obsolete payload makes each small retirement rescan the full backlog. */
+	needed = calloc(prefetch->count, 1);
+	if (!needed || control_prune_fences(timeline, &fences, &nfences, NULL) != 0 ||
+		control_chain_select(timeline, key, PS_CONTROL_IMAGE_BLOCK, floor,
+							 fences, nfences, &image_plan) != 0)
+		goto done_locked;
+	for (uint32_t k = 0; k < image_plan.nkept; k++)
+	{
+		int selected = -1;
+
+		for (int i = 0; i < notes->nver; i++)
+			if (notes->vers[i].lsn == image_plan.kept[k].lsn &&
+				walidx_base_version_durable(&notes->vers[i]) &&
+				(selected < 0 ||
+				 notes->vers[i].admission_seq > notes->vers[selected].admission_seq))
+				selected = i;
+		if (selected >= 0)
+			needed[selected] = 1;
+	}
+	if (nfences)
+	{
+		selections = control_fence_selections(notes, fences, nfences);
+		if (!selections)
+			goto done_locked;
+		for (uint32_t f = 0; f < nfences; f++)
+			if (selections[f])
+				needed[selections[f] - notes->vers] = 1;
+	}
 	versions = malloc((size_t) prefetch->count * sizeof(*versions));
 	page = malloc(page_size);
 	segment_tokens = calloc(prefetch->count, sizeof(*segment_tokens));
@@ -25038,6 +25117,8 @@ control_redo_prefetch_unlocked(uint32_t timeline, uint32_t shard,
 		uint64_t after;
 		int read_rc;
 
+		if (!needed[i])
+			continue;
 		if (versions[i].seg >= 0)
 		{
 			if (!ps_storage->concurrent_seg_read || !ps_storage->seg_change_token ||
@@ -25086,6 +25167,12 @@ control_redo_prefetch_unlocked(uint32_t timeline, uint32_t shard,
 		}
 	rc = 0;
 done_locked:
+	free(needed);
+	free(selections);
+	free(fences);
+	free(image_plan.chain);
+	free(image_plan.kept);
+	free(image_plan.pending);
 	if (npins)
 		for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
 			if (bsearch(&ps_layer_map.layers[i].layer_id, pins, index.count,
@@ -25311,6 +25398,55 @@ compact_control_pairs_bounded(uint32_t timeline, uint32_t shard, uint64_t floor,
 		*prune_deferred = 1;
 	while (nfirst < ncandidates && candidates[nfirst].lsn == candidates[0].lsn)
 		nfirst++;
+	if (!artifact_mode)
+	{
+		uint32_t batch = nfirst;
+		uint32_t sources = 0;
+		PsLayerDesc range = {0};
+
+		/* Retire up to twenty-one complete oldest groups per publication. Reserve
+		 * one source slot for the survivor selected by the coverage planner. */
+		for (uint32_t groups = 1; batch < ncandidates && groups < 21; groups++)
+		{
+			uint64_t lsn = candidates[batch].lsn;
+			uint32_t end = batch;
+
+			while (end < ncandidates && candidates[end].lsn == lsn)
+				end++;
+			if (end > PS_BOUNDED_PRUNE_MAX_DROPPED)
+				break;
+			batch = end;
+		}
+		range.start_key = range.end_key = key;
+		range.start_block = 0;
+		range.end_block = PS_CONTROL_PAIRED_BLOCKS - 1;
+		for (;;)
+		{
+			sources = 0;
+			for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+			{
+				const PsLayerDesc *d = &ps_layer_map.layers[i];
+
+				if (d->timeline == timeline && layer_shard_from_id(d->layer_id) == shard &&
+					d->kind == PS_LAYER_IMAGE && !d->deleting &&
+					!ps_image_layer_ranges_disjoint(d, &range) &&
+					d->lsn_start <= candidates[batch - 1].lsn &&
+					d->lsn_end >= candidates[0].lsn)
+					sources++;
+			}
+			if (sources < PS_IMAGE_MERGE_MAX_INPUTS || batch == nfirst)
+				break;
+			/* Overlapping copies can put several layers behind one group.
+			 * Reduce by complete groups until the source budget fits. */
+			{
+				uint64_t last_lsn = candidates[batch - 1].lsn;
+				do { batch--; } while (batch > nfirst &&
+					candidates[batch - 1].lsn == last_lsn);
+			}
+		}
+		if (sources < PS_IMAGE_MERGE_MAX_INPUTS)
+			nfirst = batch;
+	}
 	if (nfirst > PS_BOUNDED_PRUNE_MAX_DROPPED)
 		goto done;
 	captured.timeline_epoch = __atomic_load_n(&page_view_timeline_epoch, __ATOMIC_ACQUIRE);
