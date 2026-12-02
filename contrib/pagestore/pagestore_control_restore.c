@@ -606,6 +606,9 @@ main(int argc, char **argv)
 	 */
 	(void) GetDataDirectoryCreatePerm(datadir);
 
+#if PG_VERSION_NUM >= 190000
+	pg_initialize_timing();
+#endif
 	client_attach(shm_name);
 
 	if (!control_read_asof(timeline, incarnation, read_lsn, image))
