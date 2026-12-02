@@ -58,6 +58,7 @@
 #include "common/file_perm.h"
 #include "catalog/pg_control.h"
 #include "storage/bufpage.h"
+#include "portability/instr_time.h"
 #include "pagestore_artifact_format.h"
 #include "pagestore_ipc.h"
 #include "pagestore_shm.h"
@@ -77,6 +78,7 @@
 #endif
 
 static void *shm = NULL;
+static int	shm_fd = -1;
 
 /*
  * Shared with the signal handler: only volatile sig_atomic_t reads/writes
@@ -174,7 +176,7 @@ client_attach(const char *shm_name)
 			exit(2);
 		}
 	}
-	close(fd);
+	shm_fd = fd;				/* probe the same mapping while waiting */
 	if (hdr->page_size < PG_CONTROL_FILE_SIZE)
 	{
 		fprintf(stderr, "pagestore_control_restore: daemon page size %u cannot hold a %d-byte control file\n",
@@ -294,6 +296,9 @@ control_read_asof(uint32_t timeline, uint64_t incarnation,
 			  uint64_t read_lsn, unsigned char *out)
 {
 	PsChannel  *ch = ps_channel(shm, chan);
+	instr_time	start;
+	int			next_probe_ms = 1000;
+	const int	timeout_ms = 600000;	/* branch bootstrap command budget */
 
 	memset((void *) &ch->key, 0, sizeof(ch->key));
 	ch->key.klass = PS_KLASS_CONTROL;
@@ -314,21 +319,46 @@ control_read_asof(uint32_t timeline, uint64_t incarnation,
 	 */
 	request_in_flight = 1;
 	ps_request_generation_next(ch);
+	INSTR_TIME_SET_CURRENT(start);
 	ps_store_release(&ch->state, PS_STATE_REQUEST);
 
-	/*
-	 * Bound the wait: a stale shm object whose daemon is gone would spin
-	 * forever, hanging branch bootstrap instead of failing closed.  10s is
-	 * orders of magnitude above a healthy daemon's single-page latency.  On
-	 * timeout the atexit handler marks the channel ABANDONED, never FREE: a
-	 * slow-but-live daemon may still write into this mailbox.
-	 */
-	for (int spins = 0; ps_load_acquire(&ch->state) != PS_STATE_DONE; spins++)
+	/* A control read shares its worker and locks with other requests. Keep
+	 * the original request outstanding across a slow response. Probe the
+	 * daemon lease separately so a dead worker process fails promptly. */
+	while (ps_load_acquire(&ch->state) != PS_STATE_DONE)
 	{
-		if (spins >= 10 * 1000)
+		instr_time	elapsed;
+		double		ms;
+
+		INSTR_TIME_SET_CURRENT(elapsed);
+		INSTR_TIME_SUBTRACT(elapsed, start);
+		ms = INSTR_TIME_GET_MILLISEC(elapsed);
+		if (ms >= next_probe_ms)
 		{
-			fprintf(stderr, "pagestore_control_restore: daemon did not answer within 10s (stale --shm or daemon down?)\n");
-			exit(1);
+			int held = ps_shm_hold_init_shared(shm_fd, PS_INSPECTION_CLIENT_LOCK_BYTE);
+			int live = 1;
+
+			if (held == 1)
+			{
+				live = ps_shm_lease_held(shm_fd, PS_INSPECTION_DAEMON_LOCK_BYTE);
+				ps_shm_release_init_shared(shm_fd, PS_INSPECTION_CLIENT_LOCK_BYTE);
+			}
+			if (ps_load_acquire(&ch->state) == PS_STATE_DONE)
+				break;
+			if (held < 0 || live < 0)
+			{
+				fprintf(stderr, "pagestore_control_restore: could not check daemon lease for timeline %u\n", timeline);
+				exit(1);
+			}
+			if (live == 0 || ms >= timeout_ms)
+			{
+				fprintf(stderr, "pagestore_control_restore: %s after %.1fs waiting for READ_AT on timeline %u at %X/%08X (channel %d, state %u)\n",
+						live == 0 ? "daemon lease lost" : "daemon response timed out",
+						ms / 1000, timeline, (uint32_t) (read_lsn >> 32),
+						(uint32_t) read_lsn, (int) chan, ps_load_acquire(&ch->state));
+				exit(1);
+			}
+			next_probe_ms = (int) ms + 1000;
 		}
 		usleep(1000);
 	}
@@ -576,6 +606,9 @@ main(int argc, char **argv)
 	 */
 	(void) GetDataDirectoryCreatePerm(datadir);
 
+#if PG_VERSION_NUM >= 190000
+	pg_initialize_timing();
+#endif
 	client_attach(shm_name);
 
 	if (!control_read_asof(timeline, incarnation, read_lsn, image))

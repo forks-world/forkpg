@@ -687,9 +687,17 @@ echo "ok   - parent advanced and was durably materialized beyond the child fork"
 # remains cut at the later durable materialized fork.
 "$BIN/initdb" -D "$BRANCH" -U postgres -A trust >/dev/null 2>&1 ||
 	fail "branch bootstrap initdb failed"
+# Make the control read wait behind a live, paused daemon. Resume it even
+# if the restore exits early so cleanup and the remaining clients can run.
+kill -STOP "$DPID" || fail "could not pause daemon for control restore"
+(sleep 15 && kill -CONT "$DPID") &
+resume_pid=$!
 "$CONTROLRESTORE" --shm "$SHM" --timeline 1 --incarnation 1 --lsn "$checkpoint_redo" \
 	--archive-bootstrap \
-	"$BRANCH" >/dev/null || fail "could not restore branch checkpoint control"
+	"$BRANCH" >/dev/null
+restore_rc=$?
+wait "$resume_pid" || fail "could not resume daemon for control restore"
+[ "$restore_rc" -eq 0 ] || fail "could not restore branch checkpoint control after daemon delay"
 branch_wal_segment_size=$(wal_segment_size "$BRANCH") ||
 	fail "could not read branch WAL segment size"
 # Remove the unrelated WAL segment created by the fresh initdb.  The restored
