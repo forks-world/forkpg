@@ -275,6 +275,13 @@ pagestore_inspect = executable('pagestore_inspect',
 )
 contrib_targets += pagestore_inspect
 
+# Online management client. Requests run on the sole maintenance owner.
+pagestore_vacuum = executable('pagestore_vacuum',
+  files('pagestore_vacuum.c'),
+  kwargs: default_bin_args,
+)
+contrib_targets += pagestore_vacuum
+
 # Standalone test harness: drives the daemon over the shared-memory protocol
 # with no PostgreSQL instance.  Run independently of the PG test suites with:
 #   meson test -C <build> --suite pagestore
@@ -296,6 +303,14 @@ test('pagestore_archive_progress_daemon_snapshot',
   depends: [pagestore_daemon, pagestore_inspect],
   suite: ['pagestore'],
   timeout: 30,
+)
+
+test('pagestore_wal_vacuum_daemon',
+  find_program('python3'),
+  args: [files('wal_vacuum_test.py'), pagestore_daemon, pagestore_vacuum, pagestore_inspect],
+  depends: [pagestore_daemon, pagestore_vacuum, pagestore_inspect],
+  suite: ['pagestore'],
+  timeout: 180,
 )
 
 # Focused POSIX mailbox lifecycle coverage.  It drives only the inspector and

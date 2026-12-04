@@ -947,6 +947,39 @@ test_no_floor_or_progress(void)
 }
 
 static void
+test_explicit_wal_vacuum(void)
+{
+	char store[TEST_STORE_PATH_MAX] = "pagestore-wal-vacuum-XXXXXX";
+	char missing[TEST_STORE_PATH_MAX] = "pagestore-wal-vacuum-no-proof-XXXXXX";
+
+	configure_core();
+	check(prepare_store(store, WAL_TOTAL, WAL_SEGMENT, 0, 1),
+		  "construct vacuum with a retained reader and durable index progress");
+	check(ps_core_wal_vacuum() >= 0 && segment_count(store, 0) == 2,
+		  "explicit vacuum removes only WAL preceding the reader pin");
+	check(ps_core_wal_vacuum() >= 0 && segment_count(store, 0) == 2,
+		  "repeated explicit vacuum preserves the pinned prefix boundary");
+	check(drop_wal_pin(0, 100, 1), "release the vacuum reader pin");
+	/* An explicit pass preserves the 20 ms admission-drain rate limit. */
+	usleep(30000);
+	check(ps_core_wal_vacuum() >= 0 &&
+		  segment_count(store, 0) == 0,
+		  "explicit vacuum rechecks the dropped pin and physically removes WAL");
+	close_store();
+	check(ps_core_open(store) == 0 && segment_count(store, 0) == 0,
+		  "vacuum frontier and physical deletion survive reopen");
+	close_store();
+	remove_tree(store);
+
+	configure_core();
+	check(prepare_store(missing, 0, 0, 0, 0) && ps_core_wal_vacuum() >= 0 &&
+		  segment_count(missing, 0) == WAL_SEGMENTS,
+		  "explicit vacuum keeps WAL when durable proof is unavailable");
+	close_store();
+	remove_tree(missing);
+}
+
+static void
 test_preselection_skips_empty_reclaim(void)
 {
 	char store[TEST_STORE_PATH_MAX] = "pagestore-wal-policy-preselection-XXXXXX";
@@ -3643,8 +3676,10 @@ gate_admission_write(pthread_rwlock_t *lock, void *arg)
 static void *
 maintenance_thread(void *arg)
 {
-	(void) arg;
-	(void) ps_core_maintenance();
+	if (arg != NULL)
+		(void) ps_core_wal_vacuum();
+	else
+		(void) ps_core_maintenance();
 	return NULL;
 }
 
@@ -3663,7 +3698,7 @@ admission_pin_thread(void *arg)
 }
 
 static void
-test_concurrent_admission(void)
+test_concurrent_admission(int explicit_vacuum)
 {
 	char store[TEST_STORE_PATH_MAX] = "pagestore-wal-policy-admission-XXXXXX";
 	AdmissionGate gate;
@@ -3681,7 +3716,7 @@ test_concurrent_admission(void)
 	before = segment_count(store, 0);
 	ps_test_set_admission_write_lock_hook(gate_admission_write, &gate);
 	ps_test_set_wal_reclaim_before_floor_hook(count_eval, &evaluations);
-	check(pthread_create(&maintenance, NULL, maintenance_thread, NULL) == 0,
+	check(pthread_create(&maintenance, NULL, maintenance_thread, explicit_vacuum ? &gate : NULL) == 0,
 		  "start maintenance under admission gate");
 	pthread_mutex_lock(&gate.mutex);
 	while (!gate.acquired)
@@ -4660,6 +4695,13 @@ test_materializer_retains_replay_proof_interval(void)
 int
 main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "--explicit-vacuum") == 0)
+	{
+		test_explicit_wal_vacuum();
+		test_concurrent_admission(1);
+		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
+		return failed != 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--death-rearm") == 0)
 	{
 		test_death_rearms_stale_wal_reclaim(0);
@@ -4761,6 +4803,7 @@ main(int argc, char **argv)
 		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
 		return failed != 0;
 	}
+	test_explicit_wal_vacuum();
 	test_control_coverage_preflight();
 	test_archive_progress_marker_authority();
 	check(ps_test_walidx_raw_first() == 0, "sorted WAL dependency summary matches full scan");
@@ -4820,7 +4863,8 @@ main(int argc, char **argv)
 	test_read_rechecks_frontier_under_wal_lock();
 	test_floor_scan_does_not_hold_reader_gates();
 	test_failure_backoff();
-	test_concurrent_admission();
+	test_concurrent_admission(0);
+	test_concurrent_admission(1);
 	test_wal_observation_beats_reader_traffic();
 	test_checkpoint_owner_is_daemon_owned();
 	fprintf(stderr, "%d checks, %d failures\n", checks, failed);
