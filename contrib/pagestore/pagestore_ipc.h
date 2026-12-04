@@ -30,7 +30,8 @@
 
 #define PS_SHM_MAGIC		0x50414753	/* "PAGS" */
 
-#define PS_SHM_VERSION		58	/* 58: WAL control-retirement diagnostics.
+#define PS_SHM_VERSION		59	/* 59: explicit WAL vacuum requests and progress.
+								 * 58: WAL control-retirement diagnostics.
 								 * 57: generation-fenced channel ownership.
 								 * 56: archive progress PREPARE/ACTIVATE split.
 								 * 55: archive progress FREEZE request payload.
@@ -147,6 +148,7 @@
  * the fcntl-backed relation mailbox; the optional SPDK frontend deliberately
  * leaves this bit clear until it has an equivalent control path. */
 #define PS_FRONTEND_CAP_RELATION_INSPECTION	(UINT32_C(1) << 0)
+#define PS_FRONTEND_CAP_WAL_VACUUM (UINT32_C(1) << 9)
 
 /* Operation codes */
 typedef enum PsOpcode
@@ -737,6 +739,22 @@ typedef struct PsControlRetirementStatus
 	uint32_t	reason;
 } PsControlRetirementStatus;
 
+/* requested is a client-written monotonic ticket. All other fields belong
+ * to the single maintenance thread. DONE acknowledges an attempted pass,
+ * including no-progress passes. It never certifies that all WAL is obsolete. */
+typedef struct PsWalVacuum
+{
+	uint64_t requested;
+	uint64_t completed;
+	uint64_t passes;
+	uint64_t manual_passes;
+	uint64_t prefix_reclaims;
+	uint64_t frontier_advance_bytes;
+	uint64_t control_turns;
+	uint64_t no_progress_passes;
+	uint64_t last_result; /* 0: attempted; 1: unavailable/poisoned */
+} PsWalVacuum;
+
 typedef struct PsShmHeader
 {
 	uint32_t	magic;
@@ -771,6 +789,7 @@ typedef struct PsShmHeader
 	PsInspectionMetrics inspection;
 	PsInspectionRequest inspection_request;
 	PsCompactionMetrics compaction;
+	PsWalVacuum wal_vacuum;
 	uint32_t	channel_owner_generation;
 	uint64_t	channel_pidns_dev;
 	uint64_t	channel_pidns_ino;

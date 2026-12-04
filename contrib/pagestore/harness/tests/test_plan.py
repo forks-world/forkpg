@@ -53,6 +53,16 @@ CAPABILITIES = {
 
 
 class PlanValidationTests(unittest.TestCase):
+    def test_runtime_protocol_versions_match_daemon_header(self):
+        header = (ROOT.parent / "pagestore_ipc.h").read_text()
+        version = next(int(line.split()[2]) for line in header.splitlines()
+                       if line.startswith("#define PS_SHM_VERSION"))
+        capabilities = MODULE.read_json(ROOT / "capabilities.json")
+        for runtime, details in capabilities["runtimes"].items():
+            with self.subTest(runtime=runtime):
+                self.assertEqual(details["protocol_version"], version)
+
+
     def test_darwin_capture_uses_one_identity_snapshot(self):
         with (
             mock.patch.object(MODULE, "DARWIN_PROCESS_IDENTITY", True),
@@ -2824,7 +2834,7 @@ class PlanValidationTests(unittest.TestCase):
         inspector.write_text(
             "#!/bin/sh\ncase \"$3\" in\n"
             "health) printf '%s\\n' "
-            "'{\"protocol_version\":58,\"page_size\":8192,\"io_unit\":262144,"
+            "'{\"protocol_version\":59,\"page_size\":8192,\"io_unit\":262144,"
             "\"nchannels\":128,\"nshards\":1,\"admission_fence_epoch\":0,"
             "\"admission_pending_epoch\":0,\"admission_pending_lsn\":0}' ;;\n"
             "timeline) printf '%s\\n' '"
@@ -2929,7 +2939,7 @@ class PlanValidationTests(unittest.TestCase):
         inspector.write_text(
             "#!/bin/sh\ncase \"$3\" in\n"
             "health) printf '%s\\n' "
-            "'{\"protocol_version\":58,\"page_size\":8192,\"io_unit\":262144,"
+            "'{\"protocol_version\":59,\"page_size\":8192,\"io_unit\":262144,"
             "\"nchannels\":128,\"nshards\":1,\"admission_fence_epoch\":0,"
             "\"admission_pending_epoch\":0,\"admission_pending_lsn\":0}' ;;\n"
             "timeline) printf '%s\\n' '"

@@ -17952,6 +17952,7 @@ wal_segment_reclaim_one(void)
 		uint64_t raw_floor = 0;
 		uint64_t candidate;
 		uint64_t target;
+		uint64_t old_start;
 		uint64_t residual_target = 0;
 		uint64_t proof_epoch = 0;
 		uint64_t fence_epoch = 0;
@@ -18566,9 +18567,17 @@ wal_segment_reclaim_one(void)
 			goto retry_timeline;
 		if (wal_reclaim_attempt_test_hook != NULL)
 			wal_reclaim_attempt_test_hook(tl, wal_reclaim_attempt_test_hook_arg);
+		old_start = store->start_lsn;
+
 		rc = ps_wal_store_reclaim_prefix(store, target);
 		if (rc == 0)
 		{
+			if (metrics_header != NULL)
+			{
+				ps_fetch_add_u64(&metrics_header->wal_vacuum.prefix_reclaims, 1);
+				ps_fetch_add_u64(&metrics_header->wal_vacuum.frontier_advance_bytes,
+								 store->start_lsn - old_start);
+			}
 			control_retirement_clear(tl);
 			memset(&wal_reclaim_retry_at[tl], 0,
 				   sizeof(wal_reclaim_retry_at[tl]));
@@ -31226,6 +31235,62 @@ control_retirement_maintenance(uint32_t nshards)
 	return rc != 0 || deferred;
 }
 
+/* Both automatic and explicit vacuum use this finite maintenance turn.
+ * Control retirement is a prerequisite, so attempt it when WAL cannot move.
+ * Returning progress yields to other maintenance work on the next turn. */
+static int
+wal_vacuum_pass(void)
+{
+	int did = wal_segment_reclaim_one();
+
+	if (!did)
+	{
+		did = control_retirement_maintenance(core_shards());
+		if (did > 0 && metrics_header != NULL)
+			ps_fetch_add_u64(&metrics_header->wal_vacuum.control_turns, 1);
+	}
+	if (metrics_header != NULL)
+	{
+		ps_fetch_add_u64(&metrics_header->wal_vacuum.passes, 1);
+		if (did == 0)
+			ps_fetch_add_u64(&metrics_header->wal_vacuum.no_progress_passes, 1);
+	}
+	return did;
+}
+
+int
+ps_core_wal_vacuum(void)
+{
+	int did;
+
+	if (!core_process_valid() || ps_storage == NULL || ps_storage->name == NULL ||
+		strcmp(ps_storage->name, "posix") != 0)
+		return -1;
+	ps_lifecycle_read_lock();
+	/* Poisoned metadata cannot authorize unlink or publication. */
+	if (ps_manifest_poisoned())
+	{
+		ps_lifecycle_read_unlock();
+		return -1;
+	}
+	/* This function has one owner, the daemon maintenance thread. */
+	memset(wal_reclaim_retry_at, 0, sizeof(wal_reclaim_retry_at));
+	for (uint32_t tl = 0; tl < MAX_TIMELINES; tl++)
+	{
+		ControlRetirementRequest *request = &control_retirement_requests[tl];
+
+		if (request->status.reason != PS_CONTROL_RETIRE_NONE &&
+			request->status.reason != PS_CONTROL_RETIRE_RETIRED)
+			request->status.reason = PS_CONTROL_RETIRE_QUEUED;
+	}
+	if (metrics_header != NULL)
+		ps_fetch_add_u64(&metrics_header->wal_vacuum.manual_passes, 1);
+	did = wal_vacuum_pass();
+	publish_inspection_metrics(0);
+	ps_lifecycle_read_unlock();
+	return did;
+}
+
 /*
  * Off-the-write-path background maintenance: compact one timeline whose image
  * layer count exceeds the (low-water) threshold.  The maintenance controller
@@ -31479,9 +31544,7 @@ ps_core_maintenance_impl(void)
 	 * normal tiering, segment GC, and compaction remain LIVE-only selectors. */
 	/* WAL reclaim is finite, one-timeline work.  Schedule it before potentially
 	 * continuous tier/remote-GC streams so those classes cannot starve it. */
-	if (wal_segment_reclaim_one())
-		return 1;
-	if (control_retirement_maintenance(ns))
+	if (wal_vacuum_pass())
 		return 1;
 	/* A failed post-unlink directory sync leaves counted segment debt until
 	 * absence is confirmed. Do that before draining a queue of layer GC. */

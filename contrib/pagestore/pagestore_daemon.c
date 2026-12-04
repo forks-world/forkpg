@@ -1500,6 +1500,17 @@ maintenance_worker(void *arg)
 			}
 			continue;
 		}
+		{
+			uint64_t ticket = ps_load_acquire_u64(&daemon_hdr->wal_vacuum.requested);
+
+			if (ticket != ps_load_acquire_u64(&daemon_hdr->wal_vacuum.completed))
+			{
+				int result = ps_core_wal_vacuum();
+
+				ps_store_release_u64(&daemon_hdr->wal_vacuum.last_result, result < 0);
+				ps_store_release_u64(&daemon_hdr->wal_vacuum.completed, ticket);
+			}
+		}
 		if (!ps_core_maintenance())
 		{
 			struct timespec ts = {0, 20000};	/* 20us */
@@ -1890,7 +1901,8 @@ main(int argc, char **argv)
 	hdr->channel_stride = PS_CHANNEL_STRIDE;
 	hdr->channels_off = PS_CHANNELS_OFF;
 	(void) ps_channel_pid_namespace(&hdr->channel_pidns_dev, &hdr->channel_pidns_ino);
-	hdr->frontend_capabilities = PS_FRONTEND_CAP_RELATION_INSPECTION |
+	hdr->frontend_capabilities = PS_FRONTEND_CAP_WAL_VACUUM |
+		PS_FRONTEND_CAP_RELATION_INSPECTION |
 		PS_FRONTEND_CAP_BRANCH_SEQ | PS_FRONTEND_CAP_ATOMIC_PINS |
 		PS_FRONTEND_CAP_FSM_RESET | PS_FRONTEND_CAP_WAL_BASE |
 		PS_FRONTEND_CAP_WAL_BASE_STATE | PS_FRONTEND_CAP_BRANCH_REDO_READ;
