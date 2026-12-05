@@ -24919,15 +24919,19 @@ control_pair_candidate_cmp(const void *va, const void *vb)
 		a->identity.admission_seq > b->identity.admission_seq;
 }
 
-/* Caller holds shard and map locks. An LSN is eligible only when every known
- * member of all three control blocks is durable and the global plan drops it.
- * Unknown/incomplete pairs are excluded, and later physical coverage must
- * prove that all copies of every identity are among the selected layers. */
+/* Caller holds shard and map locks. An LSN needs a durable image/note pair,
+ * and every known member must be dropped by the global plan. Admission fences
+ * are only published for checkpoint reader boundaries, so block 2 is optional;
+ * any fence that does exist remains part of the proof. Later strict physical
+ * coverage must find every same-LSN identity, including unknown fence copies,
+ * among the selected layers before any member can be retired. */
 static int
 control_pair_candidates(uint32_t timeline, const PsKey *key,
 	const PsControlChainPlan *plan, const PsHistoryFence *fences, uint32_t nfences,
 	PsImgIndexEnt **out, uint32_t *out_count, PsControlRetirementStatus *blocker)
 {
+	const uint32_t required_blocks = (1u << PS_CONTROL_IMAGE_BLOCK) |
+		(1u << PS_CONTROL_NOTE_BLOCK);
 	PageEnt *entries[PS_CONTROL_PAIRED_BLOCKS] = {0};
 	ControlPairCandidate *all = NULL;
 	PsImgIndexEnt *eligible = NULL;
@@ -24941,6 +24945,8 @@ control_pair_candidates(uint32_t timeline, const PsKey *key,
 		entries[block] = page_find(timeline, key, block);
 		if (!entries[block] || entries[block]->nver <= 0)
 		{
+			if (block == PS_ADMISSION_FENCE_BLOCK)
+				continue;
 			if (blocker)
 				blocker->reason = PS_CONTROL_RETIRE_INCOMPLETE;
 			return 0; /* no complete group */
@@ -24959,9 +24965,12 @@ control_pair_candidates(uint32_t timeline, const PsKey *key,
 	for (uint32_t block = 0; block < PS_CONTROL_PAIRED_BLOCKS; block++)
 	{
 		PageEnt *entry = entries[block];
-		PageVer **selections = block != PS_CONTROL_IMAGE_BLOCK && nfences != 0 ?
-			control_fence_selections(entry, fences, nfences) : NULL;
+		PageVer **selections;
 
+		if (!entry || entry->nver <= 0)
+			continue;
+		selections = block != PS_CONTROL_IMAGE_BLOCK && nfences != 0 ?
+			control_fence_selections(entry, fences, nfences) : NULL;
 		if (block != PS_CONTROL_IMAGE_BLOCK && nfences != 0 && !selections)
 			goto done;
 		for (int i = 0; i < entry->nver; i++)
@@ -24994,12 +25003,12 @@ control_pair_candidates(uint32_t timeline, const PsKey *key,
 			end++;
 		}
 		if (blocker && all[first].identity.lsn == blocker->note_lsn &&
-			blocks != (1u << PS_CONTROL_PAIRED_BLOCKS) - 1)
+			(blocks & required_blocks) != required_blocks)
 			blocker->reason = PS_CONTROL_RETIRE_INCOMPLETE;
 		else if (blocker && all[first].identity.lsn == blocker->note_lsn &&
 				 keep && blocker->reason == PS_CONTROL_RETIRE_DEFERRED)
 			blocker->reason = PS_CONTROL_RETIRE_CHECKPOINT;
-		if (!keep && blocks == (1u << PS_CONTROL_PAIRED_BLOCKS) - 1)
+		if (!keep && (blocks & required_blocks) == required_blocks)
 			for (uint32_t i = first; i < end; i++)
 				if (i == first || control_pair_candidate_cmp(&all[i - 1], &all[i]) != 0)
 					eligible[count++] = all[i].identity;
