@@ -2298,7 +2298,8 @@ static void
 test_control_compaction_concurrent_change(int writer, int prefetch)
 {
 	char store[TEST_STORE_PATH_MAX] = "pagestore-control-race-XXXXXX";
-	uint64_t before;
+	uint64_t before, restart_floor;
+	unsigned int restart_segments;
 	int pinned = 0, ok;
 
 	configure_core();
@@ -2329,12 +2330,32 @@ test_control_compaction_concurrent_change(int writer, int prefetch)
 		  effective_floor(0, PS_RETENTION_RESOURCE_WAL) == WAL_SEGMENT / 2 &&
 		  segment_count(store, 0) == 3,
 		  "concurrent control change aborts staged pruning before publication");
+	if (writer)
+	{
+		struct timespec start, now;
+		double elapsed = 0;
+
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		while (segment_count(store, 0) >= 3 && elapsed < 5)
+		{
+			(void) ps_core_maintenance();
+			usleep(1000);
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			elapsed = (double) (now.tv_sec - start.tv_sec) +
+				(double) (now.tv_nsec - start.tv_nsec) / 1e9;
+		}
+		check(segment_count(store, 0) < 3 &&
+			  effective_floor(0, PS_RETENTION_RESOURCE_WAL) > WAL_SEGMENT / 2,
+			  "retry after a control mutation retires the old note and reclaims WAL");
+	}
 	ps_test_set_legacy_record_limit(0);
+	restart_floor = effective_floor(0, PS_RETENTION_RESOURCE_WAL);
+	restart_segments = segment_count(store, 0);
 	close_store();
 	check(ps_core_open(store) == 0 &&
-		  effective_floor(0, PS_RETENTION_RESOURCE_WAL) == WAL_SEGMENT / 2 &&
-		  segment_count(store, 0) == 3,
-		  "concurrent control change and protected WAL survive restart");
+		  effective_floor(0, PS_RETENTION_RESOURCE_WAL) == restart_floor &&
+		  segment_count(store, 0) == restart_segments,
+		  "restart preserves the protected or successfully reclaimed WAL history");
 	close_store();
 	remove_tree(store);
 }

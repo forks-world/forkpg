@@ -12,8 +12,9 @@
  * opens. Each cursor read requests at most 64 KiB, but provider latency is
  * not bounded. Return 1 while more work is
  * needed, 0 when complete, -1 on a terminal error. Results become available
- * only after all indexes have reached their verified end. A failed scan never
- * exposes partial results. None of these operations authorizes publication. */
+ * only after all relevant indexes have reached their verified end. A failed scan never
+ * exposes partial results. Durable key/block/LSN bounds exclude irrelevant
+ * layers before opening an index. None of these operations authorizes publication. */
 typedef struct PsCompactionCoverage PsCompactionCoverage;
 extern int ps_compaction_coverage_open(const PsLayerDesc *layers, uint32_t nlayers,
 	const unsigned char *selected, const PsImgIndexEnt *identities, uint32_t nidentities,

@@ -950,6 +950,83 @@ stage_pruned_bad_read(const PsLayerDesc *layer, uint64_t off, void *buf, uint32_
 	return rc;
 }
 
+/* Large unrelated histories must not require opening their immutable files.
+ * The descriptors are valid, but the excluded paths are deliberately absent. */
+static void
+coverage_unrelated_layers_test(void)
+{
+	const uint32_t count = 50000;
+	PsLayerDesc *layers = calloc(count, sizeof(*layers));
+	unsigned char *selected = calloc(count, 1);
+	unsigned char page[PSZ] = {0}, covered = 0;
+	PsKey key = {0, 0, 0, 0, PS_KLASS_CONTROL};
+	PsImgRec record = {.key = key, .block = 1, .lsn = 100, .admission_seq = 7, .page = page};
+	PsImgIndexEnt identity = {.key = key, .block = 1, .lsn = 100, .admission_seq = 7};
+	PsCompactionCoverage *scan = NULL;
+	int rc = -1;
+
+	check(layers && selected, "allocate a 50000-layer coverage history");
+	if (!layers || !selected)
+		goto done;
+	check(ps_image_layer_write(88500, 0, &record, 1, PSZ, &layers[0]) == 0,
+		  "write the only layer relevant to the coverage proof");
+	selected[0] = 1;
+	for (uint32_t i = 1; i < count; i++)
+	{
+		layers[i] = layers[0];
+		layers[i].layer_id += i;
+		snprintf(layers[i].locations[0].uri, sizeof(layers[i].locations[0].uri),
+				 "/absent-coverage-layer-%u", i);
+		switch (i % 3)
+		{
+			case 0:
+				layers[i].lsn_start = layers[i].lsn_end = 200;
+				break;
+			case 1:
+				layers[i].start_key.dbOid = layers[i].end_key.dbOid = 123;
+				break;
+			case 2:
+				layers[i].start_block = layers[i].end_block = 9;
+				break;
+		}
+	}
+	check(ps_compaction_coverage_open(layers, count, selected, &identity, 1, &scan) == 0,
+		  "open a generic coverage proof over unrelated histories");
+	do { rc = ps_compaction_coverage_step(scan, 128); } while (rc == 1);
+	check(rc == 0 && ps_compaction_coverage_results(scan, &covered, 1) == 0 && covered,
+		  "generic coverage skips key/block/LSN-disjoint files before opening them");
+	ps_compaction_coverage_close(scan);
+	scan = NULL;
+	for (uint32_t invalid = 0; invalid < 3; invalid++)
+	{
+		PsLayerDesc uncertain[2] = {layers[0], layers[1]};
+
+		if (invalid == 0)
+		{
+			uncertain[1].start_block = 9;
+			uncertain[1].end_block = 1;
+		}
+		else if (invalid == 1)
+		{
+			uncertain[1].start_key = uncertain[1].end_key = key;
+			uncertain[1].lsn_start = 101;
+			uncertain[1].lsn_end = 99;
+		}
+		else
+			uncertain[1].end_key = key;
+		check(ps_compaction_coverage_open(uncertain, 2, selected, &identity, 1, &scan) == 0,
+			  "open coverage with uncertain descriptor bounds");
+		do { rc = ps_compaction_coverage_step(scan, 128); } while (rc == 1);
+		check(rc == -1, "invalid bounds preserve fail-closed index verification");
+		ps_compaction_coverage_close(scan);
+		scan = NULL;
+	}
+done:
+	ps_compaction_coverage_close(scan);
+	free(layers);
+	free(selected);
+}
+
 static void
 control_identity_coverage_test(void)
 {
@@ -2332,6 +2409,7 @@ main(void)
 	stage_pruned_batch_test();
 	verify_control_output_plan_test();
 	control_long_chain_test();
+	coverage_unrelated_layers_test();
 	control_identity_coverage_test();
 	verify_pruned_plan_test();
 	verify_pruned_plan_duplicate_test();
