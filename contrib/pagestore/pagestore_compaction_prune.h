@@ -90,8 +90,9 @@ extern int ps_compaction_relation_plan_step(PsCompactionRelationPlan *plan,
 	uint32_t *visited);
 extern void ps_compaction_relation_plan_close(PsCompactionRelationPlan *plan);
 
-/* Construct a staged control/reader-snapshot/SLRU plan. Drop identities must already be
- * proven eligible by the caller. All other classes and identities survive.
+/* Construct a staged control/reader-snapshot/SLRU/lifecycle metadata plan.
+ * Drop identities must already be proven eligible by the caller.
+ * All other classes and identities survive.
  * This interface does not prove eligibility or authorize publication. */
 extern int ps_compaction_control_plan_open(const PsLayerDesc *layers, uint32_t count,
 	uint32_t max_group, const PsImgIndexEnt *drop, uint32_t ndrop,

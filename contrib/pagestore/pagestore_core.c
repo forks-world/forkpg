@@ -24919,15 +24919,19 @@ control_pair_candidate_cmp(const void *va, const void *vb)
 		a->identity.admission_seq > b->identity.admission_seq;
 }
 
-/* Caller holds shard and map locks. An LSN is eligible only when every known
- * member of all three control blocks is durable and the global plan drops it.
- * Unknown/incomplete pairs are excluded, and later physical coverage must
- * prove that all copies of every identity are among the selected layers. */
+/* Caller holds shard and map locks. An LSN needs a durable image/note pair,
+ * and every known member must be dropped by the global plan. Admission fences
+ * are only published for checkpoint reader boundaries, so block 2 is optional;
+ * any fence that does exist remains part of the proof. Later strict physical
+ * coverage must find every same-LSN identity, including unknown fence copies,
+ * among the selected layers before any member can be retired. */
 static int
 control_pair_candidates(uint32_t timeline, const PsKey *key,
 	const PsControlChainPlan *plan, const PsHistoryFence *fences, uint32_t nfences,
 	PsImgIndexEnt **out, uint32_t *out_count, PsControlRetirementStatus *blocker)
 {
+	const uint32_t required_blocks = (1u << PS_CONTROL_IMAGE_BLOCK) |
+		(1u << PS_CONTROL_NOTE_BLOCK);
 	PageEnt *entries[PS_CONTROL_PAIRED_BLOCKS] = {0};
 	ControlPairCandidate *all = NULL;
 	PsImgIndexEnt *eligible = NULL;
@@ -24941,6 +24945,8 @@ control_pair_candidates(uint32_t timeline, const PsKey *key,
 		entries[block] = page_find(timeline, key, block);
 		if (!entries[block] || entries[block]->nver <= 0)
 		{
+			if (block == PS_ADMISSION_FENCE_BLOCK)
+				continue;
 			if (blocker)
 				blocker->reason = PS_CONTROL_RETIRE_INCOMPLETE;
 			return 0; /* no complete group */
@@ -24959,9 +24965,12 @@ control_pair_candidates(uint32_t timeline, const PsKey *key,
 	for (uint32_t block = 0; block < PS_CONTROL_PAIRED_BLOCKS; block++)
 	{
 		PageEnt *entry = entries[block];
-		PageVer **selections = block != PS_CONTROL_IMAGE_BLOCK && nfences != 0 ?
-			control_fence_selections(entry, fences, nfences) : NULL;
+		PageVer **selections;
 
+		if (!entry || entry->nver <= 0)
+			continue;
+		selections = block != PS_CONTROL_IMAGE_BLOCK && nfences != 0 ?
+			control_fence_selections(entry, fences, nfences) : NULL;
 		if (block != PS_CONTROL_IMAGE_BLOCK && nfences != 0 && !selections)
 			goto done;
 		for (int i = 0; i < entry->nver; i++)
@@ -24994,12 +25003,12 @@ control_pair_candidates(uint32_t timeline, const PsKey *key,
 			end++;
 		}
 		if (blocker && all[first].identity.lsn == blocker->note_lsn &&
-			blocks != (1u << PS_CONTROL_PAIRED_BLOCKS) - 1)
+			(blocks & required_blocks) != required_blocks)
 			blocker->reason = PS_CONTROL_RETIRE_INCOMPLETE;
 		else if (blocker && all[first].identity.lsn == blocker->note_lsn &&
 				 keep && blocker->reason == PS_CONTROL_RETIRE_DEFERRED)
 			blocker->reason = PS_CONTROL_RETIRE_CHECKPOINT;
-		if (!keep && blocks == (1u << PS_CONTROL_PAIRED_BLOCKS) - 1)
+		if (!keep && (blocks & required_blocks) == required_blocks)
 			for (uint32_t i = first; i < end; i++)
 				if (i == first || control_pair_candidate_cmp(&all[i - 1], &all[i]) != 0)
 					eligible[count++] = all[i].identity;
@@ -26512,6 +26521,16 @@ artifact_fence_snapshot(uint32_t timeline, uint64_t **lsns_out,
 	return 0;
 }
 
+/* Lifecycle metadata has its own durable versions, and can outlive every
+ * data page of a generation (including a generation published empty). */
+static int
+retirement_artifact_key(const PsKey *key)
+{
+	return artifact_data_key(key) ||
+		(key->klass == PS_KLASS_ARTIFACT &&
+		 (key->forkNum == PS_KLASS_SLRU || key->forkNum == PS_KLASS_READER_SNAPSHOT));
+}
+
 /* Reuse the established whole-object artifact policy on a bounded in-memory
  * metadata snapshot, then propose only obsolete versions at the oldest fence.
  * Payloads and unrelated objects are not gathered. Caller holds all shard,
@@ -26543,6 +26562,26 @@ oldest_artifact_candidates(uint32_t timeline, uint32_t shard, uint64_t floor,
 			pending = artifact_fences[i].pending;
 		}
 	pthread_mutex_unlock(&artifact_fence_lock);
+	/* A committed lifecycle record remains control-era authority until that
+	 * exact record is durably retired. Data-only fences omit empty and already
+	 * reclaimed generations, so consult these registrations as well. Never
+	 * forget a cap here: page_remove_compacted_versions does so after the
+	 * normal publication proof has retired its COMMIT identity. */
+	pthread_mutex_lock(&artifact_caps_lock);
+	if (artifact_caps_poisoned)
+	{
+		pthread_mutex_unlock(&artifact_caps_lock);
+		return -1;
+	}
+	for (uint32_t i = 0; i < nartifact_caps; i++)
+		if (artifact_caps[i].timeline == timeline && artifact_caps[i].commit_seq &&
+			(cutoff == 0 || artifact_caps[i].lsn == cutoff) &&
+			artifact_caps[i].lsn < oldest)
+		{
+			oldest = artifact_caps[i].lsn;
+			pending = 0;
+		}
+	pthread_mutex_unlock(&artifact_caps_lock);
 	if (getenv("PAGESTORE_BENCH_RECOVERY") != NULL && oldest != last_reported_oldest)
 	{
 		last_reported_oldest = oldest;
@@ -26563,8 +26602,7 @@ oldest_artifact_candidates(uint32_t timeline, uint32_t shard, uint64_t floor,
 			bool found = false, too_large = false;
 			int plan_rc;
 
-			if (entry->timeline != timeline ||
-				(entry->key.klass != PS_KLASS_READER_SNAPSHOT && entry->key.klass != PS_KLASS_SLRU))
+			if (entry->timeline != timeline || !retirement_artifact_key(&entry->key))
 				continue;
 			for (int i = 0; i < entry->nver; i++)
 				if (entry->vers[i].lsn == oldest)
@@ -26620,8 +26658,7 @@ oldest_artifact_candidates(uint32_t timeline, uint32_t shard, uint64_t floor,
 				PageEnt *page;
 				bool durable = true;
 
-				if (v->lsn != oldest ||
-					(v->key.klass != PS_KLASS_READER_SNAPSHOT && v->key.klass != PS_KLASS_SLRU))
+				if (v->lsn != oldest || !retirement_artifact_key(&v->key))
 					continue;
 				page = page_find(timeline, &v->key, v->block);
 				if (!page)

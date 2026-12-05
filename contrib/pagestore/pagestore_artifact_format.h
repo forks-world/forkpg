@@ -175,8 +175,9 @@ pagestore_artifact_refuse_reason_name(PsArtifactRefuseReason reason)
 
 /* block 2: the admission fence (PsAdmissionFence in pagestore_ipc.h) */
 #define PS_ADMISSION_FENCE_BLOCK		2u
-/* blocks 0-2 are written as a same-version group; the daemon retains them
- * by the image block's plan, and the higher blocks each by their own */
+/* Blocks 0-1 form the required same-version pair. Block 2 is optional for
+ * ordinary control updates, and joins the same retention group when present.
+ * Higher blocks each follow their own retention policy. */
 #define PS_CONTROL_PAIRED_BLOCKS		3u
 
 /* block 3: the materializer's durable materialized-through marker */

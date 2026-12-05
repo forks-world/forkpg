@@ -1268,6 +1268,28 @@ control_identity_coverage_test(void)
 			PsLayerDesc extended[4];
 			unsigned char all_selected[4] = {1, 1, 1, 1};
 
+			/* A real image/note pair need not have an admission fence. Strict
+			 * coverage still rejects a fence discovered outside that snapshot. */
+			{
+				PsImgRec pair[2] = {rec, rec};
+				PsImgIndexEnt ids[2] = {identity, identity};
+				PsLayerDesc pair_layer;
+				unsigned char chosen = 1, covered[2] = {0, 0};
+
+				pair[0].block = ids[0].block = 0;
+				pair[1].block = ids[1].block = 1;
+				pair[0].admission_seq = ids[0].admission_seq = 7;
+				pair[1].admission_seq = ids[1].admission_seq = 8;
+				scan = NULL;
+				check(ps_image_layer_write(32120, 0, pair, 2, PSZ, &pair_layer) == 0 &&
+					ps_compaction_coverage_open(&pair_layer, 1, &chosen, ids, 2, &scan) == 0 &&
+					ps_compaction_coverage_require_control_groups(scan) == 0,
+					"prepare strict coverage of an image/note pair without a fence");
+				do { rc = ps_compaction_coverage_step(scan, 2); } while (rc == 1);
+				check(rc == 0 && ps_compaction_coverage_results(scan, covered, 2) == 0 &&
+					covered[0] && covered[1], "optional fence absence preserves strict coverage");
+				ps_compaction_coverage_close(scan);
+			}
 			memcpy(extended, layers, sizeof(layers));
 			rec.block = 2;
 			rec.admission_seq = 17;

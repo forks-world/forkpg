@@ -2214,7 +2214,7 @@ test_control_coverage_preflight(void)
 	check(prepare_store(store, WAL_SEGMENT / 2, 0, 0, 1), "create old checkpoint");
 	check(ps_test_control_pair_coverage(0, UINT32_MAX, NULL, NULL,
 			&candidates, &covered) == 0 && candidates == 0 && covered == 0,
-		  "incomplete checkpoint pairs yield no paired candidates");
+		  "the current checkpoint has no obsolete paired candidates");
 	check(write_control_fence(WAL_TOTAL, WAL_SEGMENT / 2), "complete old checkpoint fence");
 	for (uint32_t i = 1; i < 70; i++)
 		check(write_control(0, WAL_TOTAL + (uint64_t) i * 8192,
@@ -2237,8 +2237,8 @@ test_control_coverage_preflight(void)
 		  "unselected layers prevent retiring their obsolete notes");
 	check(ps_test_control_pair_coverage(0, UINT32_MAX, NULL, NULL,
 			&candidates, &covered) == 0 && candidates > 0 &&
-		  candidates < full_candidates && covered == candidates,
-		  "complete control groups are covered and an incomplete group is retained");
+		  candidates == full_candidates && covered == candidates,
+		  "obsolete control pairs are covered with or without an optional fence");
 	full_candidates = candidates;
 	check(ps_test_control_pair_coverage(0, 2, NULL, NULL, &candidates, &covered) == 0 &&
 		  candidates == full_candidates && covered == 0,
@@ -2493,6 +2493,23 @@ test_control_pair_crash(const char *fault)
 	remove_tree(control);
 }
 
+static int
+publish_retirement_artifact(const PsKey *key, uint64_t lsn, int empty)
+{
+	unsigned char page[8192] = {0};
+	uint64_t token = 0;
+	int ok;
+
+	ps_admission_read_lock();
+	ps_lock_shard_wr(ps_shard_of(key));
+	ok = ps_artifact_begin(0, key, lsn, &token, NULL) == 0 &&
+		(empty || ps_artifact_write(0, key, 0, page, lsn, token, NULL, NULL) == 0) &&
+		ps_artifact_commit(0, key, lsn, token, empty ? 0 : 1, NULL) == 0;
+	ps_unlock_shard(ps_shard_of(key));
+	ps_admission_read_unlock();
+	return ok;
+}
+
 static void
 test_prioritized_control_retirement(int with_seed)
 {
@@ -2501,7 +2518,9 @@ test_prioritized_control_retirement(int with_seed)
 	const uint64_t owner = 313;
 	const uint64_t seed_cutoff = WAL_TOTAL + 12 * 8192;
 	const uint64_t end = WAL_TOTAL + 25 * 8192;
-	PsKey seed = {.relNumber = 7, .klass = PS_KLASS_SLRU};
+	PsKey seed = {.relNumber = 7, .klass = with_seed >= 2 ?
+		PS_KLASS_READER_SNAPSHOT : PS_KLASS_SLRU};
+	PsKey meta = seed;
 	PsShmHeader metrics = {0};
 	PsControlRetirementStatus *status = &metrics.control_retirement[0];
 	int ok;
@@ -2525,16 +2544,26 @@ test_prioritized_control_retirement(int with_seed)
 		unsigned char page[8192] = {0};
 		uint32_t shard = ps_shard_of(&seed);
 
-		ok = reserve_pin(0, PS_RETENTION_OWNER_READER, owner + 1, 1,
+		if (with_seed >= 2)
+			ok = ok && publish_retirement_artifact(&seed, WAL_TOTAL, with_seed == 3) &&
+				publish_retirement_artifact(&seed, seed_cutoff, with_seed == 3);
+		ok = ok && reserve_pin(0, PS_RETENTION_OWNER_READER, owner + 1, 1,
 						PS_RETENTION_RESOURCE_PAGE_HISTORY | PS_RETENTION_RESOURCE_WAL, seed_cutoff);
-		ps_lock_shard_wr(shard);
-		ok = ok && append_page(0, &seed, 0, page, WAL_TOTAL, NULL) == 0 &&
-			append_page(0, &seed, 0, page, seed_cutoff, NULL) == 0;
-		ps_unlock_shard(shard);
+		if (with_seed < 2)
+		{
+			ps_lock_shard_wr(shard);
+			ok = ok && append_page(0, &seed, 0, page, WAL_TOTAL, NULL) == 0 &&
+				append_page(0, &seed, 0, page, seed_cutoff, NULL) == 0;
+			ps_unlock_shard(shard);
+		}
 	}
 	close_store();
 	check(ok && ps_core_open(store) == 0, "reopen the complete control groups in immutable layers");
 	ps_core_set_metrics_header(&metrics);
+	/* Reproduce the large-store path: full materialization exceeds its
+	 * budget, so unrelated generic compaction cannot clean up the fixture. */
+	if (with_seed >= 2)
+		ps_test_set_legacy_record_limit(2);
 
 	for (int i = 0; i < 12 && status->reason != PS_CONTROL_RETIRE_PIN; i++)
 		(void) ps_core_maintenance();
@@ -2546,6 +2575,11 @@ test_prioritized_control_retirement(int with_seed)
 		  effective_floor(0, PS_RETENTION_RESOURCE_WAL) == old_redo,
 		  "the pinned group and its WAL remain eligible for recovery");
 
+	meta.forkNum = seed.klass;
+	meta.klass = PS_KLASS_ARTIFACT;
+	if (with_seed >= 2)
+		check(ps_test_page_version_count(0, &meta, PS_ARTIFACT_COMMIT_BLOCK) == 2,
+			  "reader pin protects the old lifecycle commit before release");
 	check(drop_wal_pin(0, owner, 1), "release the group's explicit reader dependency");
 	if (with_seed)
 	{
@@ -2556,16 +2590,21 @@ test_prioritized_control_retirement(int with_seed)
 		}
 		check(status->reason == PS_CONTROL_RETIRE_ARTIFACT &&
 			  status->dependency_lsn == WAL_TOTAL &&
-			  ps_test_page_version_count(0, &seed, 0) == 1 &&
+			  (with_seed >= 2 || ps_test_page_version_count(0, &seed, 0) == 1) &&
 			  effective_floor(0, PS_RETENTION_RESOURCE_WAL) == old_redo,
 			  "retire the obsolete seed before retiring the checkpoint it kept");
 	}
-	for (int i = 0; i < 100 && status->reason != PS_CONTROL_RETIRE_RETIRED; i++)
+	/* Other obsolete control groups can publish before the blocking group.
+	 * Wait for the actual floor, including the one-second no-progress retry,
+	 * rather than accepting an unrelated publication's RETIRED observation. */
+	for (int i = 0; i < (with_seed >= 2 ? 2000 : 100) &&
+		 (with_seed >= 2 ? effective_floor(0, PS_RETENTION_RESOURCE_WAL) <= old_redo :
+		  status->reason != PS_CONTROL_RETIRE_RETIRED); i++)
 	{
 		(void) ps_core_maintenance();
 		usleep(2000);
 	}
-	check(status->reason == PS_CONTROL_RETIRE_RETIRED &&
+	check((with_seed >= 2 || status->reason == PS_CONTROL_RETIRE_RETIRED) &&
 		  effective_floor(0, PS_RETENTION_RESOURCE_WAL) > old_redo,
 		  "the prioritized pass durably retires the old group");
 	/* Poll only the WAL reclaimer. With the one-second backoff still armed,
@@ -2578,6 +2617,127 @@ test_prioritized_control_retirement(int with_seed)
 	check(segment_count(store, 0) < 3 && status->reason == PS_CONTROL_RETIRE_NONE,
 		  "control publication wakes WAL GC within its short rearm window");
 	ps_core_set_metrics_header(NULL);
+	if (with_seed >= 2)
+	{
+		uint64_t floor = effective_floor(0, PS_RETENTION_RESOURCE_WAL);
+		uint64_t lsn = 0;
+		unsigned char page[8192];
+		int read_rc;
+
+		check(ps_test_page_version_count(0, &meta, PS_ARTIFACT_COMMIT_BLOCK) == 1,
+			  "retire obsolete lifecycle commit even when it has no data fence");
+		close_store();
+		check(ps_core_open(store) == 0 &&
+			  ps_test_page_version_count(0, &meta, PS_ARTIFACT_COMMIT_BLOCK) == 1 &&
+			  effective_floor(0, PS_RETENTION_RESOURCE_WAL) == floor &&
+			  segment_count(store, 0) < 3,
+			  "restart cannot resurrect the retired artifact cap or its WAL dependency");
+		ps_lock_shard_rd(ps_shard_of(&seed));
+		read_rc = read_resolve(0, &seed, 0, seed_cutoff, 0, page, &lsn);
+		ps_unlock_shard(ps_shard_of(&seed));
+		check(with_seed == 3 ? read_rc == 0 : read_rc == 1 && lsn == seed_cutoff,
+			  "restart preserves the retained generation, including an empty generation");
+	}
+	ps_test_set_legacy_record_limit(0);
+	close_store();
+	remove_tree(store);
+}
+
+/* Admission fences belong to checkpoint publication, not every ordinary
+ * pg_control image/note update. Exercise both an absent fence history and
+ * an absent fence at one LSN, without allowing generic compaction to help. */
+static void
+test_optional_control_fence(int newer_fences, int missing_primary)
+{
+	char store[TEST_STORE_PATH_MAX] = "pagestore-optional-fence-XXXXXX";
+	const uint64_t old_redo = WAL_SEGMENT / 2;
+	const uint64_t latest = WAL_TOTAL + 25 * 8192;
+	PsKey key = {.klass = PS_KLASS_CONTROL};
+	PsShmHeader metrics = {0};
+	unsigned char page[8192] = {0};
+	uint64_t oldest = 0;
+	uint32_t total = 0, kept = 0;
+	int oldest_kept = -1, ok;
+	unsigned int before;
+	struct timespec start, now;
+
+	configure_core();
+	compact_layers = 1000;
+	ok = prepare_store(store, 0, 0, 0, 1);
+	if (missing_primary < 0)
+		ok = ok && write_control(0, WAL_TOTAL, old_redo);
+	else
+	{
+		uint32_t block = missing_primary == PS_CONTROL_IMAGE_BLOCK ?
+			PS_REDO_NOTE_BLOCK : PS_CONTROL_IMAGE_BLOCK;
+
+		memcpy(page, &old_redo, sizeof(old_redo));
+		ps_lock_shard_wr(ps_shard_of(&key));
+		ok = ok && append_page(0, &key, block, page, WAL_TOTAL, NULL) == 0;
+		ps_unlock_shard(ps_shard_of(&key));
+	}
+	for (uint32_t i = 1; i <= 25 && ok; i++)
+		ok = write_control(0, WAL_TOTAL + i * 8192, WAL_TOTAL + (i - 1) * 8192) &&
+			(!newer_fences || write_control_fence(WAL_TOTAL + i * 8192,
+				WAL_TOTAL + (i - 1) * 8192));
+	ok = ok && append_wal_bytes(0, WAL_TOTAL, 26 * 8192) &&
+		wal_index_progress(0, WAL_TOTAL, WAL_TOTAL + 26 * 8192);
+	close_store();
+	check(ok && ps_core_open(store) == 0, "open control history without an optional admission fence");
+	ps_test_set_legacy_record_limit(2);
+	ps_core_set_metrics_header(&metrics);
+	before = segment_count(store, 0);
+	if (missing_primary < 0)
+	{
+		check(reserve_pin(0, PS_RETENTION_OWNER_READER, 979, 1,
+			PS_RETENTION_RESOURCE_PAGE_HISTORY | PS_RETENTION_RESOURCE_WAL, WAL_TOTAL),
+			"protect the image/note pair without an admission fence");
+		for (int i = 0; i < 12; i++)
+			(void) ps_core_maintenance();
+		check(segment_count(store, 0) == before &&
+			effective_floor(0, PS_RETENTION_RESOURCE_WAL) == old_redo,
+			"missing optional fence does not bypass a reader dependency");
+		check(drop_wal_pin(0, 979, 1), "release the old pair's reader dependency");
+		check(ps_test_control_note_plan(0, &oldest, &total, &kept, &oldest_kept) == 0 &&
+			oldest == WAL_TOTAL && oldest_kept == 0,
+			"global logical retention proof makes the unfenced old pair obsolete");
+	}
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	do
+	{
+		(void) ps_core_maintenance();
+		usleep(2000);
+		clock_gettime(CLOCK_MONOTONIC, &now);
+	} while (now.tv_sec - start.tv_sec < 4 && segment_count(store, 0) >= before);
+	if (missing_primary < 0)
+	{
+		uint64_t floor = effective_floor(0, PS_RETENTION_RESOURCE_WAL);
+		unsigned int after = segment_count(store, 0);
+
+		check(floor > old_redo && after < before,
+			"bounded retirement removes an obsolete image/note pair and reclaims WAL");
+		ps_core_set_metrics_header(NULL);
+		close_store();
+		check(ps_core_open(store) == 0 &&
+			effective_floor(0, PS_RETENTION_RESOURCE_WAL) == floor &&
+			segment_count(store, 0) == after,
+			"retired unfenced pair and WAL remain retired across restart");
+		for (uint32_t block = 0; block < 2; block++)
+		{
+			uint64_t lsn = 0;
+			int rc;
+
+			ps_lock_shard_rd(ps_shard_of(&key));
+			rc = read_resolve(0, &key, block, latest, 0, page, &lsn);
+			ps_unlock_shard(ps_shard_of(&key));
+			check(rc == 1 && lsn == latest, "newest control image and note remain readable");
+		}
+	}
+	else
+		check(segment_count(store, 0) == before,
+			"a missing required image or note still prevents bounded retirement");
+	ps_core_set_metrics_header(NULL);
+	ps_test_set_legacy_record_limit(0);
 	close_store();
 	remove_tree(store);
 }
@@ -4763,6 +4923,22 @@ test_materializer_retains_replay_proof_interval(void)
 int
 main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "--optional-control-fence") == 0)
+	{
+		test_optional_control_fence(0, -1);
+		test_optional_control_fence(1, -1);
+		test_optional_control_fence(1, PS_CONTROL_IMAGE_BLOCK);
+		test_optional_control_fence(1, PS_REDO_NOTE_BLOCK);
+		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
+		return failed != 0;
+	}
+	if (argc == 2 && strcmp(argv[1], "--artifact-control-retirement") == 0)
+	{
+		test_prioritized_control_retirement(2);
+		test_prioritized_control_retirement(3);
+		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
+		return failed != 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--control-prefetch-relation") == 0)
 	{
 		test_control_prefetch_relation_write();
@@ -4879,6 +5055,12 @@ main(int argc, char **argv)
 	}
 	test_explicit_wal_vacuum();
 	test_control_prefetch_relation_write();
+	test_prioritized_control_retirement(2);
+	test_prioritized_control_retirement(3);
+	test_optional_control_fence(0, -1);
+	test_optional_control_fence(1, -1);
+	test_optional_control_fence(1, PS_CONTROL_IMAGE_BLOCK);
+	test_optional_control_fence(1, PS_REDO_NOTE_BLOCK);
 	test_control_coverage_preflight();
 	test_archive_progress_marker_authority();
 	check(ps_test_walidx_raw_first() == 0, "sorted WAL dependency summary matches full scan");
