@@ -510,6 +510,8 @@ test('pagestore_control_group_crash', pagestore_wal_reclaim_core_test,
   args: ['--control-crash'], suite: ['pagestore'], timeout: 45)
 test('pagestore_control_group_race', pagestore_wal_reclaim_core_test,
   args: ['--control-race'], suite: ['pagestore'], timeout: 30)
+test('pagestore_control_prefetch_relation', pagestore_wal_reclaim_core_test,
+  args: ['--control-prefetch-relation'], suite: ['pagestore'], timeout: 30)
 test('pagestore_control_prefetch_race', pagestore_wal_reclaim_core_test,
   args: ['--control-prefetch-race'], suite: ['pagestore'], timeout: 30)
 test('pagestore_archive_progress_authority',
