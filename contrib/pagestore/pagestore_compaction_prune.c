@@ -186,6 +186,46 @@ done:
 	return rc;
 }
 
+/* Exact identities are sorted by key, block, LSN and admission sequence.
+ * Durable descriptor bounds can disprove coverage without opening an index.
+ * Invalid bounds prove nothing and must still reach the verifying cursor. */
+static int
+coverage_layer_relevant(const PsCompactionCoverage *scan, const PsLayerDesc *layer)
+{
+	CoverageIdentity first = {0}, last = {0};
+	uint32_t lo = 0, hi = scan->nidentities;
+
+	first.identity.key = layer->start_key;
+	first.identity.block = layer->start_block;
+	last.identity.key = layer->end_key;
+	last.identity.block = layer->end_block;
+	last.identity.lsn = UINT64_MAX;
+	last.identity.admission_seq = UINT64_MAX;
+	if (layer->start_block > layer->end_block ||
+		coverage_identity_cmp(&first, &last) > 0)
+		return 1;
+	while (lo < hi)
+	{
+		uint32_t mid = lo + (hi - lo) / 2;
+
+		if (coverage_identity_cmp(&scan->identities[mid], &first) < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	for (uint32_t i = lo; i < scan->nidentities &&
+		 coverage_identity_cmp(&scan->identities[i], &last) <= 0; i++)
+	{
+		const PsImgIndexEnt *identity = &scan->identities[i].identity;
+
+		if (identity->block >= layer->start_block && identity->block <= layer->end_block &&
+			(layer->lsn_start > layer->lsn_end ||
+			 (identity->lsn >= layer->lsn_start && identity->lsn <= layer->lsn_end)))
+			return 1;
+	}
+	return 0;
+}
+
 int
 ps_compaction_coverage_step(PsCompactionCoverage *scan, uint32_t max_work)
 {
@@ -224,6 +264,15 @@ ps_compaction_coverage_step(PsCompactionCoverage *scan, uint32_t max_work)
 					}
 					continue;
 				}
+			}
+			else if (!coverage_layer_relevant(scan, &scan->layers[scan->current]))
+			{
+				if (++scan->current == scan->nlayers)
+				{
+					scan->state = 1;
+					return 0;
+				}
+				continue;
 			}
 			if (ps_image_index_cursor_open_staged(&scan->layers[scan->current], &scan->cursor) != 0)
 				goto fail;

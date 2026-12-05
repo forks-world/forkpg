@@ -6122,33 +6122,30 @@ materialize_compaction_inputs(uint32_t timeline, uint32_t shard, uint64_t *recor
 	__atomic_fetch_add(&test_compaction_materialize_count, 1, __ATOMIC_RELAXED);
 
 	ps_lock_map_rd();
+	if (!ps_timeline_live(timeline) || count_image_layers(timeline, shard) == 0)
+	{
+		ps_unlock_map();
+		return 0;
+	}
+	layers = calloc(count_image_layers(timeline, shard), sizeof(*layers));
+	if (layers == NULL)
+	{
+		ps_unlock_map();
+		return -1;
+	}
 	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
 	{
 		PsLayerDesc *d = &ps_layer_map.layers[i];
 
-		if (ps_timeline_live(timeline) && d->kind == PS_LAYER_IMAGE &&
-			!d->deleting &&
+		if (d->kind == PS_LAYER_IMAGE && !d->deleting &&
 			d->timeline == timeline && layer_shard_from_id(d->layer_id) == shard)
 		{
-			PsLayerDesc *nlayers_ptr;
-
-			nlayers_ptr = realloc(layers, (size_t) (nlayers + 1) * sizeof(*layers));
-			if (nlayers_ptr == NULL)
-			{
-				ps_unlock_map();
-				goto out;
-			}
-			layers = nlayers_ptr;
 			layers[nlayers++] = *d;
 			__atomic_add_fetch(&d->cache_readers, 1, __ATOMIC_ACQ_REL);
 		}
 	}
 	ps_unlock_map();
-	if (nlayers == 0)
-	{
-		free(layers);
-		return 0;
-	}
+	qsort(layers, nlayers, sizeof(*layers), compact_layer_id_cmp);
 
 	for (uint32_t i = 0; i < nlayers; i++)
 	{
@@ -6183,20 +6180,24 @@ materialize_compaction_inputs(uint32_t timeline, uint32_t shard, uint64_t *recor
 
 out:
 	ps_lock_map_wr();
-	for (uint32_t i = 0; i < nlayers; i++)
-		for (uint32_t j = 0; j < ps_layer_map.nlayers; j++)
-			if (ps_layer_map.layers[j].layer_id == layers[i].layer_id)
-			{
-				__atomic_sub_fetch(&ps_layer_map.layers[j].cache_readers, 1,
-								   __ATOMIC_ACQ_REL);
-				if (layers[i].data_verified)
-					ps_layer_map.layers[j].data_verified = true;
-				if (tier_local_location(&ps_layer_map.layers[j]) == NULL &&
-					ps_layer_store->layer_exists_local != NULL &&
-					ps_layer_store->layer_exists_local(layers[i].layer_id) == 1)
-					ps_layer_map.layers[j].cache_resident = true;
-				break;
-			}
+	/* One map walk and indexed lookup release the snapshot's pins, including
+	 * after an early budget rejection or I/O error. */
+	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+	{
+		PsLayerDesc key = {.layer_id = ps_layer_map.layers[i].layer_id};
+		const PsLayerDesc *snapshot = bsearch(&key, layers, nlayers,
+											 sizeof(*layers), compact_layer_id_cmp);
+
+		if (snapshot == NULL)
+			continue;
+		__atomic_sub_fetch(&ps_layer_map.layers[i].cache_readers, 1, __ATOMIC_ACQ_REL);
+		if (snapshot->data_verified)
+			ps_layer_map.layers[i].data_verified = true;
+		if (tier_local_location(&ps_layer_map.layers[i]) == NULL &&
+			ps_layer_store->layer_exists_local != NULL &&
+			ps_layer_store->layer_exists_local(snapshot->layer_id) == 1)
+			ps_layer_map.layers[i].cache_resident = true;
+	}
 	ps_unlock_map();
 	free(layers);
 	return rc;
@@ -25030,7 +25031,7 @@ static int
 control_redo_prefetch_unlocked(uint32_t timeline, uint32_t shard,
 	const PsKey *key, uint64_t floor, ControlRedoPrefetch *prefetch)
 {
-	ControlNoteLayers index = {0};
+	ControlNoteLayers index = {0}, current_index = {0};
 	PsControlChainPlan image_plan = {0};
 	PsHistoryFence *fences = NULL;
 	uint32_t nfences = 0;
@@ -25040,21 +25041,19 @@ control_redo_prefetch_unlocked(uint32_t timeline, uint32_t shard,
 	PageVer *versions = NULL;
 	unsigned char *page = NULL;
 	uint64_t *segment_tokens = NULL;
-	PsLayerDesc *map = NULL;
 	uint64_t *pins = NULL;
 	uint64_t page_epoch = g_shards[shard].page_index_epoch;
-	uint64_t admission_epoch, timeline_epoch, retention_epoch, incarnation, current_floor;
+	uint64_t timeline_epoch, retention_epoch, incarnation, current_floor;
 	uint64_t current_retention, current_incarnation;
 	PsTimelineState state;
-	uint32_t map_count = ps_layer_map.nlayers, npins = 0;
+	uint32_t npins = 0;
 	int rc = -1;
 
 	memset(prefetch, 0, sizeof(*prefetch));
-	if (!notes || notes->nver <= 0 || map_count == 0 || page_epoch == UINT64_MAX ||
+	if (!notes || notes->nver <= 0 || ps_layer_map.nlayers == 0 || page_epoch == UINT64_MAX ||
 		ps_retention_epoch(&retention_epoch) != 0 ||
 		!ps_timeline_state(timeline, &state, &incarnation) || state != PS_TIMELINE_LIVE)
 		return -1;
-	admission_epoch = __atomic_load_n(&next_admission_seq, __ATOMIC_ACQUIRE);
 	timeline_epoch = __atomic_load_n(&page_view_timeline_epoch, __ATOMIC_ACQUIRE);
 	prefetch->count = (uint32_t) notes->nver;
 	if (sizeof(*versions) > SIZE_MAX / (size_t) prefetch->count)
@@ -25094,19 +25093,17 @@ control_redo_prefetch_unlocked(uint32_t timeline, uint32_t shard,
 	segment_tokens = calloc(prefetch->count, sizeof(*segment_tokens));
 	prefetch->values = calloc(prefetch->count, sizeof(*prefetch->values));
 	prefetch->valid = calloc(prefetch->count, 1);
-	map = calloc(map_count ? map_count : 1, sizeof(*map));
-	if (!versions || !page || !segment_tokens || !prefetch->values || !prefetch->valid || !map ||
+	if (!versions || !page || !segment_tokens || !prefetch->values || !prefetch->valid ||
 		control_note_layers_open(timeline, key, &index) != 0)
 		goto done_locked;
 	pins = calloc(index.count ? index.count : 1, sizeof(*pins));
 	if (!pins)
 		goto done_locked;
 	memcpy(versions, notes->vers, (size_t) prefetch->count * sizeof(*versions));
-	memcpy(map, ps_layer_map.layers, (size_t) map_count * sizeof(*map));
 	for (uint32_t i = 0; i < index.count; i++)
 		pins[i] = index.items[i].desc.layer_id;
 	qsort(pins, index.count, sizeof(*pins), cmp_u64);
-	for (uint32_t i = 0; i < map_count; i++)
+	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
 		if (bsearch(&ps_layer_map.layers[i].layer_id, pins, index.count,
 				sizeof(*pins), cmp_u64))
 		{
@@ -25152,19 +25149,36 @@ control_redo_prefetch_unlocked(uint32_t timeline, uint32_t shard,
 		ps_lock_shard_wr(s);
 	pthread_rwlock_rdlock(&page_prune_lock);
 	ps_lock_map_wr();
-	if (page_epoch != g_shards[shard].page_index_epoch ||
-		admission_epoch != __atomic_load_n(&next_admission_seq, __ATOMIC_ACQUIRE) ||
+	/* This phase only fetches immutable note payloads. Its caller rebuilds
+	 * the control plan and captures the publication fence after we return.
+	 * Validate the exact note tuples and their source set; unrelated page
+	 * admissions must not invalidate these already verified bytes. */
+	notes = page_find(timeline, key, PS_CONTROL_NOTE_BLOCK);
+	if (!notes || (uint32_t) notes->nver != prefetch->count ||
 		timeline_epoch != __atomic_load_n(&page_view_timeline_epoch, __ATOMIC_ACQUIRE) ||
 		ps_retention_epoch(&current_retention) != 0 || current_retention != retention_epoch ||
 		!ps_timeline_state(timeline, &state, &current_incarnation) ||
 		state != PS_TIMELINE_LIVE || current_incarnation != incarnation ||
 		retention_effective_floor_internal(timeline, PS_RETENTION_RESOURCE_PAGE_HISTORY,
 			&current_floor, 1, NULL, NULL) != 0 || current_floor != floor ||
-		ps_layer_map.nlayers != map_count)
+		control_note_layers_open(timeline, key, &current_index) != 0 ||
+		current_index.count != index.count)
 		goto done_locked;
-	for (uint32_t i = 0; i < map_count; i++)
-		if (!ps_image_snapshot_descriptor_equal(&map[i], &ps_layer_map.layers[i]))
+	for (uint32_t i = 0; i < index.count; i++)
+		if (!ps_image_snapshot_descriptor_equal(&index.items[i].desc,
+											   &current_index.items[i].desc))
 			goto done_locked;
+	for (uint32_t i = 0; i < prefetch->count; i++)
+	{
+		const PageVer *current = &notes->vers[i];
+		const PageVer *snapshot = &versions[i];
+
+		if (current->lsn != snapshot->lsn ||
+			current->admission_seq != snapshot->admission_seq ||
+			current->shard != snapshot->shard || current->seg != snapshot->seg ||
+			current->off != snapshot->off)
+			goto done_locked;
+	}
 	for (uint32_t i = 0; i < prefetch->count; i++)
 		if (prefetch->valid[i] && versions[i].seg >= 0)
 		{
@@ -25189,10 +25203,11 @@ done_locked:
 				__atomic_sub_fetch(&ps_layer_map.layers[i].cache_readers, 1, __ATOMIC_ACQ_REL);
 	free(index.items);
 	free(index.scratch);
+	free(current_index.items);
+	free(current_index.scratch);
 	free(versions);
 	free(page);
 	free(segment_tokens);
-	free(map);
 	free(pins);
 	if (rc != 0)
 	{
@@ -25258,6 +25273,22 @@ control_retirement_describe_fence(uint32_t timeline, const PsControlChainPlan *p
 			break;
 		}
 	}
+}
+
+/* Stop an already-invalid proof before opening further layer indexes.
+ * The final locked publication checks remain authoritative. */
+static int
+control_coverage_scan(PsCompactionCoverage *scan, uint64_t admission_epoch)
+{
+	int rc;
+
+	do
+	{
+		if (admission_epoch != __atomic_load_n(&next_admission_seq, __ATOMIC_ACQUIRE))
+			return -1;
+		rc = ps_compaction_coverage_step(scan, 128);
+	} while (rc == 1);
+	return rc;
 }
 
 static int
@@ -25458,6 +25489,13 @@ compact_control_pairs_bounded(uint32_t timeline, uint32_t shard, uint64_t floor,
 	}
 	if (nfirst > PS_BOUNDED_PRUNE_MAX_DROPPED)
 		goto done;
+	/* Prove and retire only this batch. The remaining obsolete groups stay
+	 * intact and become candidates on later turns. Including the whole
+	 * backlog in drop_scan would reread it for every small publication. */
+	ncandidates = nfirst;
+	page_epoch = g_shards[shard].page_index_epoch;
+	if (page_epoch == UINT64_MAX)
+		goto done;
 	captured.timeline_epoch = __atomic_load_n(&page_view_timeline_epoch, __ATOMIC_ACQUIRE);
 	captured.admission_epoch = __atomic_load_n(&next_admission_seq, __ATOMIC_ACQUIRE);
 	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
@@ -25511,7 +25549,7 @@ compact_control_pairs_bounded(uint32_t timeline, uint32_t shard, uint64_t floor,
 	pthread_rwlock_unlock(&page_prune_lock);
 	for (uint32_t s = core_shards(); s > 0; s--)
 		ps_unlock_shard(s - 1);
-	do { scan_rc = ps_compaction_coverage_step(scan, 128); } while (scan_rc == 1);
+	scan_rc = control_coverage_scan(scan, captured.admission_epoch);
 	if (scan_rc == 0)
 	{
 		int found = ps_compaction_coverage_select_found_sources(scan, UINT32_MAX,
@@ -25528,7 +25566,7 @@ compact_control_pairs_bounded(uint32_t timeline, uint32_t shard, uint64_t floor,
 			{
 				int drop_rc;
 
-				do { drop_rc = ps_compaction_coverage_step(drop_scan, 128); } while (drop_rc == 1);
+				drop_rc = control_coverage_scan(drop_scan, captured.admission_epoch);
 				if (drop_rc == 0 && ps_compaction_coverage_results(drop_scan, coverage, ncandidates) == 0)
 					for (uint32_t first = 0; first < ncandidates;)
 					{
@@ -25566,8 +25604,7 @@ compact_control_pairs_bounded(uint32_t timeline, uint32_t shard, uint64_t floor,
 		if (plan_rc == 0 && ps_compaction_coverage_open(layers, nlayers, selected,
 				winner_ids, stage.nselected, &winner_scan) == 0)
 		{
-			do { winner_rc = ps_compaction_coverage_step(winner_scan, 128); }
-			while (winner_rc == 1);
+			winner_rc = control_coverage_scan(winner_scan, captured.admission_epoch);
 			winner_valid = winner_rc == 0 && ps_compaction_coverage_selected_winners_valid(
 					winner_scan, stage.selected, stage.nselected);
 			if (!winner_valid)

@@ -2295,10 +2295,58 @@ write_during_control_compaction(void *arg)
 }
 
 static void
+relation_write_during_control_prefetch(void *arg)
+{
+	unsigned int *writes = arg;
+
+	check(write_page_key(0, 99123, 0, WAL_TOTAL + 26 * 8192),
+		  "append unrelated relation bytes during control payload prefetch");
+	(*writes)++;
+}
+
+static void
+test_control_prefetch_relation_write(void)
+{
+	char store[TEST_STORE_PATH_MAX] = "pagestore-control-prefetch-relation-XXXXXX";
+	unsigned int writes = 0;
+	uint64_t before;
+	int ok;
+
+	configure_core();
+	ok = prepare_store(store, WAL_SEGMENT / 2, 0, 0, 1) &&
+		write_control_fence(WAL_TOTAL, WAL_SEGMENT / 2) &&
+		write_page_key(0, 99123, 0, WAL_TOTAL);
+	for (uint32_t i = 1; i <= 25 && ok; i++)
+		ok = write_control(0, WAL_TOTAL + (uint64_t) i * 8192,
+						   WAL_TOTAL + (uint64_t) (i - 1) * 8192) &&
+			write_control_fence(WAL_TOTAL + (uint64_t) i * 8192,
+							WAL_TOTAL + (uint64_t) (i - 1) * 8192);
+	ok = ok && append_wal_bytes(0, WAL_TOTAL, 26 * 8192) &&
+		wal_index_progress(0, WAL_TOTAL, WAL_TOTAL + 26 * 8192);
+	close_store();
+	check(ok && ps_core_open(store) == 0, "prepare control payload prefetch under relation traffic");
+	flush_pages = 100000;
+	ps_test_set_legacy_record_limit(2);
+	before = ps_test_bounded_prune_published_count();
+	ps_test_set_control_prefetch_hook(relation_write_during_control_prefetch, &writes);
+	for (int i = 0; i < 10 && ps_test_bounded_prune_published_count() == before; i++)
+		(void) ps_core_maintenance();
+	ps_test_set_control_prefetch_hook(NULL, NULL);
+	check(writes > 0 && ps_test_bounded_prune_published_count() > before &&
+		  effective_floor(0, PS_RETENTION_RESOURCE_WAL) > WAL_SEGMENT / 2,
+		  "unrelated relation admissions cannot starve a control payload prefetch");	check(maintenance_until_count(store, 0, 0),
+		  "control retirement under relation traffic releases the old WAL segments");
+	ps_test_set_legacy_record_limit(0);
+	close_store();
+	remove_tree(store);
+}
+
+static void
 test_control_compaction_concurrent_change(int writer, int prefetch)
 {
 	char store[TEST_STORE_PATH_MAX] = "pagestore-control-race-XXXXXX";
-	uint64_t before;
+	uint64_t before, restart_floor;
+	unsigned int restart_segments;
 	int pinned = 0, ok;
 
 	configure_core();
@@ -2329,12 +2377,32 @@ test_control_compaction_concurrent_change(int writer, int prefetch)
 		  effective_floor(0, PS_RETENTION_RESOURCE_WAL) == WAL_SEGMENT / 2 &&
 		  segment_count(store, 0) == 3,
 		  "concurrent control change aborts staged pruning before publication");
+	if (writer)
+	{
+		struct timespec start, now;
+		double elapsed = 0;
+
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		while (segment_count(store, 0) >= 3 && elapsed < 5)
+		{
+			(void) ps_core_maintenance();
+			usleep(1000);
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			elapsed = (double) (now.tv_sec - start.tv_sec) +
+				(double) (now.tv_nsec - start.tv_nsec) / 1e9;
+		}
+		check(segment_count(store, 0) < 3 &&
+			  effective_floor(0, PS_RETENTION_RESOURCE_WAL) > WAL_SEGMENT / 2,
+			  "retry after a control mutation retires the old note and reclaims WAL");
+	}
 	ps_test_set_legacy_record_limit(0);
+	restart_floor = effective_floor(0, PS_RETENTION_RESOURCE_WAL);
+	restart_segments = segment_count(store, 0);
 	close_store();
 	check(ps_core_open(store) == 0 &&
-		  effective_floor(0, PS_RETENTION_RESOURCE_WAL) == WAL_SEGMENT / 2 &&
-		  segment_count(store, 0) == 3,
-		  "concurrent control change and protected WAL survive restart");
+		  effective_floor(0, PS_RETENTION_RESOURCE_WAL) == restart_floor &&
+		  segment_count(store, 0) == restart_segments,
+		  "restart preserves the protected or successfully reclaimed WAL history");
 	close_store();
 	remove_tree(store);
 }
@@ -4695,6 +4763,12 @@ test_materializer_retains_replay_proof_interval(void)
 int
 main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "--control-prefetch-relation") == 0)
+	{
+		test_control_prefetch_relation_write();
+		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
+		return failed != 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--explicit-vacuum") == 0)
 	{
 		test_explicit_wal_vacuum();
@@ -4804,6 +4878,7 @@ main(int argc, char **argv)
 		return failed != 0;
 	}
 	test_explicit_wal_vacuum();
+	test_control_prefetch_relation_write();
 	test_control_coverage_preflight();
 	test_archive_progress_marker_authority();
 	check(ps_test_walidx_raw_first() == 0, "sorted WAL dependency summary matches full scan");
