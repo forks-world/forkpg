@@ -762,7 +762,11 @@ ps_compaction_control_plan_open(const PsLayerDesc *layers, uint32_t count,
 	for (uint32_t i = 0; i < ndrop; i++)
 	{
 		if ((drop[i].key.klass != PS_KLASS_CONTROL || drop[i].block >= PS_CONTROL_PAIRED_BLOCKS) &&
-			drop[i].key.klass != PS_KLASS_READER_SNAPSHOT && drop[i].key.klass != PS_KLASS_SLRU)
+			drop[i].key.klass != PS_KLASS_READER_SNAPSHOT && drop[i].key.klass != PS_KLASS_SLRU &&
+			!(drop[i].key.klass == PS_KLASS_ARTIFACT &&
+			  (drop[i].key.forkNum == PS_KLASS_READER_SNAPSHOT ||
+			   drop[i].key.forkNum == PS_KLASS_SLRU) &&
+			  (drop[i].block == PS_ARTIFACT_BEGIN_BLOCK || drop[i].block == PS_ARTIFACT_COMMIT_BLOCK)))
 			goto fail;
 		plan->control_drop[i].identity = drop[i];
 	}

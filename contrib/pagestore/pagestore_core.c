@@ -26512,6 +26512,16 @@ artifact_fence_snapshot(uint32_t timeline, uint64_t **lsns_out,
 	return 0;
 }
 
+/* Lifecycle metadata has its own durable versions, and can outlive every
+ * data page of a generation (including a generation published empty). */
+static int
+retirement_artifact_key(const PsKey *key)
+{
+	return artifact_data_key(key) ||
+		(key->klass == PS_KLASS_ARTIFACT &&
+		 (key->forkNum == PS_KLASS_SLRU || key->forkNum == PS_KLASS_READER_SNAPSHOT));
+}
+
 /* Reuse the established whole-object artifact policy on a bounded in-memory
  * metadata snapshot, then propose only obsolete versions at the oldest fence.
  * Payloads and unrelated objects are not gathered. Caller holds all shard,
@@ -26543,6 +26553,26 @@ oldest_artifact_candidates(uint32_t timeline, uint32_t shard, uint64_t floor,
 			pending = artifact_fences[i].pending;
 		}
 	pthread_mutex_unlock(&artifact_fence_lock);
+	/* A committed lifecycle record remains control-era authority until that
+	 * exact record is durably retired. Data-only fences omit empty and already
+	 * reclaimed generations, so consult these registrations as well. Never
+	 * forget a cap here: page_remove_compacted_versions does so after the
+	 * normal publication proof has retired its COMMIT identity. */
+	pthread_mutex_lock(&artifact_caps_lock);
+	if (artifact_caps_poisoned)
+	{
+		pthread_mutex_unlock(&artifact_caps_lock);
+		return -1;
+	}
+	for (uint32_t i = 0; i < nartifact_caps; i++)
+		if (artifact_caps[i].timeline == timeline && artifact_caps[i].commit_seq &&
+			(cutoff == 0 || artifact_caps[i].lsn == cutoff) &&
+			artifact_caps[i].lsn < oldest)
+		{
+			oldest = artifact_caps[i].lsn;
+			pending = 0;
+		}
+	pthread_mutex_unlock(&artifact_caps_lock);
 	if (getenv("PAGESTORE_BENCH_RECOVERY") != NULL && oldest != last_reported_oldest)
 	{
 		last_reported_oldest = oldest;
@@ -26563,8 +26593,7 @@ oldest_artifact_candidates(uint32_t timeline, uint32_t shard, uint64_t floor,
 			bool found = false, too_large = false;
 			int plan_rc;
 
-			if (entry->timeline != timeline ||
-				(entry->key.klass != PS_KLASS_READER_SNAPSHOT && entry->key.klass != PS_KLASS_SLRU))
+			if (entry->timeline != timeline || !retirement_artifact_key(&entry->key))
 				continue;
 			for (int i = 0; i < entry->nver; i++)
 				if (entry->vers[i].lsn == oldest)
@@ -26620,8 +26649,7 @@ oldest_artifact_candidates(uint32_t timeline, uint32_t shard, uint64_t floor,
 				PageEnt *page;
 				bool durable = true;
 
-				if (v->lsn != oldest ||
-					(v->key.klass != PS_KLASS_READER_SNAPSHOT && v->key.klass != PS_KLASS_SLRU))
+				if (v->lsn != oldest || !retirement_artifact_key(&v->key))
 					continue;
 				page = page_find(timeline, &v->key, v->block);
 				if (!page)
