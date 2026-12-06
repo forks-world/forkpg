@@ -3014,6 +3014,59 @@ test_optional_control_fence(int newer_fences, int missing_primary)
 	remove_tree(store);
 }
 
+/* Broad descriptor bounds must not reduce a full retirement batch to one
+ * group when verified indexes show that the actual source set fits. */
+static void
+test_overlapping_control_retirement(void)
+{
+	char store[TEST_STORE_PATH_MAX] = "pagestore-control-overlap-XXXXXX";
+	const uint32_t versions = 64;
+	PsKey key = {.klass = PS_KLASS_CONTROL};
+	uint32_t before, after;
+	uint64_t floor = 0;
+	struct timespec begin, end;
+	int ok;
+
+	configure_core();
+	compact_layers = 1000;
+	ok = prepare_store(store, WAL_SEGMENT / 2, 0, 0, 1) &&
+		write_control_fence(WAL_TOTAL, WAL_SEGMENT / 2);
+	for (uint32_t i = 1; i < versions && ok; i++)
+	{
+		uint64_t version = WAL_TOTAL + (uint64_t) i * WAL_SEGMENT;
+
+		ok = write_control(0, version, version) && write_control_fence(version, version);
+	}
+	ok = ok && append_wal_bytes(0, WAL_TOTAL, versions * WAL_SEGMENT) &&
+		wal_index_progress(0, WAL_TOTAL, WAL_TOTAL + (uint64_t) versions * WAL_SEGMENT);
+	close_store();
+	check(ok && ps_core_open(store) == 0, "recover overlapping control retirement history");
+	ps_lock_map_wr();
+	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+	{
+		ps_layer_map.layers[i].lsn_start = WAL_TOTAL;
+		ps_layer_map.layers[i].lsn_end = WAL_TOTAL + (uint64_t) versions * WAL_SEGMENT;
+	}
+	ps_unlock_map();
+	before = ps_test_page_version_count(0, &key, PS_REDO_NOTE_BLOCK);
+	clock_gettime(CLOCK_MONOTONIC, &begin);
+	check(ps_core_wal_vacuum() > 0, "retire WAL-blocking control groups in a finite vacuum turn");
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	after = ps_test_page_version_count(0, &key, PS_REDO_NOTE_BLOCK);
+	check(before >= after && before - after >= 20,
+		  "actual source identities retain a full batch despite broad LSN bounds");
+	check(wal_retain_floor(0, &floor) == 0 && floor >= WAL_TOTAL + 20 * WAL_SEGMENT,
+		  "a batched retirement advances the retained redo through multiple segments");
+	fprintf(stderr, "BENCH control_overlap groups=%u retired=%u floor=%llu seconds=%.6f\n",
+		before, before - after, (unsigned long long) floor,
+		end.tv_sec - begin.tv_sec + (end.tv_nsec - begin.tv_nsec) / 1e9);
+	usleep(30000); /* publication re-arms the existing finite retry delay */
+	check(ps_test_wal_reclaim_maintenance() > 0 && segment_count(store, 0) <= versions - 20,
+		  "the larger proved prefix physically reclaims more WAL in one pass");
+	close_store();
+	remove_tree(store);
+}
+
 static void
 test_control_layer_backlog(int pinned, int generic_provider, uint32_t versions, int benchmark)
 {
@@ -5301,6 +5354,12 @@ main(int argc, char **argv)
 	{
 		test_delete_interrupts_reclaim(0);
 		test_delete_interrupts_reclaim(1);
+		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
+		return failed != 0;
+	}
+	if (argc == 2 && strcmp(argv[1], "--control-retirement-overlap") == 0)
+	{
+		test_overlapping_control_retirement();
 		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
 		return failed != 0;
 	}
