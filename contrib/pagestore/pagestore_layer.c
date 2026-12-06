@@ -167,6 +167,12 @@ layer_covers(const PsLayerDesc *d, const PsKey *key, uint32_t block)
 	return 1;
 }
 
+int
+ps_image_layer_may_contain(const PsLayerDesc *layer, const PsKey *key, uint32_t block)
+{
+	return layer_covers(layer, key, block);
+}
+
 /* The block bounds are global for the whole key range, not paired with the
  * endpoint keys.  Disjointness in either dimension proves that the layers
  * cannot contain the same page identity.  Invalid bounds prove nothing. */
