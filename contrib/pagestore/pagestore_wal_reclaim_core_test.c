@@ -4039,6 +4039,108 @@ maintenance_thread(void *arg)
 	return NULL;
 }
 
+typedef struct DeleteReclaimGate
+{
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+	unsigned int reads;
+	int entered, release, queued, deleted;
+} DeleteReclaimGate;
+
+static void
+pause_first_reclaim_note(void *arg)
+{
+	DeleteReclaimGate *gate = arg;
+
+	pthread_mutex_lock(&gate->mutex);
+	if (++gate->reads == 1)
+	{
+		gate->entered = 1;
+		pthread_cond_broadcast(&gate->cond);
+		while (!gate->release)
+			pthread_cond_wait(&gate->cond, &gate->mutex);
+	}
+	pthread_mutex_unlock(&gate->mutex);
+}
+
+static void
+observe_delete_queued(void *arg)
+{
+	DeleteReclaimGate *gate = arg;
+
+	pthread_mutex_lock(&gate->mutex);
+	gate->queued = 1;
+	pthread_cond_broadcast(&gate->cond);
+	pthread_mutex_unlock(&gate->mutex);
+}
+
+static void *
+delete_while_reclaiming(void *arg)
+{
+	DeleteReclaimGate *gate = arg;
+
+	gate->deleted = begin_delete(1);
+	return NULL;
+}
+
+static void
+test_delete_interrupts_reclaim(int manual)
+{
+	char store[TEST_STORE_PATH_MAX] = "pagestore-delete-reclaim-XXXXXX";
+	DeleteReclaimGate gate = {0};
+	ReclaimAttemptCounter attempts = {0};
+	pthread_t maintenance, deletion;
+	uint64_t compactions;
+	int ok = 1;
+
+	configure_core();
+	check(prepare_store(store, WAL_TOTAL, 0, 0, 1), "create reclaimable WAL for deletion yield");
+	for (uint32_t i = 1; i < 64 && ok; i++)
+		ok = write_control(0, WAL_TOTAL + (uint64_t) i * 8192, WAL_TOTAL + i);
+	check(ok && create_branch(1, 0, WAL_TOTAL), "create long control proof and a deletable child");
+	pthread_mutex_init(&gate.mutex, NULL);
+	pthread_cond_init(&gate.cond, NULL);
+	compactions = ps_test_compaction_count();
+	ps_test_set_wal_note_read_hook(pause_first_reclaim_note, &gate);
+	ps_test_set_wal_reclaim_attempt_hook(count_reclaim_attempt, &attempts);
+	check(pthread_create(&maintenance, NULL, maintenance_thread, manual ? &gate : NULL) == 0,
+		"start a reclaim proof and pause its first note read");
+	pthread_mutex_lock(&gate.mutex);
+	while (!gate.entered)
+		pthread_cond_wait(&gate.cond, &gate.mutex);
+	pthread_mutex_unlock(&gate.mutex);
+	ps_test_set_lifecycle_write_queued_hook(observe_delete_queued, &gate);
+	check(pthread_create(&deletion, NULL, delete_while_reclaiming, &gate) == 0,
+		"queue BEGIN_DELETE behind the maintenance lifecycle reader");
+	pthread_mutex_lock(&gate.mutex);
+	while (!gate.queued)
+		pthread_cond_wait(&gate.cond, &gate.mutex);
+	gate.release = 1;
+	pthread_cond_broadcast(&gate.cond);
+	pthread_mutex_unlock(&gate.mutex);
+	pthread_join(maintenance, NULL);
+	pthread_join(deletion, NULL);
+	ps_test_set_lifecycle_write_queued_hook(NULL, NULL);
+	ps_test_set_wal_note_read_hook(NULL, NULL);
+	ps_test_set_wal_reclaim_attempt_hook(NULL, NULL);
+	fprintf(stderr, "BENCH delete_reclaim manual=%d note_reads=%u unlinks=%u compactions=%llu\n",
+		manual, gate.reads, attempts.attempts,
+		(unsigned long long) (ps_test_compaction_count() - compactions));
+	check(gate.deleted && gate.reads == 1, "deletion interrupts the remaining control proof");
+	check(attempts.attempts == 0 && segment_count(store, 0) == 3,
+		"an interrupted proof cannot unlink WAL");
+	check(ps_test_compaction_count() == compactions,
+		"canceled maintenance does not start compaction ahead of the queued deletion");
+	ps_test_wal_reclaim_proof_changed();
+	usleep(30000);
+	check(ps_core_wal_vacuum() > 0 && segment_count(store, 0) == 0,
+		"a fresh complete proof reclaims WAL after the deletion is admitted");
+	pthread_cond_destroy(&gate.cond);
+	pthread_mutex_destroy(&gate.mutex);
+	close_store();
+	remove_tree(store);
+}
+
 static void *
 admission_pin_thread(void *arg)
 {
@@ -5051,6 +5153,13 @@ test_materializer_retains_replay_proof_interval(void)
 int
 main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "--delete-reclaim-yield") == 0)
+	{
+		test_delete_interrupts_reclaim(0);
+		test_delete_interrupts_reclaim(1);
+		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
+		return failed != 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--wal-floor-index") == 0)
 	{
 		test_indexed_wal_floor(2048, 8192);

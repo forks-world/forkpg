@@ -886,8 +886,22 @@ test_deleting_timeline_cleanup(const char *store, uint32_t timeline)
 	cleanup_local_deletes = 0;
 	cleanup_remote_deletes = 0;
 	segment_gc_enabled = 1;
-	check(ps_core_maintenance() == 1 && timeline_has_deleting_layer(timeline),
-		  "MARK_DELETE is the durable cleanup discovery boundary");
+	/* A preceding maintenance-drain test may yield to BEGIN_DELETE before
+	 * marking an older timeline. Reach this owner's first mark explicitly;
+	 * stop before any cleanup can consume it, preserving the crash boundary. */
+	{
+		int marked = 0;
+
+		for (int turn = 0; turn < 128 && !marked; turn++)
+		{
+			int work = ps_core_maintenance();
+
+			marked = work > 0 && timeline_has_deleting_layer(timeline);
+		}
+		check(marked && timeline_layer_fingerprint(timeline, &after_ids,
+												&after_remote) == before_count,
+			  "MARK_DELETE is durable before any target layer is removed");
+	}
 	ps_layer_store = &PsLayerStoreLocal;
 	close_store();
 	reopened = ps_core_open(store);
