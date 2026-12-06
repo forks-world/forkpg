@@ -82,7 +82,7 @@ jobs:
           cc -O2 -Wall -Wextra -Werror -o pagestore_vacuum pagestore_vacuum.c -lrt
           python3 wal_vacuum_test.py ./pagestore_daemon ./pagestore_vacuum ./pagestore_inspect
           cc -O2 -Wall -Wextra -Werror -o pagestore_test   pagestore_test.c   -lrt
-          cc -O2 -Wall -Wextra -Werror -o pagestore_layer_test pagestore_layer_test.c pagestore_layer.c pagestore_layer_store.c pagestore_fault.c pagestore_store_owner.c pagestore_prune.c pagestore_compaction_prune.c -lrt -pthread
+          cc -O2 -Wall -Wextra -Werror -DPAGESTORE_COVERAGE_TEST -o pagestore_layer_test pagestore_layer_test.c pagestore_layer.c pagestore_layer_store.c pagestore_fault.c pagestore_store_owner.c pagestore_prune.c pagestore_compaction_prune.c -lrt -pthread
           cc -O2 -Wall -Wextra -Werror -o pagestore_layer_store_test pagestore_layer_store_test.c pagestore_layer_store.c pagestore_layer.c pagestore_fault.c pagestore_store_owner.c -lrt -pthread
           cc -O2 -Wall -Wextra -Werror -o pagestore_layer_crash_client pagestore_layer_crash_client.c -lrt -pthread
           cc -O2 -Wall -Wextra -Werror -o pagestore_gc_crash_client pagestore_gc_crash_client.c -lrt -pthread

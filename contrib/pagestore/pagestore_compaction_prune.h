@@ -48,6 +48,13 @@ extern int ps_compaction_coverage_select_found_sources(PsCompactionCoverage *sca
  * Failure leaves the scan, selected output and prefix_count unchanged. */
 extern int ps_compaction_coverage_select_control_prefix(PsCompactionCoverage *scan,
 	uint32_t max_sources, unsigned char *selected, uint32_t count, uint32_t *prefix_count);
+#ifdef PAGESTORE_COVERAGE_TEST
+/* Standalone-only observation of the descriptor filter, never proof authority. */
+extern void ps_test_compaction_disable_lsn_index(PsCompactionCoverage *scan);
+extern uint64_t ps_test_compaction_relevance_probes(const PsCompactionCoverage *scan);
+extern int ps_test_compaction_layer_relevant(PsCompactionCoverage *scan,
+	const PsLayerDesc *layer);
+#endif
 extern void ps_compaction_coverage_close(PsCompactionCoverage *scan);
 
 /* Check physical coverage of one proposed dropped identity over a complete,
