@@ -1019,14 +1019,15 @@ ps_compaction_plan_relation_groups(const PsLayerDesc *layers, uint32_t count,
 
 typedef struct RelationVerifyContext
 {
-	const PsLayerDesc *inputs, *outputs;
-	uint32_t ninputs, noutputs, page_size, output_index, pending_count;
+	const PsLayerDesc *outputs;
+	uint32_t noutputs, output_index, pending_count;
 	uint32_t output_counts[PS_IMAGE_PREPARE_MAX_OUTPUTS];
 	PsImageGroupEntry *pending, *selected, *dropped;
 	PsCompactionDroppedVisitor stage_drop;
 	void *arg;
 	int control_only;
 	PsImageVerifiedSources *sources;
+	PsImageVerifyStream *verifier;
 	uint64_t kept, dropped_count;
 } RelationVerifyContext;
 
@@ -1049,11 +1050,8 @@ verify_plan_group(const PsImageGroupEntry *entries, uint32_t count,
 		ctx->pending[ctx->pending_count++] = ctx->selected[i];
 		if (ctx->pending_count == ctx->output_counts[ctx->output_index])
 		{
-			if ((ctx->sources ? ps_image_compaction_verify_verified_batch(ctx->sources,
-					ctx->pending, ctx->pending_count, &ctx->outputs[ctx->output_index]) :
-				 ps_image_compaction_verify_selected_batch(ctx->inputs, ctx->ninputs,
-					ctx->pending, ctx->pending_count, &ctx->outputs[ctx->output_index],
-					ctx->page_size)) != 0)
+			if (ps_image_compaction_verify_stream_batch(ctx->verifier,
+					ctx->pending, ctx->pending_count, &ctx->outputs[ctx->output_index]) != 0)
 				return -1;
 			ctx->output_index++;
 			ctx->pending_count = 0;
@@ -1097,22 +1095,18 @@ compaction_verify_plan(const PsLayerDesc *inputs,
 		if (copy.kind != PS_LAYER_IMAGE || copy.deleting || copy.remote_durable ||
 			copy.legacy_shard_zero || copy.timeline != inputs[0].timeline ||
 			(copy.layer_id >> PS_IMAGE_LAYER_SHARD_SHIFT) !=
-			(inputs[0].layer_id >> PS_IMAGE_LAYER_SHARD_SHIFT) ||
-			(control_drop == NULL && ps_image_layer_verify_data(&copy, page_size) != 0))
+			(inputs[0].layer_id >> PS_IMAGE_LAYER_SHARD_SHIFT))
 			return -1;
 		if (copy.layer_id > max_id)
 			max_id = copy.layer_id;
 	}
-	ctx.inputs = inputs;
 	ctx.outputs = outputs;
-	ctx.ninputs = ninputs;
 	ctx.noutputs = noutputs;
-	ctx.page_size = page_size;
 	ctx.stage_drop = stage_drop;
 	ctx.arg = arg;
 	ctx.control_only = control_drop != NULL;
-	if (ctx.control_only && ps_image_compaction_sources_open(inputs, ninputs,
-			page_size, &ctx.sources) != 0)
+	if (ps_image_compaction_sources_open(inputs, ninputs, page_size, &ctx.sources) != 0 ||
+		ps_image_compaction_verify_stream_open(ctx.sources, &ctx.verifier) != 0)
 		goto done;
 	for (uint32_t i = 0; i < noutputs; i++)
 	{
@@ -1151,7 +1145,7 @@ compaction_verify_plan(const PsLayerDesc *inputs,
 	if (rc == 0 && (ctx.output_index != noutputs || ctx.pending_count != 0 ||
 		(ctx.control_only && ctx.dropped_count != ncontrol_drop)))
 		rc = -1;
-	if (rc == 0 && ctx.sources && ps_image_compaction_sources_revalidate(ctx.sources) != 0)
+	if (rc == 0 && ps_image_compaction_verify_stream_finish(ctx.verifier) != 0)
 		rc = -1;
 	if (rc == 0)
 	{
@@ -1160,6 +1154,7 @@ compaction_verify_plan(const PsLayerDesc *inputs,
 	}
 done:
 	ps_compaction_relation_plan_close(plan);
+	ps_image_compaction_verify_stream_close(ctx.verifier);
 	ps_image_compaction_sources_close(ctx.sources);
 	free(ctx.pending);
 	free(ctx.selected);

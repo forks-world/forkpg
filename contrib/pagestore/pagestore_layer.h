@@ -316,6 +316,19 @@ extern int ps_image_compaction_stage_verified_batch(const PsImageVerifiedSources
 extern int ps_image_compaction_verify_verified_batch(const PsImageVerifiedSources *sources,
 	const PsImageGroupEntry *selected, uint32_t nselected, const PsLayerDesc *output);
 
+/* Verify a complete sequence of strictly ordered output batches with one
+ * source-index traversal. Sources remain caller-pinned and outlive the stream.
+ * Batch successes are provisional: finish must drain and checksum the source
+ * tail and revalidate source data before any staged effect can be published.
+ * An error poisons the stream; close without finish discards the proof. */
+typedef struct PsImageVerifyStream PsImageVerifyStream;
+extern int ps_image_compaction_verify_stream_open(PsImageVerifiedSources *sources,
+	PsImageVerifyStream **out);
+extern int ps_image_compaction_verify_stream_batch(PsImageVerifyStream *stream,
+	const PsImageGroupEntry *selected, uint32_t nselected, const PsLayerDesc *output);
+extern int ps_image_compaction_verify_stream_finish(PsImageVerifyStream *stream);
+extern void ps_image_compaction_verify_stream_close(PsImageVerifyStream *stream);
+
 /* Independently verify that each selected entry is present in its named
  * source index and that the sealed output contains exactly those identities,
  * metadata and page bytes. All files remain pinned and immutable. This does
