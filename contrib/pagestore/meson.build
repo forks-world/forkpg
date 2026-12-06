@@ -707,6 +707,9 @@ test('pagestore_backpressure_daemon',
   suite: ['pagestore'],
   timeout: 30,
 )
+test('pagestore_archive_snapshot_reclaim', pagestore_backpressure_daemon_test,
+  args: [pagestore_daemon, '--archive-snapshot-reclaim'],
+  depends: [pagestore_daemon], suite: ['pagestore'], timeout: 30)
 
 # Unit test for the durable layer manifest replay (no daemon, no PG).
 pagestore_manifest_test = executable('pagestore_manifest_test',

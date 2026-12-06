@@ -4,6 +4,7 @@
 #endif
 
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <poll.h>
@@ -21,6 +22,7 @@
 #include "pagestore_test_temp.h"
 #include "pagestore_ipc.h"
 #include "pagestore_shm.h"
+#include "pagestore_archive_progress_format.h"
 
 #define SHUTDOWN_CANCEL_READY_BYTE 0x5a
 
@@ -1050,6 +1052,162 @@ cleanup:
 	ps_test_remove_tree(store);
 }
 
+/* A status poll must neither wait behind nor cancel a WAL reclaim proof.
+ * Pause the real proof with admission-wr held, poll repeatedly, then require
+ * physical WAL deletion while the same polling traffic continues. */
+static void
+test_archive_snapshot_reclaim(const char *daemon_path)
+{
+	char shm_name[64], store[256], pause[256], ready[256], maintenance[256];
+	const uint64_t wal_end = 3 * 1024 * 1024;
+	pid_t pid = -1;
+	int fd = -1, marker;
+	void *shm = MAP_FAILED;
+	PsChannel *ch = NULL;
+	PsShmHeader *hdr;
+	unsigned int polls = 0;
+
+	snprintf(shm_name, sizeof(shm_name), "/pssnapshot_%d", (int) getpid());
+	snprintf(store, sizeof(store), "%s/snapshot-store", test_root);
+	snprintf(pause, sizeof(pause), "%s/reclaim-pause", test_root);
+	snprintf(ready, sizeof(ready), "%s/reclaim-ready", test_root);
+	snprintf(maintenance, sizeof(maintenance), "%s/maintenance-pause", test_root);
+	ps_shm_unlink(shm_name);
+	marker = open(pause, O_CREAT | O_WRONLY, 0600);
+	if (marker < 0)
+		goto cleanup;
+	close(marker);
+	marker = open(maintenance, O_CREAT | O_WRONLY, 0600);
+	if (marker < 0)
+		goto cleanup;
+	close(marker);
+	pid = fork();
+	if (pid == 0)
+	{
+		execl(daemon_path, daemon_path, "--shm", shm_name, "--store", store,
+			  "--test-maintenance-pause-file", maintenance,
+			  "--test-reclaim-pause-file", pause, ready, (char *) NULL);
+		_exit(127);
+	}
+	if (pid <= 0 || !wait_for_ready(shm_name))
+		goto cleanup;
+	fd = ps_shm_open(shm_name, O_RDWR, 0600);
+	if (fd < 0)
+		goto cleanup;
+	shm = mmap(NULL, PS_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (shm == MAP_FAILED)
+		goto cleanup;
+	hdr = shm;
+	ch = ps_channel(shm, 0);
+	if (!ps_cas_u64(&ch->claimed, 0, 1))
+		goto cleanup;
+	for (uint64_t off = 0; off < wal_end; off += 65536)
+	{
+		ch->opcode = PS_OP_WAL_APPEND;
+		ch->timeline = 0;
+		ch->req_lsn = off;
+		ch->datalen = 65536;
+		memset(ch->data, 0x5a, ch->datalen);
+		submit_and_wait(ch);
+		if (ch->status != PS_STATUS_OK)
+			goto cleanup;
+	}
+	memset(&ch->key, 0, sizeof(ch->key));
+	ch->key.klass = PS_KLASS_CONTROL;
+	ch->opcode = PS_OP_WRITEV;
+	ch->blocknum = 0;
+	ch->nblocks = 2;
+	ch->req_lsn = wal_end;
+	ch->req_seq = 0;
+	memset(ch->data, 0, 2 * hdr->page_size);
+	memcpy(ch->data + hdr->page_size, &wal_end, sizeof(wal_end));
+	submit_and_wait(ch);
+	if (ch->status != PS_STATUS_OK)
+		goto cleanup;
+	ch->opcode = PS_OP_IMMEDSYNC;
+	submit_and_wait(ch);
+	if (ch->status != PS_STATUS_OK)
+		goto cleanup;
+	ch->opcode = PS_OP_WAL_INDEX_PROGRESS;
+	ch->req_lsn = 0;
+	ch->req_seq = wal_end;
+	submit_and_wait(ch);
+	if (ch->status != PS_STATUS_OK)
+		goto cleanup;
+	check(1, "construct a reclaimable WAL prefix for snapshot polling");
+	unlink(maintenance);
+	for (int i = 0; i < 5000 && access(ready, F_OK) != 0; i++)
+		sleep_ms(1);
+	if (access(ready, F_OK) != 0)
+		goto cleanup;
+	check(ps_load_acquire_u64(&hdr->wal_vacuum.prefix_reclaims) == 0,
+		  "pause a real reclaim proof before advancing the frontier");
+	for (unsigned int i = 0; i < 128; i++)
+	{
+		PsArchiveProgress progress;
+		int done;
+
+		ch->opcode = PS_OP_ARCHIVE_PROGRESS_SNAPSHOT;
+		ch->incarnation = 1;
+		ch->req_lsn = ch->req_seq = 0;
+		ps_request_generation_next(ch);
+		ps_store_release(&ch->state, PS_STATE_REQUEST);
+		done = wait_for_state(ch, PS_STATE_DONE, 2000);
+		if (!done || ch->status != PS_STATUS_OK ||
+			ps_archive_progress_decode(&progress, ch->data, ch->datalen) != 0)
+		{
+			check(0, "snapshot polling completes while reclaim holds admission-wr");
+			goto cleanup;
+		}
+		polls++;
+		if (i == 63)
+			unlink(pause);
+	}
+	check(polls == 128, "continuous snapshot polling survives the proof and cutover");
+	for (int i = 0; i < 5000 &&
+		 ps_load_acquire_u64(&hdr->wal_vacuum.frontier_advance_bytes) < wal_end; i++)
+		sleep_ms(1);
+	check(ps_load_acquire_u64(&hdr->wal_vacuum.frontier_advance_bytes) == wal_end,
+		  "snapshot traffic does not cancel the proof or prevent WAL reclaim");
+	{
+		char path[512];
+		DIR *dir;
+		struct dirent *entry;
+		unsigned int remaining = 0;
+
+		snprintf(path, sizeof(path), "%s/wal_segments_0", store);
+		dir = opendir(path);
+		if (dir)
+		{
+			while ((entry = readdir(dir)) != NULL)
+				if (strncmp(entry->d_name, "walv1_", 6) == 0)
+					remaining++;
+			closedir(dir);
+		}
+		check(dir != NULL && remaining == 0, "reclaim physically removes all three proven WAL files");
+	}
+cleanup:
+	check(polls == 128, "snapshot/reclaim liveness fixture completed");
+	unlink(pause);
+	unlink(maintenance);
+	if (pid > 0)
+	{
+		kill(pid, SIGTERM);
+		if (!wait_for_exit(pid, 5000))
+		{
+			kill(pid, SIGKILL);
+			waitpid(pid, NULL, 0);
+		}
+	}
+	if (shm != MAP_FAILED)
+		munmap(shm, PS_SHM_SIZE);
+	if (fd >= 0)
+		close(fd);
+	ps_shm_unlink(shm_name);
+	unlink(ready);
+	ps_test_remove_tree(store);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1060,9 +1218,17 @@ main(int argc, char **argv)
 		return 2;
 	}
 	ps_test_mkdtemp(test_root, sizeof(test_root));
+	if (argc == 3 && strcmp(argv[2], "--archive-snapshot-reclaim") == 0)
+	{
+		test_archive_snapshot_reclaim(argv[1]);
+		ps_test_remove_tree(test_root);
+		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
+		return failed != 0;
+	}
 	(void) run_test(argv[1]);
 	test_forkmeta_request_classification(argv[1]);
 	test_admission_writer_does_not_block_reads(argv[1]);
+	test_archive_snapshot_reclaim(argv[1]);
 	if (argc == 3)
 		test_unsupported_backend_cli(argv[2]);
 	ps_test_remove_tree(test_root);
