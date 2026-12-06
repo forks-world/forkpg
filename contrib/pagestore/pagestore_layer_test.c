@@ -953,6 +953,193 @@ stage_pruned_bad_read(const PsLayerDesc *layer, uint64_t off, void *buf, uint32_
 
 /* Large unrelated histories must not require opening their immutable files.
  * The descriptors are valid, but the excluded paths are deliberately absent. */
+static int
+coverage_reference_key_cmp(const PsKey *a, const PsKey *b)
+{
+#define REF_CMP(field) do { if (a->field != b->field) return a->field < b->field ? -1 : 1; } while (0)
+	REF_CMP(spcOid);
+	REF_CMP(dbOid);
+	REF_CMP(relNumber);
+	REF_CMP(forkNum);
+	REF_CMP(klass);
+#undef REF_CMP
+	return 0;
+}
+
+static void
+coverage_relevance_boundaries_test(void)
+{
+	PsImgIndexEnt identities[512] = {0};
+	PsKey keys[8];
+	const uint64_t lsns[] = {0, 2, UINT64_MAX - 1, UINT64_MAX};
+	const uint64_t bounds[] = {0, 1, 2, 3, UINT64_MAX - 2, UINT64_MAX - 1, UINT64_MAX};
+	PsLayerDesc layer = {.kind = PS_LAYER_IMAGE, .layer_id = 88400};
+	unsigned char selected = 1;
+	PsCompactionCoverage *scan = NULL;
+	uint32_t count = 0, random = 0x7ab31d19;
+	bool ok = true;
+
+	for (uint32_t k = 0; k < 8; k++)
+	{
+		keys[k] = (PsKey) {k / 4, (k / 2) % 2, k % 2, k % 3,
+			k % 2 ? PS_KLASS_CONTROL : PS_KLASS_RELATION};
+		for (uint32_t block = 0; block < 8; block++)
+			for (uint32_t version = 0; version < 4; version++)
+				for (uint32_t seq = 0; seq < 2; seq++)
+					identities[count++] = (PsImgIndexEnt) {.key = keys[k], .block = block,
+						.lsn = lsns[version], .admission_seq = seq ? UINT64_MAX : 0};
+	}
+	check(count == 512 && ps_compaction_coverage_open(&layer, 1, &selected,
+			identities, count, &scan) == 0, "prepare independent coverage bounds oracle");
+	if (!scan)
+		return;
+	for (uint32_t trial = 0; trial < 24000 && ok; trial++)
+	{
+		bool expected = false;
+
+		if (trial == 12000)
+			ps_test_compaction_disable_lsn_index(scan);
+
+#define NEXT_BOUND(n) (random = random * 1664525u + 1013904223u, (random >> 8) % (n))
+		layer.start_key = keys[NEXT_BOUND(8)];
+		layer.end_key = keys[NEXT_BOUND(8)];
+		layer.start_block = NEXT_BOUND(10);
+		layer.end_block = NEXT_BOUND(10);
+		layer.lsn_start = bounds[NEXT_BOUND(7)];
+		layer.lsn_end = bounds[NEXT_BOUND(7)];
+#undef NEXT_BOUND
+		if (layer.start_block > layer.end_block ||
+			coverage_reference_key_cmp(&layer.start_key, &layer.end_key) > 0)
+			expected = true;
+		else
+			for (uint32_t i = 0; i < count && !expected; i++)
+			{
+				const PsImgIndexEnt *id = &identities[i];
+
+				expected = coverage_reference_key_cmp(&id->key, &layer.start_key) >= 0 &&
+					coverage_reference_key_cmp(&id->key, &layer.end_key) <= 0 &&
+					id->block >= layer.start_block && id->block <= layer.end_block &&
+					(layer.lsn_start > layer.lsn_end ||
+					 (id->lsn >= layer.lsn_start && id->lsn <= layer.lsn_end));
+			}
+		ok = ps_test_compaction_layer_relevant(scan, &layer) == expected;
+		if (!ok)
+			fprintf(stderr, "coverage bounds mismatch at trial %u\n", trial);
+	}
+	check(ok, "indexed and memory-fallback bounds match an independent rectangle oracle");
+	ps_compaction_coverage_close(scan);
+}
+
+static void
+coverage_short_groups_test(void)
+{
+	const uint32_t count = 8192;
+	PsImgIndexEnt *identities = calloc(count, sizeof(*identities));
+	PsLayerDesc layer = {.kind = PS_LAYER_IMAGE, .layer_id = 88401,
+		.start_key = {.klass = PS_KLASS_RELATION}, .end_key = {.klass = PS_KLASS_RELATION},
+		.start_block = 0, .end_block = count - 1, .lsn_start = 1, .lsn_end = 1};
+	unsigned char selected = 1;
+	PsCompactionCoverage *scan = NULL;
+
+	check(identities != NULL, "allocate many distinct single-version blocks");
+	if (!identities)
+		return;
+	for (uint32_t i = 0; i < count; i++)
+		identities[i] = (PsImgIndexEnt) {.key = layer.start_key, .block = i, .lsn = 0};
+	check(ps_compaction_coverage_open(&layer, 1, &selected, identities, count, &scan) == 0,
+		  "prepare a broad rectangle over many short histories");
+	if (scan)
+	{
+		check(!ps_test_compaction_layer_relevant(scan, &layer) &&
+			  ps_test_compaction_relevance_probes(scan) < (uint64_t) count * 5 / 4,
+			  "distinct single-version groups retain linear relevance-filter work");
+		layer.lsn_start = layer.lsn_end = 0;
+		layer.start_block = layer.end_block = count / 2;
+		{
+			uint64_t probes = ps_test_compaction_relevance_probes(scan);
+
+			check(ps_test_compaction_layer_relevant(scan, &layer) &&
+				  ps_test_compaction_relevance_probes(scan) - probes < 128,
+				  "a broad LSN interval uses the smaller key/block candidate interval");
+		}
+		ps_compaction_coverage_close(scan);
+	}
+	free(identities);
+}
+
+static void
+coverage_relevance_benchmark(void)
+{
+	const uint32_t versions = 2048, blocks = 4, nlayers = 16384;
+	const uint32_t nidentities = versions * blocks;
+	PsImgRec *records = calloc(nidentities, sizeof(*records));
+	PsImgIndexEnt *identities = calloc(nidentities, sizeof(*identities));
+	PsLayerDesc *layers = calloc(nlayers, sizeof(*layers));
+	unsigned char *selected = calloc(nlayers, 1), *covered = calloc(nidentities, 1);
+	PsKey key = {.klass = PS_KLASS_CONTROL};
+	unsigned char page[PSZ] = {0};
+	PsLayerStore counted = PsLayerStoreLocal;
+	const PsLayerStore *saved = ps_layer_store;
+	PsCompactionCoverage *scan = NULL;
+	struct timespec begin, end;
+	uint64_t probes;
+	int rc;
+	bool ok = true;
+
+	check(records && identities && layers && selected && covered, "allocate a realistic survivor coverage history");
+	if (!records || !identities || !layers || !selected || !covered)
+		goto done;
+	for (uint32_t i = 0; i < nidentities; i++)
+	{
+		records[i] = (PsImgRec) {.key = key, .block = i / versions,
+			.lsn = 100 + 2 * (i % versions), .admission_seq = i % 2, .page = page};
+		identities[i] = (PsImgIndexEnt) {.key = key, .block = records[i].block,
+			.lsn = records[i].lsn, .admission_seq = records[i].admission_seq};
+	}
+	check(ps_image_layer_write(88600, 0, records, nidentities, PSZ, &layers[0]) == 0,
+		  "write the real source containing all surviving identities");
+	selected[0] = 1;
+	for (uint32_t i = 1; i < nlayers; i++)
+	{
+		layers[i] = layers[0];
+		layers[i].layer_id += i;
+		/* Interior holes defeat a global min/max LSN shortcut. */
+		layers[i].lsn_start = layers[i].lsn_end = 100 + versions + 1;
+		snprintf(layers[i].locations[0].uri, sizeof(layers[i].locations[0].uri),
+			"/absent-survivor-layer-%u", i);
+	}
+	counted.read_layer_block = visitor_read;
+	ps_layer_store = &counted;
+	visitor_read_calls = 0;
+	check(ps_compaction_coverage_open(layers, nlayers, selected, identities,
+			nidentities, &scan) == 0, "prepare large generic survivor coverage proof");
+	if (!scan)
+		goto done;
+	clock_gettime(CLOCK_MONOTONIC, &begin);
+	do { rc = ps_compaction_coverage_step(scan, 128); } while (rc == 1);
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	check(rc == 0 && ps_compaction_coverage_results(scan, covered, nidentities) == 0,
+		  "coverage verifies the source while rejecting every interior-gap layer");
+	for (uint32_t i = 0; i < nidentities; i++)
+		ok &= covered[i] == 1;
+	check(ok, "all survivor identities retain their complete physical coverage");
+	probes = ps_test_compaction_relevance_probes(scan);
+	fprintf(stderr, "BENCH coverage_relevance identities=%u layers=%u probes=%llu reads=%u seconds=%.6f\n",
+		nidentities, nlayers, (unsigned long long) probes, visitor_read_calls,
+		end.tv_sec - begin.tv_sec + (end.tv_nsec - begin.tv_nsec) / 1e9);
+	check(probes < (uint64_t) nlayers * 256,
+		  "descriptor relevance avoids scanning every historical version per layer");
+	check(visitor_read_calls < 32, "only the real source index reaches physical I/O");
+done:
+	ps_layer_store = saved;
+	ps_compaction_coverage_close(scan);
+	free(records);
+	free(identities);
+	free(layers);
+	free(selected);
+	free(covered);
+}
+
 static void
 coverage_unrelated_layers_test(void)
 {
@@ -2704,6 +2891,16 @@ main(int argc, char **argv)
 		(void) remove_test_directory(dir);
 		return 2;
 	}
+	if (argc == 2 && strcmp(argv[1], "--coverage-relevance") == 0)
+	{
+		coverage_relevance_boundaries_test();
+		coverage_short_groups_test();
+		coverage_relevance_benchmark();
+		ps_layer_store->close();
+		check(remove_test_directory(dir), "remove coverage benchmark fixture");
+		fprintf(stderr, "%d checks, %d failed\n", run, failed);
+		return failed != 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--verify-batches") == 0)
 	{
 		verify_many_batches_test();
@@ -2722,6 +2919,8 @@ main(int argc, char **argv)
 	verify_control_output_plan_test();
 	control_long_chain_test();
 	coverage_unrelated_layers_test();
+	coverage_relevance_boundaries_test();
+	coverage_short_groups_test();
 	control_identity_coverage_test();
 	control_prefix_coverage_test();
 	verify_pruned_plan_test();
