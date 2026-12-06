@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "pagestore_layer.h"
@@ -2375,6 +2376,180 @@ prepared_finite_sequence_test(void)
 	}
 }
 
+static uint64_t verify_index_begin, verify_index_end, verify_index_bytes;
+static int verify_tail_fault;
+
+static int
+count_verify_index(const PsLayerDesc *layer, uint64_t off, void *buf, uint32_t len)
+{
+	if (layer->layer_id == 900000 && off >= verify_index_begin && off < verify_index_end)
+		verify_index_bytes += len;
+	if (verify_tail_fault && layer->layer_id == 910000 &&
+		off >= PSZ + 64 * 1024 && off < PSZ + 4096 * sizeof(PsImgIndexEnt))
+		return -1;
+	return PsLayerStoreLocal.read_layer_block(layer, off, buf, len);
+}
+
+static int
+shared_verify_page(const PsImgRec *rec, void *page, void *arg)
+{
+	(void) rec;
+	memcpy(page, arg, PSZ);
+	return 0;
+}
+
+static void
+verify_stream_failure_test(void)
+{
+	PsImgRec *records = calloc(4096, sizeof(*records));
+	PsLayerDesc input, outputs[2];
+	PsImgIndexEnt *index = NULL;
+	uint32_t count;
+	PsImageGroupEntry selected[2];
+	PsLayerStore counted = PsLayerStoreLocal;
+	const PsLayerStore *saved = ps_layer_store;
+	unsigned char page[PSZ] = {0};
+	int ok;
+
+	if (!records)
+	{
+		check(0, "allocate stream failure fixture");
+		return;
+	}
+	for (uint32_t i = 0; i < 4096; i++)
+	{
+		records[i].key = (PsKey) {1, 1, 910000, 0, PS_KLASS_RELATION};
+		records[i].block = i;
+		records[i].lsn = 100;
+		records[i].admission_seq = i + 1;
+	}
+	ok = ps_image_layer_write_compaction_stream(910000, 0, records, 4096, PSZ,
+		shared_verify_page, page, &input) == 0 &&
+		ps_image_layer_write_sorted_batch(910001, 0, records, 1, PSZ,
+			shared_verify_page, page, &outputs[0]) == 0 &&
+		ps_image_layer_write_sorted_batch(910002, 0, records + 1, 1, PSZ,
+			shared_verify_page, page, &outputs[1]) == 0 &&
+		ps_image_layer_read_index(&input, &index, &count) == 0 && count == 4096;
+	check(ok, "create selected outputs followed by a large unselected source tail");
+	if (!ok)
+		goto done;
+	for (uint32_t i = 0; i < 2; i++)
+		selected[i] = (PsImageGroupEntry) {index[i], input.layer_id};
+	counted.read_layer_block = count_verify_index;
+	ps_layer_store = &counted;
+	for (int scenario = 0; scenario < 4; scenario++)
+	{
+		PsImageVerifiedSources *sources = NULL;
+		PsImageVerifyStream *stream = NULL;
+
+		ok = ps_image_compaction_sources_open(&input, 1, PSZ, &sources) == 0 &&
+			ps_image_compaction_verify_stream_open(sources, &stream) == 0;
+		check(ok, "open an independent complete-plan verifier");
+		if (ok)
+		{
+			check(ps_image_compaction_verify_stream_batch(stream, selected, 1, &outputs[0]) == 0,
+				"verify the first output without claiming the source tail is complete");
+			if (scenario == 0)
+				check(ps_image_compaction_verify_stream_batch(stream, selected + 1, 1, &outputs[1]) == 0 &&
+					ps_image_compaction_verify_stream_finish(stream) == 0 &&
+					ps_image_compaction_verify_stream_batch(stream, selected, 1, &outputs[0]) != 0,
+					"a complete ordered stream verifies its tail and cannot be reused");
+			else if (scenario == 1)
+			{
+				verify_tail_fault = 1;
+				check(ps_image_compaction_verify_stream_finish(stream) != 0 &&
+					ps_image_compaction_verify_stream_finish(stream) != 0,
+					"a late unselected-tail read failure poisons the entire proof");
+				verify_tail_fault = 0;
+			}
+			else if (scenario == 2)
+				check(ps_image_compaction_verify_stream_batch(stream, selected, 1, &outputs[1]) != 0 &&
+					ps_image_compaction_verify_stream_finish(stream) != 0,
+					"repeating a selection across batches fails closed");
+			else
+			{
+				unsigned char corrupt = 0xff, original = 0;
+				int fd = open(input.locations[0].uri, O_RDWR);
+
+				check(fd >= 0 && pwrite(fd, &corrupt, 1, 0) == 1 &&
+					ps_image_compaction_verify_stream_finish(stream) != 0,
+					"finish rechecks source data after successful output verification");
+				check(fd >= 0 && pwrite(fd, &original, 1, 0) == 1,
+					"restore corrupted source data");
+				if (fd >= 0)
+					close(fd);
+			}
+		}
+		ps_image_compaction_verify_stream_close(stream);
+		ps_image_compaction_sources_close(sources);
+	}
+	ps_layer_store = saved;
+done:
+	free(index);
+	free(records);
+}
+
+static void
+verify_many_batches_test(void)
+{
+	const uint32_t batches = 32, count = batches * PS_IMAGE_BATCH_MAX_RECORDS;
+	PsImgRec *records = calloc(count, sizeof(*records));
+	PsLayerDesc input, outputs[32];
+	PsImgFooter foot;
+	PsLayerStore counted = PsLayerStoreLocal;
+	const PsLayerStore *saved = ps_layer_store;
+	unsigned char page[PSZ] = {0};
+	uint64_t kept = 0, dropped = 0;
+	struct timespec begin, end;
+	int ok;
+
+	check(records != NULL, "allocate multi-output verification fixture");
+	if (!records)
+		return;
+	for (uint32_t i = 0; i < count; i++)
+	{
+		records[i].key = (PsKey) {1, 1, 900000, 0, PS_KLASS_RELATION};
+		records[i].block = i;
+		records[i].lsn = 100;
+		records[i].admission_seq = i + 1;
+	}
+	ok = ps_image_layer_write_compaction_stream(900000, 0, records, count, PSZ,
+		shared_verify_page, page, &input) == 0;
+	for (uint32_t i = 0; i < batches && ok; i++)
+		ok = ps_image_layer_write_sorted_batch(900001 + i, 0,
+			records + i * PS_IMAGE_BATCH_MAX_RECORDS, PS_IMAGE_BATCH_MAX_RECORDS,
+			PSZ, shared_verify_page, page, &outputs[i]) == 0;
+	check(ok, "create 32 full-sized output batches from one source");
+	if (!ok)
+		goto done;
+	ok = PsLayerStoreLocal.read_layer_block(&input,
+		input.locations[0].size - sizeof(foot), &foot, sizeof(foot)) == 0;
+	check(ok,
+		"read source index bounds for I/O accounting");
+	if (!ok)
+		goto done;
+	verify_index_begin = foot.index_off;
+	verify_index_end = input.locations[0].size - sizeof(foot);
+	verify_index_bytes = 0;
+	counted.read_layer_block = count_verify_index;
+	ps_layer_store = &counted;
+	clock_gettime(CLOCK_MONOTONIC, &begin);
+	check(ps_compaction_verify_relation_plan(&input, 1, outputs, batches, PSZ, 1,
+		(PsPruneFence) {200, UINT64_MAX}, NULL, 0, 0, 0,
+		NULL, NULL, &kept, &dropped) == 0 && kept == count && dropped == 0,
+		"verify the complete multi-output plan");
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	fprintf(stderr, "BENCH verify_batches records=%u batches=%u index_bytes=%llu index_size=%llu seconds=%.6f\n",
+		count, batches, (unsigned long long) verify_index_bytes,
+		(unsigned long long) (verify_index_end - verify_index_begin),
+		end.tv_sec - begin.tv_sec + (end.tv_nsec - begin.tv_nsec) / 1e9);
+	check(verify_index_bytes <= 8 * (verify_index_end - verify_index_begin),
+		"input index reads stay linear across all output batches");
+	ps_layer_store = saved;
+done:
+	free(records);
+}
+
 static int
 remove_test_directory(const char *path)
 {
@@ -2397,7 +2572,7 @@ remove_test_directory(const char *path)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
 	char        dir[4096];
 	const char *tmpdir = getenv("TMPDIR");
@@ -2424,7 +2599,17 @@ main(void)
 		(void) remove_test_directory(dir);
 		return 2;
 	}
+	if (argc == 2 && strcmp(argv[1], "--verify-batches") == 0)
+	{
+		verify_many_batches_test();
+		verify_stream_failure_test();
+		ps_layer_store->close();
+		check(remove_test_directory(dir), "remove multi-output fixture");
+		fprintf(stderr, "%d checks, %d failed\n", run, failed);
+		return failed != 0;
+	}
 	legacy_index_visitor_test();
+	verify_stream_failure_test();
 	bounded_relation_plan_test();
 	resumable_relation_plan_test();
 	relation_group_selection_test();
