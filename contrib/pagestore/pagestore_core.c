@@ -1053,6 +1053,22 @@ static int control_prune_fences(uint32_t timeline, PsHistoryFence **fences_out,
  * checkpoints) are versioned independently and plan their own chain.  The
  * block numbers are the persisted keys pagestore_artifact_format.h names. */
 #define PS_CONTROL_NOTE_BLOCK PS_REDO_NOTE_BLOCK
+typedef struct ControlNoteLayers ControlNoteLayers;
+static ControlNoteLayers *control_note_layers_pin(uint32_t timeline, const PsKey *key, bool map_locked);
+static void control_note_layers_close(ControlNoteLayers *index, bool map_locked);
+static int control_note_layers_read(ControlNoteLayers *index, const PsKey *key,
+	const PageVer *v, unsigned char *out);
+static int wal_retain_floor_level(uint32_t timeline, uint64_t cap,
+	unsigned char *tmp, uint64_t *floor, WalRetainNote *note,
+	bool interruptible, bool map_locked);
+static uint64_t control_note_map_scans;
+
+uint64_t
+ps_test_control_note_map_scans(void)
+{
+	return __atomic_load_n(&control_note_map_scans, __ATOMIC_RELAXED);
+}
+
 static int control_note_redo(uint32_t timeline, const PsKey *key,
 							 const PageVer *v, unsigned char *tmp,
 							 uint64_t *redo_out);
@@ -22946,6 +22962,8 @@ layer_map_lookup_impl(uint32_t timeline, const PsKey *key, uint32_t block,
 	uint32_t	shard = ps_shard_of(key);
 	PsLayerDesc page_range = {0};
 
+	if (key->klass == PS_KLASS_CONTROL && block == PS_CONTROL_NOTE_BLOCK)
+		__atomic_fetch_add(&control_note_map_scans, 1, __ATOMIC_RELAXED);
 	page_range.start_key = page_range.end_key = *key;
 	page_range.start_block = page_range.end_block = block;
 
@@ -23603,7 +23621,6 @@ control_images_covered(PageEnt *notes, PageEnt *images, uint64_t cap)
 int
 wal_retain_floor(uint32_t timeline, uint64_t *floor_out)
 {
-	PsKey		key;
 	TlWalk		ancestry[MAX_TIMELINES];
 	uint32_t	ancestry_n = 0;
 	uint32_t	tl = timeline;
@@ -23636,107 +23653,17 @@ wal_retain_floor(uint32_t timeline, uint64_t *floor_out)
 		return -1;				/* malformed ancestry: fail closed */
 	}
 	ancestry_n++;
-	memset(&key, 0, sizeof(key));
-	key.klass = PS_KLASS_CONTROL;
 
-	for (uint32_t level = 0; level < ancestry_n; level++)
+	for (uint32_t level = 0; level < ancestry_n && floor != 1; level++)
 	{
-		TlWalk		w = ancestry[level];
-		PageEnt    *notes = page_find(w.tl, &key, 1);
-		PageEnt    *images = page_find(w.tl, &key, 0);
+		TlWalk w = ancestry[level];
+		WalRetainNote note = {0};
 
-		if (notes)
-		{
-			for (int i = 0; i < notes->nver; i++)
-			{
-				PageVer    *v = &notes->vers[i];
-				uint64_t	redo;
-
-				/* only images restorable at this ancestry level count */
-				if (v->lsn > w.lsn)
-					continue;
-
-				/*
-				 * An unreadable note must fail the query, not be skipped: a
-				 * WAL-GC caller acting on a floor that silently ignored a
-				 * note could drop WAL a restorable image still needs.
-				 */
-				if (v->seg >= 0)
-				{
-					if (read_version(v, tmp) != 0)
-					{
-						rc = -1;
-						goto done;
-					}
-				}
-				else
-				{
-					uint64_t	layer_lsn;
-
-				if (layer_map_lookup(w.tl, &key, 1, v->lsn, v->admission_seq, v->lsn,
-									 &layer_lsn, NULL, tmp) != 1 ||
-						layer_lsn != v->lsn)
-					{
-						rc = -1;
-						goto done;
-					}
-				}
-				/* the same for a note naming a format or version this
-				 * build does not know: its requirement is unknowable */
-				if (ps_artifact_trailer_check(tmp, PS_REDO_NOTE_MAGIC,
-											  PS_REDO_NOTE_VERSION) != 0)
-				{
-					rc = -1;
-					goto done;
-				}
-				memcpy(&redo, tmp, sizeof(redo));
-
-				/*
-				 * A zero redo means a torn/corrupt note (the mirror never
-				 * ships one: every control image carries a real redo
-				 * pointer).  Its image's requirement is unknowable, so the
-				 * floor collapses to "retain everything" -- returning a
-				 * higher floor because the same-LSN coverage check was
-				 * satisfied by a garbage note would under-retain.
-				 */
-				if (redo == 0)
-				{
-					floor = 1;
-					goto done;
-				}
-				if (floor == 0 || redo < floor)
-					floor = redo;
-			}
-		}
-
-		/*
-		 * Every restorable control image (block 0) must be covered by a
-		 * note at the same version: an image without one (mirrored before
-		 * the note format existed) has an unknowable redo pointer.  Old
-		 * versions never leave the chain, so failing the query would brick
-		 * the floor FOREVER on upgraded stores; instead collapse to the
-		 * most conservative provable answer -- retain everything (floor =
-		 * the lowest valid LSN) -- until version-level GC (M5) prunes the
-		 * unnoted images away.
-		 */
-		if (images)
-		{
-			int covered = control_images_covered(notes, images, w.lsn);
-
-			if (covered < 0)
-			{
-				rc = -1;
-				goto done;
-			}
-			if (!covered)
-			{
-				floor = 1;
-				goto done;
-			}
-		}
+		rc = wal_retain_floor_level(w.tl, w.lsn, tmp, &floor, &note, false, false);
+		if (rc != 0)
+			break;
 	}
 
-done:
 	free(tmp);
 	if (rc == 0)
 		*floor_out = floor;
@@ -23856,11 +23783,13 @@ control_checkpoint_cutoff(uint32_t timeline, uint64_t materializer_lsn,
  * note that set the floor, on this timeline, later. */
 static int
 wal_retain_floor_level(uint32_t timeline, uint64_t cap, unsigned char *tmp,
-					   uint64_t *floor, WalRetainNote *note)
+					   uint64_t *floor, WalRetainNote *note, bool interruptible, bool map_locked)
 {
 	PsKey		key;
 	PageEnt    *notes;
 	PageEnt    *images;
+	ControlNoteLayers *layers = NULL;
+	int rc = -1;
 
 	memset(&key, 0, sizeof(key));
 	key.klass = PS_KLASS_CONTROL;
@@ -23875,10 +23804,10 @@ wal_retain_floor_level(uint32_t timeline, uint64_t cap, unsigned char *tmp,
 
 			/* A partial proof must never authorize reclamation.  Abort under the
 			 * same admission gate; the caller drops it and retries from scratch. */
-			if (wal_reclaim_floor_interruptible &&
+			if (interruptible && wal_reclaim_floor_interruptible &&
 				__atomic_load_n(&admission_mutation_epoch, __ATOMIC_ACQUIRE) !=
 				wal_reclaim_admission_epoch)
-				return -1;
+				goto done;
 			if (v->lsn > cap)
 				continue;
 			if (wal_note_read_test_hook != NULL)
@@ -23886,22 +23815,22 @@ wal_retain_floor_level(uint32_t timeline, uint64_t cap, unsigned char *tmp,
 			if (v->seg >= 0)
 			{
 				if (read_version(v, tmp) != 0)
-					return -1;
+					goto done;
 			}
 			else
 			{
-				uint64_t layer_lsn;
-
-				if (layer_map_lookup(timeline, &key, 1, v->lsn, v->admission_seq, v->lsn,
-								 &layer_lsn, NULL, tmp) != 1 ||
-					layer_lsn != v->lsn)
-					return -1;
+				/* Build and pin one candidate index per proof, rather than
+				 * snapshotting the full map again for every note. */
+				if (!layers)
+					layers = control_note_layers_pin(timeline, &key, map_locked);
+				if (!layers || control_note_layers_read(layers, &key, v, tmp) != 0)
+					goto done;
 			}
 			/* a note this build cannot read makes the floor unknown, and an
 			 * unknown floor reclaims nothing (see control_note_redo) */
 			if (ps_artifact_trailer_check(tmp, PS_REDO_NOTE_MAGIC,
 										  PS_REDO_NOTE_VERSION) != 0)
-				return -1;
+				goto done;
 			memcpy(&redo, tmp, sizeof(redo));
 			/* The reclaimer needs a complete segment before it can advance.
 			 * A verified, layer-resident note below that boundary is already
@@ -23909,7 +23838,7 @@ wal_retain_floor_level(uint32_t timeline, uint64_t cap, unsigned char *tmp,
 			 * the caller takes its existing no-progress retry path, allowing
 			 * page maintenance to remove superseded durable notes.  Exact floor
 			 * queries and memtable notes must still scan the entire history. */
-			if (wal_reclaim_floor_interruptible && v->seg < 0 && redo != 0 &&
+			if (interruptible && wal_reclaim_floor_interruptible && v->seg < 0 && redo != 0 &&
 				wal_reclaim_next_segment_boundary != 0 &&
 				redo < wal_reclaim_next_segment_boundary)
 			{
@@ -23933,13 +23862,15 @@ wal_retain_floor_level(uint32_t timeline, uint64_t cap, unsigned char *tmp,
 								(unsigned long long) wal_reclaim_next_segment_boundary,
 								i + 1, notes->nver);
 					*note = (WalRetainNote) {v->lsn, v->admission_seq, redo, timeline, true};
-					return WAL_RETAIN_SEGMENT_BLOCKED;
+					rc = WAL_RETAIN_SEGMENT_BLOCKED;
+					goto done;
 				}
 			}
 			if (redo == 0)
 			{
 				*floor = 1;
-				return 0;
+				rc = 0;
+				goto done;
 			}
 			if (*floor == 0 || redo < *floor)
 			{
@@ -23954,14 +23885,18 @@ wal_retain_floor_level(uint32_t timeline, uint64_t cap, unsigned char *tmp,
 		int covered = control_images_covered(notes, images, cap);
 
 		if (covered < 0)
-			return -1;
+			goto done;
 		if (!covered)
 		{
 			*floor = 1;
-			return 0;
+			rc = 0;
+			goto done;
 		}
 	}
-	return 0;
+	rc = 0;
+done:
+	control_note_layers_close(layers, map_locked);
+	return rc;
 }
 
 static void
@@ -24040,21 +23975,23 @@ control_note_ptr_cmp(const void *va, const void *vb)
 	return a > b ? -1 : a < b;
 }
 
-/* The map is locked for the lifetime of this index.  Index only layers that
- * can contain the control note key, then use the prefix maximum end LSN to
+/* The caller holds the map lock or pins every candidate for this index's
+ * lifetime. Index only layers that can contain the control note key, then
+ * use the prefix maximum end LSN to
  * discard earlier intervals without losing overlapping or duplicate copies. */
 typedef struct ControlNoteLayer
 {
 	PsLayerDesc desc;
 	uint64_t prefix_end;
+	uint32_t map_slot;
 } ControlNoteLayer;
 
-typedef struct ControlNoteLayers
+struct ControlNoteLayers
 {
 	ControlNoteLayer *items;
 	uint32_t count;
 	unsigned char *scratch;
-} ControlNoteLayers;
+};
 
 static int
 control_note_layer_cmp(const void *va, const void *vb)
@@ -24068,12 +24005,22 @@ control_note_layer_cmp(const void *va, const void *vb)
 }
 
 static int
+control_note_layer_id_cmp(const void *va, const void *vb)
+{
+	const ControlNoteLayer *a = va, *b = vb;
+
+	return a->desc.layer_id < b->desc.layer_id ? -1 :
+		a->desc.layer_id > b->desc.layer_id;
+}
+
+static int
 control_note_layers_open(uint32_t timeline, const PsKey *key, ControlNoteLayers *index)
 {
 	PsLayerDesc range = {0};
 	uint32_t shard = ps_shard_of(key);
 	uint64_t max_end = 0;
 
+	__atomic_fetch_add(&control_note_map_scans, 1, __ATOMIC_RELAXED);
 	memset(index, 0, sizeof(*index));
 	range.start_key = range.end_key = *key;
 	range.start_block = range.end_block = PS_CONTROL_NOTE_BLOCK;
@@ -24106,7 +24053,10 @@ control_note_layers_open(uint32_t timeline, const PsKey *key, ControlNoteLayers 
 		if (d->kind == PS_LAYER_IMAGE && d->timeline == timeline &&
 			layer_matches_read_shard(d, shard) && !d->deleting &&
 			!ps_image_layer_ranges_disjoint(d, &range))
+		{
+			index->items[index->count].map_slot = i;
 			index->items[index->count++].desc = *d;
+		}
 	}
 	qsort(index->items, index->count, sizeof(*index->items), control_note_layer_cmp);
 	for (uint32_t i = 0; i < index->count; i++)
@@ -24116,6 +24066,115 @@ control_note_layers_open(uint32_t timeline, const PsKey *key, ControlNoteLayers 
 		index->items[i].prefix_end = max_end;
 	}
 	return 0;
+}
+
+/* A floor scan has already excluded mutations of its note chain, but releases
+ * the map during I/O. Pin the exact candidate copies for that interval. */
+static ControlNoteLayers *
+control_note_layers_pin(uint32_t timeline, const PsKey *key, bool map_locked)
+{
+	ControlNoteLayers *index = calloc(1, sizeof(*index));
+	uint32_t pinned = 0;
+
+	if (!index)
+		return NULL;
+	if (!map_locked)
+		ps_lock_map_rd();
+	if (control_note_layers_open(timeline, key, index) != 0)
+		goto fail;
+	for (; pinned < index->count; pinned++)
+	{
+		PsLayerDesc *d = &ps_layer_map.layers[index->items[pinned].map_slot];
+		uint32_t readers = __atomic_load_n(&d->cache_readers, __ATOMIC_ACQUIRE);
+
+		for (;;)
+		{
+			if (readers == UINT32_MAX)
+				goto fail;
+			if (__atomic_compare_exchange_n(&d->cache_readers, &readers, readers + 1,
+				false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+				break;
+		}
+	}
+	if (!map_locked)
+		ps_unlock_map();
+	return index;
+fail:
+	while (pinned > 0)
+		__atomic_sub_fetch(&ps_layer_map.layers[index->items[--pinned].map_slot].cache_readers,
+			1, __ATOMIC_ACQ_REL);
+	if (!map_locked)
+		ps_unlock_map();
+	free(index->items);
+	free(index->scratch);
+	free(index);
+	return NULL;
+}
+
+static void
+control_note_layers_close(ControlNoteLayers *index, bool map_locked)
+{
+	bool same_slots = true;
+
+	if (!index)
+		return;
+	if (!map_locked)
+		ps_lock_map_wr();
+	for (uint32_t i = 0; i < index->count; i++)
+	{
+		uint32_t slot = index->items[i].map_slot;
+
+		if (slot >= ps_layer_map.nlayers ||
+			ps_layer_map.layers[slot].layer_id != index->items[i].desc.layer_id)
+		{
+			same_slots = false;
+			break;
+		}
+	}
+	/* A reorder must not turn release back into one full map scan per note.
+	 * Reads are finished, so the private interval index can now be ID-sorted. */
+	if (!same_slots)
+		qsort(index->items, index->count, sizeof(*index->items), control_note_layer_id_cmp);
+	for (uint32_t i = 0; i < (same_slots ? index->count : ps_layer_map.nlayers); i++)
+	{
+		PsLayerDesc *current;
+		const ControlNoteLayer *entry;
+
+		if (same_slots)
+		{
+			entry = &index->items[i];
+			current = &ps_layer_map.layers[entry->map_slot];
+		}
+		else
+		{
+			ControlNoteLayer key = {0};
+
+			current = &ps_layer_map.layers[i];
+			key.desc.layer_id = current->layer_id;
+			entry = bsearch(&key, index->items, index->count, sizeof(*index->items),
+				control_note_layer_id_cmp);
+		}
+		if (entry)
+		{
+			const PsLayerDesc *snapshot = &entry->desc;
+
+			/* Preserve full-data verification across scans, as the ordinary
+			 * lookup does. The small parked cache alone cannot retain a large
+			 * control history. Never transfer a hint to a different copy. */
+			if (!map_locked && snapshot->data_verified &&
+				ps_image_snapshot_descriptor_equal(current, snapshot))
+			{
+				current->data_verified = true;
+				(void) layer_verified_lookup(snapshot, 1);
+			}
+			__atomic_sub_fetch(&current->cache_readers, 1, __ATOMIC_ACQ_REL);
+		}
+	}
+	if (!map_locked)
+		ps_unlock_map();
+	free(index->items);
+	free(index->scratch);
+	free(index);
 }
 
 static int
@@ -27408,10 +27467,12 @@ retention_effective_floor_internal(uint32_t timeline, uint32_t resource,
 			return -1;
 		for (uint32_t i = 0; i < ncontrols && floor != 1 && rc == 0; i++)
 			rc = wal_retain_floor_level(controls[i].timeline,
-										controls[i].cap, tmp, &floor, &note);
+										controls[i].cap, tmp, &floor, &note,
+										wal_reclaim_floor_interruptible != 0, map_locked != 0);
 		for (uint32_t i = 0; i < nancestors && floor != 1 && rc == 0; i++)
 			rc = wal_retain_floor_level(ancestors[i].tl,
-										ancestors[i].lsn, tmp, &floor, &note);
+										ancestors[i].lsn, tmp, &floor, &note,
+										wal_reclaim_floor_interruptible != 0, map_locked != 0);
 		free(tmp);
 		if (note_out != NULL && (rc == WAL_RETAIN_SEGMENT_BLOCKED ||
 								(rc == 0 && floor != 0 && floor != 1)))
