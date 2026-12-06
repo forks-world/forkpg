@@ -2142,14 +2142,115 @@ reorder_floor_layers(void *arg)
 	ps_unlock_map();
 }
 
+static uint64_t floor_layer_reads;
+static uint64_t floor_layer_bytes;
+
+static int
+count_floor_layer_read(const PsLayerDesc *layer, uint64_t off, void *buf, uint32_t len)
+{
+	floor_layer_reads++;
+	floor_layer_bytes += len;
+	return PsLayerStoreLocal.read_layer_block(layer, off, buf, len);
+}
+
+typedef struct FloorCopies
+{
+	PsImgRec records[11];
+	unsigned char pages[11][8192];
+	uint32_t count;
+} FloorCopies;
+
+static int
+collect_floor_copy(const PsImgIndexEnt *entry, void *arg)
+{
+	FloorCopies *copies = arg;
+
+	if (copies->count < 10 && entry->key.klass == PS_KLASS_CONTROL && entry->block == 1)
+	{
+		PsImgRec *record = &copies->records[copies->count++];
+
+		record->key = entry->key;
+		record->block = entry->block;
+		record->lsn = entry->lsn;
+		record->admission_seq = entry->admission_seq;
+	}
+	return 0;
+}
+
 static void
-test_indexed_wal_floor(uint32_t versions, uint32_t unrelated)
+test_floor_identity_copies(void)
+{
+	FloorCopies copies = {0};
+	PsLayerDesc duplicate;
+	uint64_t floor = 0, redo = WAL_SEGMENT;
+	const uint64_t id = UINT64_C(1000000001);
+	int ok = 1;
+	uint32_t newest = 0;
+
+	for (uint32_t i = 0; i < ps_layer_map.nlayers && copies.count < 10; i++)
+	{
+		const PsLayerDesc *layer = &ps_layer_map.layers[i];
+		uint32_t first = copies.count;
+
+		ok &= ps_image_layer_visit_index(layer, collect_floor_copy, &copies) == 0;
+		for (uint32_t j = first; j < copies.count; j++)
+		{
+			PsImgRec *record = &copies.records[j];
+
+			record->page = copies.pages[j];
+			ok &= ps_image_layer_lookup_exact(layer, &record->key, record->block,
+				record->lsn, record->admission_seq, copies.pages[j], 8192, NULL, NULL) == 1;
+		}
+	}
+	for (uint32_t i = 1; i < copies.count; i++)
+		if (copies.records[i].lsn > copies.records[newest].lsn)
+			newest = i;
+	/* A higher-ID exact copy changes the floor; a legacy sequence zero at
+	 * the same LSN must not replace its exact nonzero identity. Select the
+	 * final sorted version so an incomplete eight-entry cache would miss it. */
+	memcpy(copies.pages[newest], &redo, sizeof(redo));
+	copies.records[10] = copies.records[newest];
+	copies.records[10].admission_seq = 0;
+	copies.records[10].page = copies.pages[10];
+	memset(copies.pages[10], 0, sizeof(copies.pages[10]));
+	ok = ok && copies.count == 10 && copies.records[newest].admission_seq != 0 &&
+		ps_image_layer_write(id, 0, copies.records, 11, 8192, &duplicate) == 0;
+	check(ok, "construct overlapping exact copies and a distinct sequence at one LSN");
+	if (!ok)
+		return;
+	ps_lock_map_wr();
+	ps_layer_map_add(&ps_layer_map, &duplicate);
+	ps_unlock_map();
+	check(wal_retain_floor(0, &floor) == 0 && floor == WAL_SEGMENT,
+		  "identity cache distinguishes legacy zero and preserves highest-layer copy selection");
+	ps_test_control_note_identities_limit(8 * 16);
+	check(wal_retain_floor(0, &floor) == 0 && floor == WAL_SEGMENT,
+		  "discard a partially built identity cache before falling back");
+	ps_test_control_note_identities_limit(64u * 1024u * 1024u);
+	ps_lock_map_wr();
+	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+		if (ps_layer_map.layers[i].layer_id == id)
+		{
+			memmove(&ps_layer_map.layers[i], &ps_layer_map.layers[i + 1],
+				(size_t) (ps_layer_map.nlayers - i - 1) * sizeof(PsLayerDesc));
+			ps_layer_map.nlayers--;
+			break;
+		}
+	ps_unlock_map();
+	check(PsLayerStoreLocal.delete_local_layer(&duplicate) == 0,
+		  "remove the unpublished duplicate fixture");
+}
+
+static void
+test_indexed_wal_floor(uint32_t versions, uint32_t unrelated, bool overlap)
 {
 	char store[TEST_STORE_PATH_MAX] = "pagestore-wal-floor-index-XXXXXX";
 	char damaged[4096] = "";
 	uint64_t scans, floor = 0;
 	struct timespec begin, end;
 	int ok = 1;
+	PsLayerStore counted = PsLayerStoreLocal;
+	const PsLayerStore *saved_provider = ps_layer_store;
 
 	configure_core();
 	if (!prepare_store(store, WAL_TOTAL, 0, 0, 1))
@@ -2173,6 +2274,16 @@ test_indexed_wal_floor(uint32_t versions, uint32_t unrelated)
 			d->lsn_start == WAL_TOTAL + (uint64_t) (versions / 2) * 8192)
 			snprintf(damaged, sizeof(damaged), "%s", d->locations[0].uri);
 	}
+	if (overlap)
+		for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+		{
+			PsLayerDesc *d = &ps_layer_map.layers[i];
+
+			/* Conservative global bounds model layers containing unrelated
+			 * pages across the whole history; exact note identities remain sparse. */
+			d->lsn_start = WAL_TOTAL;
+			d->lsn_end = WAL_TOTAL + (uint64_t) versions * 8192;
+		}
 	for (uint32_t i = 0; i < unrelated; i++)
 	{
 		PsLayerDesc d = ps_layer_map.layers[0];
@@ -2183,6 +2294,13 @@ test_indexed_wal_floor(uint32_t versions, uint32_t unrelated)
 		ps_layer_map_add(&ps_layer_map, &d);
 	}
 	ps_unlock_map();
+	if (overlap)
+	{
+		counted.read_layer_block = count_floor_layer_read;
+		ps_layer_store = &counted;
+		floor_layer_reads = floor_layer_bytes = 0;
+		ps_image_layer_cache_reset();
+	}
 	scans = ps_test_control_note_map_scans();
 	clock_gettime(CLOCK_MONOTONIC, &begin);
 	check(effective_floor(0, PS_RETENTION_RESOURCE_WAL) == WAL_TOTAL,
@@ -2192,12 +2310,26 @@ test_indexed_wal_floor(uint32_t versions, uint32_t unrelated)
 		versions, ps_layer_map.nlayers,
 		(unsigned long long) (ps_test_control_note_map_scans() - scans),
 		end.tv_sec - begin.tv_sec + (end.tv_nsec - begin.tv_nsec) / 1e9);
+	if (overlap)
+	{
+		fprintf(stderr, "BENCH overlap notes=%u reads=%llu bytes=%llu\n", versions,
+			(unsigned long long) floor_layer_reads, (unsigned long long) floor_layer_bytes);
+		check(floor_layer_reads < (uint64_t) versions * 20,
+			  "overlapping bounds require only linear layer I/O");
+	}
 	check(ps_test_control_note_map_scans() - scans == 1,
 		  "one candidate index replaces a full map scan per control note");
 	scans = ps_test_control_note_map_scans();
 	check(wal_retain_floor(0, &floor) == 0 && floor == WAL_TOTAL &&
 		  ps_test_control_note_map_scans() - scans == 1,
 		  "public exact floor uses the same indexed reader");
+	if (overlap)
+	{
+		ps_test_control_note_identities_limit(0);
+		check(wal_retain_floor(0, &floor) == 0 && floor == WAL_TOTAL,
+			  "metadata cache exhaustion falls back to the complete verified reader");
+		ps_test_control_note_identities_limit(64u * 1024u * 1024u);
+	}
 	{
 		unsigned int calls = 0;
 
@@ -2206,6 +2338,17 @@ test_indexed_wal_floor(uint32_t versions, uint32_t unrelated)
 			  "pinned candidate identity survives a layer map reorder during I/O");
 		ps_test_set_wal_note_read_hook(NULL, NULL);
 	}
+	if (overlap)
+	{
+		ps_lock_map_wr();
+		for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+			ps_layer_map.layers[i].end_block = 1;
+		ps_unlock_map();
+		check(wal_retain_floor(0, &floor) == 0 && floor == WAL_TOTAL,
+			  "verified indexes without control notes are safe negative candidates");
+	}
+	if (overlap)
+		test_floor_identity_copies();
 	/* A late failure must discard the whole proof and release every pin. */
 	{
 		PsImgFooter foot;
@@ -2244,6 +2387,7 @@ test_indexed_wal_floor(uint32_t versions, uint32_t unrelated)
 	usleep(30000);
 	check(ps_test_wal_reclaim_maintenance() == 1 && segment_count(store, 0) == 0,
 		  "indexed proof advances the frontier and physically deletes WAL");
+	ps_layer_store = saved_provider;
 	close_store();
 	remove_tree(store);
 }
@@ -5160,9 +5304,15 @@ main(int argc, char **argv)
 		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
 		return failed != 0;
 	}
+	if (argc == 2 && strcmp(argv[1], "--wal-floor-overlap") == 0)
+	{
+		test_indexed_wal_floor(256, 0, true);
+		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
+		return failed != 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--wal-floor-index") == 0)
 	{
-		test_indexed_wal_floor(2048, 8192);
+		test_indexed_wal_floor(2048, 8192, false);
 		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
 		return failed != 0;
 	}

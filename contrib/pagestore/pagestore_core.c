@@ -1054,7 +1054,8 @@ static int control_prune_fences(uint32_t timeline, PsHistoryFence **fences_out,
  * block numbers are the persisted keys pagestore_artifact_format.h names. */
 #define PS_CONTROL_NOTE_BLOCK PS_REDO_NOTE_BLOCK
 typedef struct ControlNoteLayers ControlNoteLayers;
-static ControlNoteLayers *control_note_layers_pin(uint32_t timeline, const PsKey *key, bool map_locked);
+static ControlNoteLayers *control_note_layers_pin(uint32_t timeline, const PsKey *key,
+	bool map_locked, bool interruptible);
 static void control_note_layers_close(ControlNoteLayers *index, bool map_locked);
 static int control_note_layers_read(ControlNoteLayers *index, const PsKey *key,
 	const PageVer *v, unsigned char *out);
@@ -23840,7 +23841,7 @@ wal_retain_floor_level(uint32_t timeline, uint64_t cap, unsigned char *tmp,
 				/* Build and pin one candidate index per proof, rather than
 				 * snapshotting the full map again for every note. */
 				if (!layers)
-					layers = control_note_layers_pin(timeline, &key, map_locked);
+					layers = control_note_layers_pin(timeline, &key, map_locked, interruptible);
 				if (!layers || control_note_layers_read(layers, &key, v, tmp) != 0)
 					goto done;
 			}
@@ -23993,15 +23994,39 @@ control_note_ptr_cmp(const void *va, const void *vb)
 	return a > b ? -1 : a < b;
 }
 
+/* Private per-proof metadata, never a persisted retention authority.  A bounded
+ * cache avoids repeatedly loading broad, overlapping indexes through the small
+ * shared index cache. Exhaustion falls back to the ordinary verified lookup. */
+#define CONTROL_NOTE_IDENTITIES_BYTES (64u * 1024u * 1024u)
+#ifdef PAGESTORE_RELATION_INSPECTION_TEST
+static size_t control_note_identities_limit = CONTROL_NOTE_IDENTITIES_BYTES;
+
+void
+ps_test_control_note_identities_limit(size_t bytes)
+{
+	control_note_identities_limit = bytes;
+}
+#endif
+
+typedef struct ControlNoteIdentity
+{
+	uint64_t lsn;
+	uint64_t seq;
+} ControlNoteIdentity;
+
 /* The caller holds the map lock or pins every candidate for this index's
- * lifetime. Index only layers that can contain the control note key, then
- * use the prefix maximum end LSN to
- * discard earlier intervals without losing overlapping or duplicate copies. */
+ * lifetime. The prefix maximum end LSN discards earlier intervals without
+ * losing overlapping or duplicate copies. */
 typedef struct ControlNoteLayer
 {
 	PsLayerDesc desc;
 	uint64_t prefix_end;
 	uint32_t map_slot;
+	ControlNoteIdentity *identities;
+	uint32_t nidentities;
+	uint32_t identity_capacity;
+	bool identities_ready;
+	bool identities_fallback;
 } ControlNoteLayer;
 
 struct ControlNoteLayers
@@ -24009,6 +24034,10 @@ struct ControlNoteLayers
 	ControlNoteLayer *items;
 	uint32_t count;
 	unsigned char *scratch;
+	PsKey identity_key;
+	size_t identity_bytes;
+	bool cache_identities;
+	bool interruptible;
 };
 
 static int
@@ -24089,7 +24118,8 @@ control_note_layers_open(uint32_t timeline, const PsKey *key, ControlNoteLayers 
 /* A floor scan has already excluded mutations of its note chain, but releases
  * the map during I/O. Pin the exact candidate copies for that interval. */
 static ControlNoteLayers *
-control_note_layers_pin(uint32_t timeline, const PsKey *key, bool map_locked)
+control_note_layers_pin(uint32_t timeline, const PsKey *key,
+	bool map_locked, bool interruptible)
 {
 	ControlNoteLayers *index = calloc(1, sizeof(*index));
 	uint32_t pinned = 0;
@@ -24114,6 +24144,9 @@ control_note_layers_pin(uint32_t timeline, const PsKey *key, bool map_locked)
 				break;
 		}
 	}
+	index->cache_identities = true;
+	index->identity_key = *key;
+	index->interruptible = interruptible;
 	if (!map_locked)
 		ps_unlock_map();
 	return index;
@@ -24190,9 +24223,120 @@ control_note_layers_close(ControlNoteLayers *index, bool map_locked)
 	}
 	if (!map_locked)
 		ps_unlock_map();
+	for (uint32_t i = 0; i < index->count; i++)
+		free(index->items[i].identities);
 	free(index->items);
 	free(index->scratch);
 	free(index);
+}
+
+static bool
+control_note_layers_interrupted(const ControlNoteLayers *index)
+{
+	return index->interruptible && wal_reclaim_floor_interruptible &&
+		__atomic_load_n(&admission_mutation_epoch, __ATOMIC_ACQUIRE) !=
+		wal_reclaim_admission_epoch;
+}
+
+static int
+control_note_identity_cmp(const void *va, const void *vb)
+{
+	const ControlNoteIdentity *a = va, *b = vb;
+
+	if (a->lsn != b->lsn)
+		return a->lsn < b->lsn ? -1 : 1;
+	return a->seq < b->seq ? -1 : a->seq > b->seq;
+}
+
+typedef struct ControlNoteIdentityBuild
+{
+	ControlNoteLayers *index;
+	ControlNoteLayer *layer;
+} ControlNoteIdentityBuild;
+
+static int
+control_note_identity_visit(const PsImgIndexEnt *entry, void *arg)
+{
+	ControlNoteIdentityBuild *build = arg;
+	ControlNoteLayer *layer = build->layer;
+	size_t limit = CONTROL_NOTE_IDENTITIES_BYTES;
+
+	if (control_note_layers_interrupted(build->index))
+		return -1;
+	if (entry->block != PS_CONTROL_NOTE_BLOCK ||
+		!key_eq(&entry->key, &build->index->identity_key))
+		return 0;
+#ifdef PAGESTORE_RELATION_INSPECTION_TEST
+	limit = control_note_identities_limit;
+#endif
+	if (layer->nidentities == layer->identity_capacity)
+	{
+		uint32_t capacity = layer->identity_capacity ? layer->identity_capacity * 2 : 8;
+		size_t extra;
+		ControlNoteIdentity *identities;
+
+		if (capacity < layer->identity_capacity)
+			return -1;
+		extra = (size_t) (capacity - layer->identity_capacity) * sizeof(*identities);
+		if (build->index->identity_bytes > limit ||
+			extra > limit - build->index->identity_bytes)
+			return -1;
+		identities = realloc(layer->identities, (size_t) capacity * sizeof(*identities));
+		if (!identities)
+			return -1;
+		layer->identities = identities;
+		layer->identity_capacity = capacity;
+		build->index->identity_bytes += extra;
+	}
+	layer->identities[layer->nidentities++] =
+		(ControlNoteIdentity) {entry->lsn, entry->admission_seq};
+	return 0;
+}
+
+/* Zero is authoritative absence only after a complete CRC-checked index scan
+ * and the same data verification required by the ordinary reader. Any failed
+ * build (including memory pressure or a refillable cache error) discards all
+ * partial metadata and uses that reader instead. Pins keep ready metadata tied
+ * to this immutable copy; nothing survives the proof. */
+static int
+control_note_identity_matches(ControlNoteLayers *index, ControlNoteLayer *layer,
+	const PageVer *v)
+{
+	ControlNoteIdentity identity = {v->lsn, v->admission_seq};
+
+	if (control_note_layers_interrupted(index))
+		return -1;
+	if (layer->identities_fallback)
+		return 1;
+	if (!layer->identities_ready)
+	{
+		ControlNoteIdentityBuild build = {index, layer};
+		const PsLayerLocation *loc = tier_local_location(&layer->desc);
+		PsImgFooter foot;
+
+		if (!loc || loc->size < sizeof(foot) ||
+			ps_layer_store->read_layer_block(&layer->desc, loc->size - sizeof(foot),
+				&foot, sizeof(foot)) != 0 || foot.page_size != page_size ||
+			(!layer->desc.data_verified &&
+			 ps_image_layer_verify_data(&layer->desc, page_size) != 0) ||
+			ps_image_layer_visit_index(&layer->desc, control_note_identity_visit, &build) != 0)
+		{
+			index->identity_bytes -= (size_t) layer->identity_capacity * sizeof(identity);
+			free(layer->identities);
+			layer->identities = NULL;
+			layer->nidentities = layer->identity_capacity = 0;
+			layer->identities_fallback = true;
+			return control_note_layers_interrupted(index) ? -1 : 1;
+		}
+		if (control_note_layers_interrupted(index))
+			return -1;
+		if (layer->nidentities > 1)
+			qsort(layer->identities, layer->nidentities, sizeof(identity),
+				control_note_identity_cmp);
+		layer->identities_ready = true;
+	}
+	return layer->nidentities != 0 && bsearch(&identity, layer->identities,
+		layer->nidentities, sizeof(identity), control_note_identity_cmp) != NULL;
 }
 
 static int
@@ -24213,7 +24357,8 @@ control_note_layers_read(ControlNoteLayers *index, const PsKey *key,
 	}
 	while (lo > 0 && index->items[lo - 1].prefix_end >= v->lsn)
 	{
-		PsLayerDesc *d = &index->items[--lo].desc;
+		ControlNoteLayer *layer = &index->items[--lo];
+		PsLayerDesc *d = &layer->desc;
 		uint64_t lsn, seq;
 		/* Keep verification on this scan's descriptor. Its map lock or
 		 * cache-reader pin keeps the immutable local copy stable even if
@@ -24225,6 +24370,16 @@ control_note_layers_read(ControlNoteLayers *index, const PsKey *key,
 			continue;
 		if (!was_verified && layer_verified_lookup(d, 0))
 			d->data_verified = true;
+		if (index->cache_identities && key_eq(key, &index->identity_key))
+		{
+			rc = control_note_identity_matches(index, layer, v);
+			if (!was_verified && d->data_verified)
+				layer_verified_park(d);
+			if (rc < 0)
+				return -1;
+			if (rc == 0)
+				continue;
+		}
 		rc = ps_image_layer_lookup_exact(d, key, PS_CONTROL_NOTE_BLOCK,
 			v->lsn, v->admission_seq, index->scratch, page_size, &lsn, &seq);
 		if (!was_verified && d->data_verified)
