@@ -1054,14 +1054,24 @@ static int control_prune_fences(uint32_t timeline, PsHistoryFence **fences_out,
  * block numbers are the persisted keys pagestore_artifact_format.h names. */
 #define PS_CONTROL_NOTE_BLOCK PS_REDO_NOTE_BLOCK
 typedef struct ControlNoteLayers ControlNoteLayers;
+struct PageEnt;
 static ControlNoteLayers *control_note_layers_pin(uint32_t timeline, const PsKey *key,
-	bool map_locked, bool interruptible);
+	bool map_locked, bool interruptible, const struct PageEnt *notes, uint64_t cap);
 static void control_note_layers_close(ControlNoteLayers *index, bool map_locked);
 static int control_note_layers_read(ControlNoteLayers *index, const PsKey *key,
 	const PageVer *v, unsigned char *out);
 static int wal_retain_floor_level(uint32_t timeline, uint64_t cap,
 	unsigned char *tmp, uint64_t *floor, WalRetainNote *note,
 	bool interruptible, bool map_locked);
+#ifdef PAGESTORE_RELATION_INSPECTION_TEST
+static uint64_t control_note_layer_probes;
+
+uint64_t
+ps_test_control_note_layer_probes(void)
+{
+	return __atomic_load_n(&control_note_layer_probes, __ATOMIC_RELAXED);
+}
+#endif
 static uint64_t control_note_map_scans;
 
 uint64_t
@@ -23841,7 +23851,7 @@ wal_retain_floor_level(uint32_t timeline, uint64_t cap, unsigned char *tmp,
 				/* Build and pin one candidate index per proof, rather than
 				 * snapshotting the full map again for every note. */
 				if (!layers)
-					layers = control_note_layers_pin(timeline, &key, map_locked, interruptible);
+					layers = control_note_layers_pin(timeline, &key, map_locked, interruptible, notes, cap);
 				if (!layers || control_note_layers_read(layers, &key, v, tmp) != 0)
 					goto done;
 			}
@@ -24012,7 +24022,15 @@ typedef struct ControlNoteIdentity
 {
 	uint64_t lsn;
 	uint64_t seq;
+	uint64_t data_off;
+	uint32_t order;
 } ControlNoteIdentity;
+
+typedef struct ControlNoteSource
+{
+	ControlNoteIdentity identity;
+	uint32_t slot;
+} ControlNoteSource;
 
 /* The caller holds the map lock or pins every candidate for this index's
  * lifetime. The prefix maximum end LSN discards earlier intervals without
@@ -24027,6 +24045,7 @@ typedef struct ControlNoteLayer
 	uint32_t identity_capacity;
 	bool identities_ready;
 	bool identities_fallback;
+	uint64_t data_end;
 } ControlNoteLayer;
 
 struct ControlNoteLayers
@@ -24038,7 +24057,23 @@ struct ControlNoteLayers
 	size_t identity_bytes;
 	bool cache_identities;
 	bool interruptible;
+	const PageEnt *floor_notes;
+	uint64_t floor_cap;
+	ControlNoteSource *sources;
+	uint32_t nsources;
+	uint32_t lookups;
+	uint32_t max_candidates;
+	bool sources_tried;
+#ifdef PAGESTORE_RELATION_INSPECTION_TEST
+	uint64_t candidate_probes;
+#endif
 };
+
+#ifdef PAGESTORE_RELATION_INSPECTION_TEST
+#define CONTROL_NOTE_PROBE(index) ((index)->candidate_probes++)
+#else
+#define CONTROL_NOTE_PROBE(index) ((void) 0)
+#endif
 
 static int
 control_note_layer_cmp(const void *va, const void *vb)
@@ -24119,7 +24154,7 @@ control_note_layers_open(uint32_t timeline, const PsKey *key, ControlNoteLayers 
  * the map during I/O. Pin the exact candidate copies for that interval. */
 static ControlNoteLayers *
 control_note_layers_pin(uint32_t timeline, const PsKey *key,
-	bool map_locked, bool interruptible)
+	bool map_locked, bool interruptible, const PageEnt *notes, uint64_t cap)
 {
 	ControlNoteLayers *index = calloc(1, sizeof(*index));
 	uint32_t pinned = 0;
@@ -24147,6 +24182,8 @@ control_note_layers_pin(uint32_t timeline, const PsKey *key,
 	index->cache_identities = true;
 	index->identity_key = *key;
 	index->interruptible = interruptible;
+	index->floor_notes = notes;
+	index->floor_cap = cap;
 	if (!map_locked)
 		ps_unlock_map();
 	return index;
@@ -24223,8 +24260,12 @@ control_note_layers_close(ControlNoteLayers *index, bool map_locked)
 	}
 	if (!map_locked)
 		ps_unlock_map();
+#ifdef PAGESTORE_RELATION_INSPECTION_TEST
+	__atomic_fetch_add(&control_note_layer_probes, index->candidate_probes, __ATOMIC_RELAXED);
+#endif
 	for (uint32_t i = 0; i < index->count; i++)
 		free(index->items[i].identities);
+	free(index->sources);
 	free(index->items);
 	free(index->scratch);
 	free(index);
@@ -24248,6 +24289,27 @@ control_note_identity_cmp(const void *va, const void *vb)
 	return a->seq < b->seq ? -1 : a->seq > b->seq;
 }
 
+/* Equal identities use the last physical index entry, matching the exact
+ * lookup's scan order even when legacy data offsets are not monotonic. */
+static int
+control_note_identity_sort_cmp(const void *va, const void *vb)
+{
+	const ControlNoteIdentity *a = va, *b = vb;
+	int cmp = control_note_identity_cmp(a, b);
+
+	return cmp ? cmp : a->order < b->order ? -1 : a->order > b->order;
+}
+
+static size_t
+control_note_identity_limit(void)
+{
+#ifdef PAGESTORE_RELATION_INSPECTION_TEST
+	return control_note_identities_limit;
+#else
+	return CONTROL_NOTE_IDENTITIES_BYTES;
+#endif
+}
+
 typedef struct ControlNoteIdentityBuild
 {
 	ControlNoteLayers *index;
@@ -24259,16 +24321,13 @@ control_note_identity_visit(const PsImgIndexEnt *entry, void *arg)
 {
 	ControlNoteIdentityBuild *build = arg;
 	ControlNoteLayer *layer = build->layer;
-	size_t limit = CONTROL_NOTE_IDENTITIES_BYTES;
+	size_t limit = control_note_identity_limit();
 
 	if (control_note_layers_interrupted(build->index))
 		return -1;
 	if (entry->block != PS_CONTROL_NOTE_BLOCK ||
 		!key_eq(&entry->key, &build->index->identity_key))
 		return 0;
-#ifdef PAGESTORE_RELATION_INSPECTION_TEST
-	limit = control_note_identities_limit;
-#endif
 	if (layer->nidentities == layer->identity_capacity)
 	{
 		uint32_t capacity = layer->identity_capacity ? layer->identity_capacity * 2 : 8;
@@ -24288,8 +24347,10 @@ control_note_identity_visit(const PsImgIndexEnt *entry, void *arg)
 		layer->identity_capacity = capacity;
 		build->index->identity_bytes += extra;
 	}
-	layer->identities[layer->nidentities++] =
-		(ControlNoteIdentity) {entry->lsn, entry->admission_seq};
+	layer->identities[layer->nidentities] = (ControlNoteIdentity) {
+		.lsn = entry->lsn, .seq = entry->admission_seq, .data_off = entry->data_off,
+		.order = layer->nidentities};
+	layer->nidentities++;
 	return 0;
 }
 
@@ -24302,7 +24363,7 @@ static int
 control_note_identity_matches(ControlNoteLayers *index, ControlNoteLayer *layer,
 	const PageVer *v)
 {
-	ControlNoteIdentity identity = {v->lsn, v->admission_seq};
+	ControlNoteIdentity identity = {.lsn = v->lsn, .seq = v->admission_seq};
 
 	if (control_note_layers_interrupted(index))
 		return -1;
@@ -24331,12 +24392,152 @@ control_note_identity_matches(ControlNoteLayers *index, ControlNoteLayer *layer,
 		if (control_note_layers_interrupted(index))
 			return -1;
 		if (layer->nidentities > 1)
+		{
+			uint32_t kept = 0;
+
 			qsort(layer->identities, layer->nidentities, sizeof(identity),
-				control_note_identity_cmp);
+				control_note_identity_sort_cmp);
+			for (uint32_t i = 0; i < layer->nidentities; i++)
+				if (kept && control_note_identity_cmp(&layer->identities[kept - 1],
+					&layer->identities[i]) == 0)
+					layer->identities[kept - 1] = layer->identities[i];
+				else
+					layer->identities[kept++] = layer->identities[i];
+			layer->nidentities = kept;
+		}
+		layer->data_end = foot.index_off;
 		layer->identities_ready = true;
 	}
 	return layer->nidentities != 0 && bsearch(&identity, layer->identities,
 		layer->nidentities, sizeof(identity), control_note_identity_cmp) != NULL;
+}
+
+static int
+control_note_source_cmp(const void *va, const void *vb)
+{
+	const ControlNoteSource *a = va, *b = vb;
+	int cmp = control_note_identity_cmp(&a->identity, &b->identity);
+
+	return cmp ? cmp : a->slot < b->slot ? -1 : a->slot > b->slot;
+}
+
+/* Build an exact reverse directory once a floor needs a longer history.
+ * The first note retains the lazy fast path, so an already-blocked reclaim
+ * does not preload later history. Every candidate summary must be complete;
+ * any cache/fetch failure discards this optimization and keeps the ordinary
+ * reader. Pins and the caller's note-chain gate cover the directory lifetime. */
+static int
+control_note_sources_prepare(ControlNoteLayers *index)
+{
+	uint64_t *lsns = NULL;
+	ControlNoteSource *sources = NULL;
+	uint32_t nnotes = 0, used = 0;
+	uint64_t capacity = 0;
+	size_t lsn_bytes = 0, source_bytes = 0, limit = control_note_identity_limit();
+	int rc = 0;
+
+	index->sources_tried = true;
+	for (int i = 0; i < index->floor_notes->nver; i++)
+		if (index->floor_notes->vers[i].seg < 0 &&
+			index->floor_notes->vers[i].lsn <= index->floor_cap)
+			nnotes++;
+	/* Small histories do not amortize a second index. */
+	if (nnotes < 32 || (size_t) nnotes > limit / sizeof(*lsns) ||
+		index->identity_bytes > limit - (size_t) nnotes * sizeof(*lsns))
+		return 0;
+	lsn_bytes = (size_t) nnotes * sizeof(*lsns);
+	lsns = malloc(lsn_bytes);
+	if (!lsns)
+		return 0;
+	index->identity_bytes += lsn_bytes;
+	nnotes = 0;
+	for (int i = 0; i < index->floor_notes->nver; i++)
+		if (index->floor_notes->vers[i].seg < 0 &&
+			index->floor_notes->vers[i].lsn <= index->floor_cap)
+			lsns[nnotes++] = index->floor_notes->vers[i].lsn;
+	qsort(lsns, nnotes, sizeof(*lsns), cmp_u64);
+	for (uint32_t i = 0; i < index->count; i++)
+	{
+		ControlNoteLayer *layer = &index->items[i];
+		PsLayerDesc *d = &layer->desc;
+		uint32_t lo = 0, hi = nnotes;
+		PageVer probe = {0};
+		bool was_verified = d->data_verified;
+		int read_rc;
+
+		CONTROL_NOTE_PROBE(index);
+		if (control_note_layers_interrupted(index))
+			goto done;
+		/* Match actual requested points, rather than a global min/max span:
+		 * disjoint or cap-excluded corrupt indexes remain outside this proof. */
+		while (lo < hi)
+		{
+			uint32_t mid = lo + (hi - lo) / 2;
+			if (lsns[mid] < d->lsn_start)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		if (lo == nnotes || lsns[lo] > d->lsn_end)
+			continue;
+		probe.lsn = lsns[lo];
+		if (!was_verified && layer_verified_lookup(d, 0))
+			d->data_verified = true;
+		read_rc = control_note_identity_matches(index, layer, &probe);
+		if (!was_verified && d->data_verified)
+			layer_verified_park(d);
+		if (read_rc < 0 || !layer->identities_ready || layer->identities_fallback)
+			goto done;
+		capacity += layer->nidentities;
+	}
+	if (!capacity || capacity > UINT32_MAX || capacity > limit / sizeof(*sources) ||
+		index->identity_bytes > limit - (size_t) capacity * sizeof(*sources))
+		goto done;
+	source_bytes = (size_t) capacity * sizeof(*sources);
+	sources = malloc(source_bytes);
+	if (!sources)
+		goto done;
+	index->identity_bytes += source_bytes;
+	for (uint32_t i = 0; i < index->count; i++)
+	{
+		const ControlNoteLayer *layer = &index->items[i];
+
+		for (uint32_t j = 0; layer->identities_ready && j < layer->nidentities; j++)
+		{
+			const ControlNoteIdentity *identity = &layer->identities[j];
+
+			if ((j & 1023) == 0 && control_note_layers_interrupted(index))
+				goto done;
+			if (identity->lsn < layer->desc.lsn_start || identity->lsn > layer->desc.lsn_end ||
+				!bsearch(&identity->lsn, lsns, nnotes, sizeof(*lsns), cmp_u64))
+				continue;
+			if (used == capacity)
+				goto done;
+			sources[used++] = (ControlNoteSource) {*identity, i};
+		}
+	}
+	if (used == 0)
+		goto done;
+	qsort(sources, used, sizeof(*sources), control_note_source_cmp);
+	/* Repeated physical identities within one index need one exact lookup. */
+	index->nsources = 0;
+	for (uint32_t i = 0; i < used; i++)
+		if (i == 0 || control_note_source_cmp(&sources[i - 1], &sources[i]) != 0)
+			sources[index->nsources++] = sources[i];
+	if (control_note_layers_interrupted(index))
+		goto done;
+	index->sources = sources;
+	sources = NULL;
+	rc = 1;
+done:
+	if (sources)
+	{
+		free(sources);
+		index->identity_bytes -= source_bytes;
+	}
+	free(lsns);
+	index->identity_bytes -= lsn_bytes;
+	return control_note_layers_interrupted(index) ? -1 : rc;
 }
 
 static int
@@ -24345,9 +24546,33 @@ control_note_layers_read(ControlNoteLayers *index, const PsKey *key,
 {
 	uint32_t lo = 0, hi = index->count;
 	uint64_t best_seq = 0, best_layer = 0;
+	ControlNoteIdentity identity = {.lsn = v->lsn, .seq = v->admission_seq};
+	uint32_t source = 0, candidates = 0;
+	bool reverse;
 	int found = 0;
 
-	while (lo < hi)
+	if (control_note_layers_interrupted(index))
+		return -1;
+	if (index->cache_identities && key_eq(key, &index->identity_key) &&
+		index->lookups++ != 0 && index->max_candidates >= 32 && !index->sources_tried &&
+		control_note_sources_prepare(index) < 0)
+		return -1;
+	reverse = index->sources != NULL;
+	if (reverse)
+	{
+		uint32_t end = index->nsources;
+
+		while (source < end)
+		{
+			uint32_t mid = source + (end - source) / 2;
+			if (control_note_identity_cmp(&index->sources[mid].identity, &identity) < 0)
+				source = mid + 1;
+			else
+				end = mid;
+		}
+	}
+
+	while (!reverse && lo < hi)
 	{
 		uint32_t mid = lo + (hi - lo) / 2;
 		if (index->items[mid].desc.lsn_start <= v->lsn)
@@ -24355,9 +24580,12 @@ control_note_layers_read(ControlNoteLayers *index, const PsKey *key,
 		else
 			hi = mid;
 	}
-	while (lo > 0 && index->items[lo - 1].prefix_end >= v->lsn)
+	while (reverse ? (source < index->nsources &&
+		control_note_identity_cmp(&index->sources[source].identity, &identity) == 0) :
+		(lo > 0 && index->items[lo - 1].prefix_end >= v->lsn))
 	{
-		ControlNoteLayer *layer = &index->items[--lo];
+		const ControlNoteSource *reference = reverse ? &index->sources[source++] : NULL;
+		ControlNoteLayer *layer = &index->items[reverse ? reference->slot : --lo];
 		PsLayerDesc *d = &layer->desc;
 		uint64_t lsn, seq;
 		/* Keep verification on this scan's descriptor. Its map lock or
@@ -24366,11 +24594,16 @@ control_note_layers_read(ControlNoteLayers *index, const PsKey *key,
 		bool was_verified = d->data_verified;
 		int rc;
 
-		if (d->lsn_end < v->lsn)
+		CONTROL_NOTE_PROBE(index);
+		if (!reverse)
+			candidates++;
+		if (control_note_layers_interrupted(index))
+			return -1;
+		if (d->lsn_start > v->lsn || d->lsn_end < v->lsn)
 			continue;
 		if (!was_verified && layer_verified_lookup(d, 0))
 			d->data_verified = true;
-		if (index->cache_identities && key_eq(key, &index->identity_key))
+		if (!reverse && index->cache_identities && key_eq(key, &index->identity_key))
 		{
 			rc = control_note_identity_matches(index, layer, v);
 			if (!was_verified && d->data_verified)
@@ -24380,8 +24613,25 @@ control_note_layers_read(ControlNoteLayers *index, const PsKey *key,
 			if (rc == 0)
 				continue;
 		}
-		rc = ps_image_layer_lookup_exact(d, key, PS_CONTROL_NOTE_BLOCK,
-			v->lsn, v->admission_seq, index->scratch, page_size, &lsn, &seq);
+		rc = -1;
+		if (reverse && d->data_verified &&
+			ps_image_layer_may_contain(d, key, PS_CONTROL_NOTE_BLOCK) &&
+			reference->identity.data_off <= layer->data_end &&
+			page_size <= layer->data_end - reference->identity.data_off &&
+			ps_layer_store->read_layer_block(d, reference->identity.data_off,
+				index->scratch, page_size) == 0)
+		{
+			/* Membership and offset came from this pinned copy's complete
+			 * CRC-checked index; its data section has also been verified. */
+			lsn = v->lsn;
+			seq = v->admission_seq;
+			rc = 1;
+		}
+		else
+			/* Preserve the ordinary reader's refill/reverification on I/O
+			 * failure and its behavior for unusual legacy offsets. */
+			rc = ps_image_layer_lookup_exact(d, key, PS_CONTROL_NOTE_BLOCK,
+				v->lsn, v->admission_seq, index->scratch, page_size, &lsn, &seq);
 		if (!was_verified && d->data_verified)
 			layer_verified_park(d);
 		if (rc < 0)
@@ -24397,6 +24647,8 @@ control_note_layers_read(ControlNoteLayers *index, const PsKey *key,
 			found = 1;
 		}
 	}
+	if (candidates > index->max_candidates)
+		index->max_candidates = candidates;
 	return found ? 0 : -1;
 }
 

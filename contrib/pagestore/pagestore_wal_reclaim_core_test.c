@@ -2144,19 +2144,39 @@ reorder_floor_layers(void *arg)
 
 static uint64_t floor_layer_reads;
 static uint64_t floor_layer_bytes;
+static const char *floor_forbidden_index;
+static unsigned int floor_forbidden_reads;
+static bool floor_fail_page_once;
+static bool floor_failure_injected;
 
 static int
 count_floor_layer_read(const PsLayerDesc *layer, uint64_t off, void *buf, uint32_t len)
 {
 	floor_layer_reads++;
 	floor_layer_bytes += len;
+	if (floor_forbidden_index && layer->location_count &&
+		strcmp(layer->locations[0].uri, floor_forbidden_index) == 0)
+		floor_forbidden_reads++;
+	if (floor_fail_page_once && len == 8192)
+	{
+		floor_fail_page_once = false;
+		floor_failure_injected = true;
+		return -1;
+	}
 	return PsLayerStoreLocal.read_layer_block(layer, off, buf, len);
+}
+
+static void
+fail_third_floor_payload(void *arg)
+{
+	if (++*(unsigned int *) arg == 3)
+		floor_fail_page_once = true;
 }
 
 typedef struct FloorCopies
 {
-	PsImgRec records[11];
-	unsigned char pages[11][8192];
+	PsImgRec records[12];
+	unsigned char pages[12][8192];
 	uint32_t count;
 } FloorCopies;
 
@@ -2182,7 +2202,8 @@ test_floor_identity_copies(void)
 {
 	FloorCopies copies = {0};
 	PsLayerDesc duplicate;
-	uint64_t floor = 0, redo = WAL_SEGMENT;
+	uint64_t floor = 0, redo = WAL_SEGMENT, expected;
+	unsigned char exact[8192] = {0};
 	const uint64_t id = UINT64_C(1000000001);
 	int ok = 1;
 	uint32_t newest = 0;
@@ -2213,20 +2234,48 @@ test_floor_identity_copies(void)
 	copies.records[10].admission_seq = 0;
 	copies.records[10].page = copies.pages[10];
 	memset(copies.pages[10], 0, sizeof(copies.pages[10]));
+	copies.records[11] = copies.records[newest];
+	copies.records[11].page = copies.pages[11];
+	memcpy(copies.pages[11], copies.pages[newest], 8192);
+	redo = WAL_SEGMENT / 2;
+	memcpy(copies.pages[11], &redo, sizeof(redo));
 	ok = ok && copies.count == 10 && copies.records[newest].admission_seq != 0 &&
-		ps_image_layer_write(id, 0, copies.records, 11, 8192, &duplicate) == 0;
+		ps_image_layer_write(id, 0, copies.records, 12, 8192, &duplicate) == 0;
 	check(ok, "construct overlapping exact copies and a distinct sequence at one LSN");
 	if (!ok)
 		return;
+	ok = ps_image_layer_lookup_exact(&duplicate, &copies.records[newest].key, 1,
+		copies.records[newest].lsn, copies.records[newest].admission_seq,
+		exact, 8192, NULL, NULL) == 1;
+	memcpy(&expected, exact, sizeof(expected));
+	check(ok, "use the ordinary reader as the duplicate-offset oracle");
 	ps_lock_map_wr();
 	ps_layer_map_add(&ps_layer_map, &duplicate);
 	ps_unlock_map();
-	check(wal_retain_floor(0, &floor) == 0 && floor == WAL_SEGMENT,
+	check(wal_retain_floor(0, &floor) == 0 && floor == expected,
 		  "identity cache distinguishes legacy zero and preserves highest-layer copy selection");
-	ps_test_control_note_identities_limit(8 * 16);
-	check(wal_retain_floor(0, &floor) == 0 && floor == WAL_SEGMENT,
+	ps_test_control_note_identities_limit(8 * 32);
+	check(wal_retain_floor(0, &floor) == 0 && floor == expected,
 		  "discard a partially built identity cache before falling back");
 	ps_test_control_note_identities_limit(64u * 1024u * 1024u);
+	for (unsigned int invalid = 0; invalid < 2; invalid++)
+	{
+		ps_lock_map_wr();
+		for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+			if (ps_layer_map.layers[i].layer_id == id)
+			{
+				PsLayerDesc *d = &ps_layer_map.layers[i];
+
+				*d = duplicate;
+				if (invalid == 0)
+					d->start_block = d->end_block + 1;
+				else
+					d->start_key.dbOid = d->end_key.dbOid + 1;
+			}
+		ps_unlock_map();
+		check(wal_retain_floor(0, &floor) == 0 && floor == WAL_TOTAL,
+			  "direct offsets retain the exact reader's invalid-routing prune");
+	}
 	ps_lock_map_wr();
 	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
 		if (ps_layer_map.layers[i].layer_id == id)
@@ -2246,7 +2295,7 @@ test_indexed_wal_floor(uint32_t versions, uint32_t unrelated, bool overlap)
 {
 	char store[TEST_STORE_PATH_MAX] = "pagestore-wal-floor-index-XXXXXX";
 	char damaged[4096] = "";
-	uint64_t scans, floor = 0;
+	uint64_t scans, floor = 0, probes;
 	struct timespec begin, end;
 	int ok = 1;
 	PsLayerStore counted = PsLayerStoreLocal;
@@ -2301,6 +2350,7 @@ test_indexed_wal_floor(uint32_t versions, uint32_t unrelated, bool overlap)
 		floor_layer_reads = floor_layer_bytes = 0;
 		ps_image_layer_cache_reset();
 	}
+	probes = ps_test_control_note_layer_probes();
 	scans = ps_test_control_note_map_scans();
 	clock_gettime(CLOCK_MONOTONIC, &begin);
 	check(effective_floor(0, PS_RETENTION_RESOURCE_WAL) == WAL_TOTAL,
@@ -2314,6 +2364,10 @@ test_indexed_wal_floor(uint32_t versions, uint32_t unrelated, bool overlap)
 	{
 		fprintf(stderr, "BENCH overlap notes=%u reads=%llu bytes=%llu\n", versions,
 			(unsigned long long) floor_layer_reads, (unsigned long long) floor_layer_bytes);
+		fprintf(stderr, "BENCH floor_layer_candidates=%llu\n",
+			(unsigned long long) (ps_test_control_note_layer_probes() - probes));
+		check(ps_test_control_note_layer_probes() - probes < (uint64_t) versions * 20,
+			  "overlapping histories require only linear candidate-layer work");
 		check(floor_layer_reads < (uint64_t) versions * 20,
 			  "overlapping bounds require only linear layer I/O");
 	}
@@ -2325,10 +2379,23 @@ test_indexed_wal_floor(uint32_t versions, uint32_t unrelated, bool overlap)
 		  "public exact floor uses the same indexed reader");
 	if (overlap)
 	{
+		ps_test_control_note_identities_limit(72000);
+		check(wal_retain_floor(0, &floor) == 0 && floor == WAL_TOTAL,
+			  "reverse-directory memory exhaustion retains the verified reader");
 		ps_test_control_note_identities_limit(0);
 		check(wal_retain_floor(0, &floor) == 0 && floor == WAL_TOTAL,
 			  "metadata cache exhaustion falls back to the complete verified reader");
 		ps_test_control_note_identities_limit(64u * 1024u * 1024u);
+		{
+			unsigned int reads = 0;
+
+			floor_failure_injected = false;
+			ps_test_set_wal_note_read_hook(fail_third_floor_payload, &reads);
+			check(wal_retain_floor(0, &floor) == 0 && floor == WAL_TOTAL && floor_failure_injected,
+				  "a failed direct payload read falls back to the exact verified lookup");
+			ps_test_set_wal_note_read_hook(NULL, NULL);
+			floor_fail_page_once = false;
+		}
 	}
 	{
 		unsigned int calls = 0;
@@ -2388,6 +2455,80 @@ test_indexed_wal_floor(uint32_t versions, uint32_t unrelated, bool overlap)
 	check(ps_test_wal_reclaim_maintenance() == 1 && segment_count(store, 0) == 0,
 		  "indexed proof advances the frontier and physically deletes WAL");
 	ps_layer_store = saved_provider;
+	close_store();
+	remove_tree(store);
+}
+
+static void
+test_floor_directory_caps(void)
+{
+	char store[TEST_STORE_PATH_MAX] = "pagestore-floor-directory-cap-XXXXXX";
+	char future[4096] = "";
+	const uint64_t cap = WAL_TOTAL + 31 * 8192;
+	PsLayerStore counted = PsLayerStoreLocal;
+	const PsLayerStore *saved = ps_layer_store;
+	PsImgFooter foot;
+	struct stat st;
+	unsigned char byte = 0, corrupt;
+	uint64_t floor = 0;
+	int fd, ok;
+
+	configure_core();
+	ok = prepare_store(store, WAL_TOTAL, 0, 0, 1);
+	for (uint32_t i = 1; i < 64 && ok; i++)
+		ok = write_control(0, WAL_TOTAL + i * 8192, WAL_TOTAL + i);
+	ok = ok && append_wal_bytes(0, WAL_TOTAL, 64 * 8192) &&
+		wal_index_progress(0, WAL_TOTAL, WAL_TOTAL + 64 * 8192) && create_branch(1, 0, cap);
+	close_store();
+	check(ok && ps_core_open(store) == 0, "recover finite branch history for source-directory proof");
+	ps_lock_map_wr();
+	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+	{
+		PsLayerDesc *d = &ps_layer_map.layers[i];
+
+		if (d->timeline != 0 || d->kind != PS_LAYER_IMAGE)
+			continue;
+		if (d->start_key.klass == PS_KLASS_CONTROL && d->start_block == 1 &&
+			d->lsn_start == WAL_TOTAL + 48 * 8192)
+			snprintf(future, sizeof(future), "%s", d->locations[0].uri);
+		if (d->lsn_start <= cap)
+		{
+			d->lsn_start = WAL_TOTAL;
+			d->lsn_end = cap;
+		}
+	}
+	ps_unlock_map();
+	fd = future[0] ? open(future, O_RDWR) : -1;
+	ok = fd >= 0 && fstat(fd, &st) == 0 &&
+		pread(fd, &foot, sizeof(foot), st.st_size - sizeof(foot)) == sizeof(foot) &&
+		pread(fd, &byte, 1, foot.index_off) == 1;
+	corrupt = byte ^ 0xff;
+	check(ok && pwrite(fd, &corrupt, 1, foot.index_off) == 1, "corrupt an index beyond the branch cap");
+	counted.read_layer_block = count_floor_layer_read;
+	ps_layer_store = &counted;
+	floor_forbidden_index = future;
+	floor_forbidden_reads = 0;
+	ps_image_layer_cache_reset();
+	check(effective_floor(1, PS_RETENTION_RESOURCE_WAL) == WAL_TOTAL && floor_forbidden_reads == 0,
+		  "directory construction never reads a cap-excluded future index");
+	check(wal_retain_floor(0, &floor) != 0 && floor_forbidden_reads > 0,
+		  "an uncapped complete proof still fails on the same corrupt index");
+	floor_forbidden_reads = 0;
+	check(effective_floor(1, PS_RETENTION_RESOURCE_WAL) == WAL_TOTAL && floor_forbidden_reads == 0,
+		  "a failed wider proof leaves finite-cap verification independent");
+	check(ok && pwrite(fd, &byte, 1, foot.index_off) == 1, "repair the future index");
+	if (fd >= 0)
+		close(fd);
+	floor_forbidden_index = NULL;
+	ps_layer_store = saved;
+	ps_image_layer_cache_reset();
+	{
+		bool pinned = false;
+
+		for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+			pinned |= ps_layer_map.layers[i].cache_readers != 0;
+		check(!pinned, "capped and failed directory proofs release every source pin");
+	}
 	close_store();
 	remove_tree(store);
 }
@@ -4241,16 +4382,17 @@ typedef struct DeleteReclaimGate
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
 	unsigned int reads;
+	unsigned int stop_at;
 	int entered, release, queued, deleted;
 } DeleteReclaimGate;
 
 static void
-pause_first_reclaim_note(void *arg)
+pause_reclaim_note(void *arg)
 {
 	DeleteReclaimGate *gate = arg;
 
 	pthread_mutex_lock(&gate->mutex);
-	if (++gate->reads == 1)
+	if (++gate->reads == gate->stop_at)
 	{
 		gate->entered = 1;
 		pthread_cond_broadcast(&gate->cond);
@@ -4281,7 +4423,7 @@ delete_while_reclaiming(void *arg)
 }
 
 static void
-test_delete_interrupts_reclaim(int manual)
+test_delete_interrupts_reclaim(int manual, unsigned int stop_at)
 {
 	char store[TEST_STORE_PATH_MAX] = "pagestore-delete-reclaim-XXXXXX";
 	DeleteReclaimGate gate = {0};
@@ -4295,10 +4437,24 @@ test_delete_interrupts_reclaim(int manual)
 	for (uint32_t i = 1; i < 64 && ok; i++)
 		ok = write_control(0, WAL_TOTAL + (uint64_t) i * 8192, WAL_TOTAL + i);
 	check(ok && create_branch(1, 0, WAL_TOTAL), "create long control proof and a deletable child");
+	gate.stop_at = stop_at;
+	if (stop_at > 1)
+	{
+		close_store();
+		check(ps_core_open(store) == 0, "recover layer-origin notes before testing directory cancellation");
+		ps_lock_map_wr();
+		for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+			if (ps_layer_map.layers[i].timeline == 0)
+			{
+				ps_layer_map.layers[i].lsn_start = WAL_TOTAL;
+				ps_layer_map.layers[i].lsn_end = WAL_TOTAL + 64 * 8192;
+			}
+		ps_unlock_map();
+	}
 	pthread_mutex_init(&gate.mutex, NULL);
 	pthread_cond_init(&gate.cond, NULL);
 	compactions = ps_test_compaction_count();
-	ps_test_set_wal_note_read_hook(pause_first_reclaim_note, &gate);
+	ps_test_set_wal_note_read_hook(pause_reclaim_note, &gate);
 	ps_test_set_wal_reclaim_attempt_hook(count_reclaim_attempt, &attempts);
 	check(pthread_create(&maintenance, NULL, maintenance_thread, manual ? &gate : NULL) == 0,
 		"start a reclaim proof and pause its first note read");
@@ -4323,7 +4479,7 @@ test_delete_interrupts_reclaim(int manual)
 	fprintf(stderr, "BENCH delete_reclaim manual=%d note_reads=%u unlinks=%u compactions=%llu\n",
 		manual, gate.reads, attempts.attempts,
 		(unsigned long long) (ps_test_compaction_count() - compactions));
-	check(gate.deleted && gate.reads == 1, "deletion interrupts the remaining control proof");
+	check(gate.deleted && gate.reads == stop_at, "deletion interrupts the remaining control proof");
 	check(attempts.attempts == 0 && segment_count(store, 0) == 3,
 		"an interrupted proof cannot unlink WAL");
 	check(ps_test_compaction_count() == compactions,
@@ -5352,8 +5508,10 @@ main(int argc, char **argv)
 {
 	if (argc == 2 && strcmp(argv[1], "--delete-reclaim-yield") == 0)
 	{
-		test_delete_interrupts_reclaim(0);
-		test_delete_interrupts_reclaim(1);
+		test_delete_interrupts_reclaim(0, 1);
+		test_delete_interrupts_reclaim(1, 1);
+		test_delete_interrupts_reclaim(0, 2);
+		test_delete_interrupts_reclaim(1, 2);
 		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
 		return failed != 0;
 	}
@@ -5366,6 +5524,7 @@ main(int argc, char **argv)
 	if (argc == 2 && strcmp(argv[1], "--wal-floor-overlap") == 0)
 	{
 		test_indexed_wal_floor(256, 0, true);
+		test_floor_directory_caps();
 		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
 		return failed != 0;
 	}
