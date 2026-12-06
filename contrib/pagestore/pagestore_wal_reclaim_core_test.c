@@ -9,6 +9,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -35,6 +36,7 @@
 
 static int checks;
 static int failed;
+extern PsLayerMap ps_layer_map;
 static void close_store(void);
 
 typedef struct ArchiveProgressStartThread
@@ -2118,6 +2120,132 @@ static void
 count_note_read(void *arg)
 {
 	(*(unsigned int *) arg)++;
+}
+
+static void
+reorder_floor_layers(void *arg)
+{
+	unsigned int *calls = arg;
+
+	if (++*calls != 2)
+		return;
+	ps_lock_map_wr();
+	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+		if (ps_layer_map.layers[i].cache_readers != 0)
+		{
+			PsLayerDesc swap = ps_layer_map.layers[i];
+
+			ps_layer_map.layers[i] = ps_layer_map.layers[ps_layer_map.nlayers - 1];
+			ps_layer_map.layers[ps_layer_map.nlayers - 1] = swap;
+			break;
+		}
+	ps_unlock_map();
+}
+
+static void
+test_indexed_wal_floor(uint32_t versions, uint32_t unrelated)
+{
+	char store[TEST_STORE_PATH_MAX] = "pagestore-wal-floor-index-XXXXXX";
+	char damaged[4096] = "";
+	uint64_t scans, floor = 0;
+	struct timespec begin, end;
+	int ok = 1;
+
+	configure_core();
+	if (!prepare_store(store, WAL_TOTAL, 0, 0, 1))
+	{
+		check(0, "construct indexed floor fixture");
+		return;
+	}
+	for (uint32_t i = 1; i < versions && ok; i++)
+		ok = write_control(0, WAL_TOTAL + (uint64_t) i * 8192, WAL_TOTAL + i);
+	check(ok, "write a large durable control history");
+	close_store();
+	check(ps_core_open(store) == 0, "recover layer-origin control notes");
+	/* Unrelated descriptors need no payload reads. Sharing an existing file
+	 * keeps fixture creation cheap while exercising the real large map scan. */
+	ps_lock_map_wr();
+	for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+	{
+		const PsLayerDesc *d = &ps_layer_map.layers[i];
+
+		if (d->start_key.klass == PS_KLASS_CONTROL && d->start_block == 1 &&
+			d->lsn_start == WAL_TOTAL + (uint64_t) (versions / 2) * 8192)
+			snprintf(damaged, sizeof(damaged), "%s", d->locations[0].uri);
+	}
+	for (uint32_t i = 0; i < unrelated; i++)
+	{
+		PsLayerDesc d = ps_layer_map.layers[0];
+
+		d.layer_id = UINT64_C(1000000000) + i;
+		d.start_key = d.end_key = (PsKey) {1, 1, i + 1, 0, PS_KLASS_RELATION};
+		d.cache_readers = 0;
+		ps_layer_map_add(&ps_layer_map, &d);
+	}
+	ps_unlock_map();
+	scans = ps_test_control_note_map_scans();
+	clock_gettime(CLOCK_MONOTONIC, &begin);
+	check(effective_floor(0, PS_RETENTION_RESOURCE_WAL) == WAL_TOTAL,
+		  "indexed floor verifies the minimum across the complete history");
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	fprintf(stderr, "BENCH wal_floor notes=%u layers=%u map_scans=%llu seconds=%.6f\n",
+		versions, ps_layer_map.nlayers,
+		(unsigned long long) (ps_test_control_note_map_scans() - scans),
+		end.tv_sec - begin.tv_sec + (end.tv_nsec - begin.tv_nsec) / 1e9);
+	check(ps_test_control_note_map_scans() - scans == 1,
+		  "one candidate index replaces a full map scan per control note");
+	scans = ps_test_control_note_map_scans();
+	check(wal_retain_floor(0, &floor) == 0 && floor == WAL_TOTAL &&
+		  ps_test_control_note_map_scans() - scans == 1,
+		  "public exact floor uses the same indexed reader");
+	{
+		unsigned int calls = 0;
+
+		ps_test_set_wal_note_read_hook(reorder_floor_layers, &calls);
+		check(wal_retain_floor(0, &floor) == 0 && floor == WAL_TOTAL && calls == versions,
+			  "pinned candidate identity survives a layer map reorder during I/O");
+		ps_test_set_wal_note_read_hook(NULL, NULL);
+	}
+	/* A late failure must discard the whole proof and release every pin. */
+	{
+		PsImgFooter foot;
+		struct stat st;
+		unsigned char byte = 0;
+		int fd = damaged[0] ? open(damaged, O_RDWR) : -1;
+		bool changed = fd >= 0 && fstat(fd, &st) == 0 &&
+			pread(fd, &foot, sizeof(foot), st.st_size - sizeof(foot)) == sizeof(foot) &&
+			pread(fd, &byte, 1, foot.index_off) == 1;
+		unsigned char corrupt = byte ^ 0xff;
+
+		check(changed && pwrite(fd, &corrupt, 1, foot.index_off) == 1,
+			  "damage a middle control-note index");
+		ps_image_layer_cache_reset();
+		check(wal_retain_floor(0, &floor) != 0 &&
+			  effective_floor(0, PS_RETENTION_RESOURCE_WAL) == 0,
+			  "index corruption never publishes a partial floor");
+		check(ps_test_wal_reclaim_maintenance() == 0 && segment_count(store, 0) == 3,
+			  "an unreadable late note retains every WAL segment");
+		check(changed && pwrite(fd, &byte, 1, foot.index_off) == 1,
+			  "repair the control-note index");
+		if (fd >= 0)
+			close(fd);
+		ps_image_layer_cache_reset();
+	}
+	{
+		uint32_t pinned = 0;
+
+		for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
+			pinned += ps_layer_map.layers[i].cache_readers != 0;
+		check(pinned == 0, "successful and failed floor scans release all layer pins");
+	}
+	check(wal_retain_floor(0, &floor) == 0 && floor == WAL_TOTAL,
+		  "repaired history is reverified on the next scan");
+	ps_test_wal_reclaim_proof_changed();
+	usleep(30000);
+	check(ps_test_wal_reclaim_maintenance() == 1 && segment_count(store, 0) == 0,
+		  "indexed proof advances the frontier and physically deletes WAL");
+	close_store();
+	remove_tree(store);
 }
 
 static void
@@ -4923,6 +5051,12 @@ test_materializer_retains_replay_proof_interval(void)
 int
 main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "--wal-floor-index") == 0)
+	{
+		test_indexed_wal_floor(2048, 8192);
+		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
+		return failed != 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--optional-control-fence") == 0)
 	{
 		test_optional_control_fence(0, -1);
