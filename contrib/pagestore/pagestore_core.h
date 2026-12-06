@@ -127,6 +127,7 @@ extern int ps_core_inspection_relation(uint32_t timeline,
 /* Test-only poison injection for the relation inspection fail-closed seam. */
 extern void ps_test_forkmeta_set_poisoned(int poisoned);
 extern void ps_test_control_note_identities_limit(size_t bytes);
+extern uint64_t ps_test_control_note_layer_probes(void);
 #endif
 
 /* Runtime lifecycle gate.  POSIX frontend requests and complete maintenance

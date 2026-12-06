@@ -99,6 +99,9 @@ extern uint32_t ps_layer_map_count(const PsLayerMap *map);
 
 /* Conservative disjointness of the inclusive image key and block bounds. */
 extern int ps_image_layer_ranges_disjoint(const PsLayerDesc *a, const PsLayerDesc *b);
+/* The exact reader's necessary-condition key/global-block prune; no I/O.
+ * A positive result is not proof of index membership. */
+extern int ps_image_layer_may_contain(const PsLayerDesc *layer, const PsKey *key, uint32_t block);
 
 /* Compare immutable routing and durable layer metadata; excludes reader
  * counts and cache-only hints. The caller must hold the map lock. */
