@@ -547,6 +547,7 @@ _Static_assert(MAX_TIMELINES == PS_INSPECTION_MAX_TIMELINES,
 /* parked data verifications; see layer_map_lookup_impl() */
 static void layer_verified_forget(uint64_t layer_id);
 static void layer_verified_reset(void);
+static void gc_index_bounds_reset(void);
 static unsigned char walidx_snapshot_force_due[MAX_TIMELINES];
 static unsigned char walidx_snapshot_gc_force_due[MAX_TIMELINES];
 /* Set by the WAL reclaimer (wal_segment_reclaim_one) when a complete segment
@@ -22915,6 +22916,7 @@ layer_verified_reset(void)
 	pthread_mutex_lock(&layer_verified_lock);
 	layer_verified_npending = 0;
 	pthread_mutex_unlock(&layer_verified_lock);
+	gc_index_bounds_reset();
 }
 
 /*
@@ -30440,6 +30442,119 @@ gc_same_file(const struct stat *a, const struct stat *b)
 #endif
 }
 
+/* Compact, bounded negative filter over verified immutable indexes. The
+ * original file identity must still match, both here and at final cutover.
+ * Overlapping ranges never prove coverage: they still require an index read
+ * and the existing full data checksum. Four ways avoid scan-order thrashing
+ * when old and new layer IDs share a bucket. No persisted format changes. */
+#define GC_INDEX_BOUNDS_BUCKETS 32768
+#define GC_INDEX_BOUNDS_WAYS 4
+
+typedef struct GcIndexBounds
+{
+	uint64_t layer_id;
+	struct stat identity;
+	uint32_t timeline, generation, min_seg, max_seg;
+	bool valid, has_segments;
+} GcIndexBounds;
+
+typedef struct GcIndexBoundsBucket
+{
+	GcIndexBounds ways[GC_INDEX_BOUNDS_WAYS];
+	unsigned int next;
+} GcIndexBoundsBucket;
+
+static pthread_mutex_t gc_index_bounds_lock = PTHREAD_MUTEX_INITIALIZER;
+static GcIndexBoundsBucket *gc_index_bounds;
+static uint64_t gc_index_reads, gc_index_skips;
+
+uint64_t
+ps_test_gc_index_reads(void)
+{
+	return __atomic_load_n(&gc_index_reads, __ATOMIC_RELAXED);
+}
+
+uint64_t
+ps_test_gc_index_skips(void)
+{
+	return __atomic_load_n(&gc_index_skips, __ATOMIC_RELAXED);
+}
+
+static uint32_t
+gc_index_bounds_bucket(uint64_t id)
+{
+	return (uint32_t) (id ^ (id >> 32) ^ (id >> 48)) & (GC_INDEX_BOUNDS_BUCKETS - 1);
+}
+
+static void
+gc_index_bounds_reset(void)
+{
+	pthread_mutex_lock(&gc_index_bounds_lock);
+	free(gc_index_bounds);
+	gc_index_bounds = NULL;
+	pthread_mutex_unlock(&gc_index_bounds_lock);
+}
+
+static bool
+gc_index_bounds_excludes(const PsLayerDesc *desc, const struct stat *identity,
+	uint32_t victim, uint32_t nvictims)
+{
+	const PsLayerLocation *loc = tier_local_location(desc);
+	bool excludes = false;
+
+	pthread_mutex_lock(&gc_index_bounds_lock);
+	if (gc_index_bounds && loc)
+	{
+		const GcIndexBoundsBucket *bucket = &gc_index_bounds[gc_index_bounds_bucket(desc->layer_id)];
+
+		for (unsigned int i = 0; i < GC_INDEX_BOUNDS_WAYS; i++)
+		{
+			const GcIndexBounds *entry = &bucket->ways[i];
+
+			if (entry->valid && entry->layer_id == desc->layer_id &&
+				entry->timeline == desc->timeline && entry->generation == loc->generation &&
+				gc_same_file(&entry->identity, identity))
+			{
+				excludes = !entry->has_segments || victim > entry->max_seg ||
+					(uint64_t) victim + nvictims <= entry->min_seg;
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&gc_index_bounds_lock);
+	return excludes;
+}
+
+static void
+gc_index_bounds_remember(const PsLayerDesc *desc, const struct stat *identity,
+	uint32_t min_seg, uint32_t max_seg, bool has_segments)
+{
+	const PsLayerLocation *loc = tier_local_location(desc);
+
+	if (!loc)
+		return;
+	pthread_mutex_lock(&gc_index_bounds_lock);
+	if (!gc_index_bounds)
+		gc_index_bounds = calloc(GC_INDEX_BOUNDS_BUCKETS, sizeof(*gc_index_bounds));
+	if (gc_index_bounds)
+	{
+		GcIndexBoundsBucket *bucket = &gc_index_bounds[gc_index_bounds_bucket(desc->layer_id)];
+		GcIndexBounds *entry = NULL;
+
+		for (unsigned int i = 0; i < GC_INDEX_BOUNDS_WAYS; i++)
+			if (!bucket->ways[i].valid || bucket->ways[i].layer_id == desc->layer_id)
+			{
+				entry = &bucket->ways[i];
+				break;
+			}
+		if (!entry)
+			entry = &bucket->ways[bucket->next++ % GC_INDEX_BOUNDS_WAYS];
+		*entry = (GcIndexBounds) {desc->layer_id, *identity, desc->timeline,
+			loc->generation, min_seg, max_seg, true, has_segments};
+	}
+	pthread_mutex_unlock(&gc_index_bounds_lock);
+}
+
 /* Return false for unsupported stores or any stale/corrupt observation.
  * In that case the caller retains the original locked verification path. */
 static bool
@@ -30486,12 +30601,23 @@ gc_prepare_local(uint32_t shard, uint32_t victim, uint32_t nvictims,
 		GcVerifiedLayer *v = &set->layers[i];
 		const PsLayerLocation *loc = tier_local_location(&v->desc);
 		PsImgIndexEnt *idx = NULL;
-		uint32_t n = 0;
+		uint32_t n = 0, min_seg = UINT32_MAX, max_seg = 0;
+		bool has_segments = false;
 		struct stat after, path;
 		int fd;
 
-		if (!loc || !loc->uri[0] || (fd = open(loc->uri, O_RDONLY)) < 0)
+		if (!loc || !loc->uri[0] || stat(loc->uri, &v->identity) != 0 ||
+			!S_ISREG(v->identity.st_mode) || v->identity.st_size < 0 ||
+			(uint64_t) v->identity.st_size != loc->size)
 			goto out;
+		if (gc_index_bounds_excludes(&v->desc, &v->identity, victim, nvictims))
+		{
+			__atomic_fetch_add(&gc_index_skips, 1, __ATOMIC_RELAXED);
+			continue;
+		}
+		if ((fd = open(loc->uri, O_RDONLY)) < 0)
+			goto out;
+		__atomic_fetch_add(&gc_index_reads, 1, __ATOMIC_RELAXED);
 		if (fstat(fd, &v->identity) != 0 || !S_ISREG(v->identity.st_mode) ||
 			v->identity.st_size < 0 || (uint64_t) v->identity.st_size != loc->size ||
 			ps_image_layer_read_index_fd(&v->desc, fd, &idx, &n) != 0)
@@ -30501,9 +30627,16 @@ gc_prepare_local(uint32_t shard, uint32_t victim, uint32_t nvictims,
 			goto out;
 		}
 		for (uint32_t j = 0; j < n; j++)
-			if ((idx[j].flags & PS_IMG_REC_SEG_VALID) && idx[j].seg_id >= victim &&
-				(uint64_t) idx[j].seg_id - victim < nvictims)
-				v->covers_mask |= 1u << (idx[j].seg_id - victim);
+			if (idx[j].flags & PS_IMG_REC_SEG_VALID)
+			{
+				has_segments = true;
+				if (idx[j].seg_id < min_seg)
+					min_seg = idx[j].seg_id;
+				if (idx[j].seg_id > max_seg)
+					max_seg = idx[j].seg_id;
+				if (idx[j].seg_id >= victim && (uint64_t) idx[j].seg_id - victim < nvictims)
+					v->covers_mask |= 1u << (idx[j].seg_id - victim);
+			}
 		free(idx);
 		if ((v->covers_mask && ps_image_layer_verify_fd(fd, loc->size, page_size) != 0) ||
 			fstat(fd, &after) != 0 || stat(loc->uri, &path) != 0 ||
@@ -30513,6 +30646,7 @@ gc_prepare_local(uint32_t shard, uint32_t victim, uint32_t nvictims,
 			goto out;
 		}
 		close(fd);
+		gc_index_bounds_remember(&v->desc, &v->identity, min_seg, max_seg, has_segments);
 	}
 	/* Build a compact index once outside the locks, for all victims in the
 	 * batch. The live map may have been reordered since the snapshot. */

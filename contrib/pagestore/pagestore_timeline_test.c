@@ -4997,6 +4997,177 @@ test_page_gc_batch_crash(void)
 	remove_tree(store);
 }
 
+static int
+gc_bounds_page(const PsImgRec *rec, void *page, void *arg)
+{
+	(void) rec;
+	memcpy(page, arg, 8192);
+	return 0;
+}
+
+static void
+gc_bounds_corrupt_index(const char *path)
+{
+	PsImgFooter foot;
+	unsigned char byte;
+	int fd = open(path, O_RDWR);
+
+	if (fd >= 0)
+	{
+		struct stat st;
+
+		if (fstat(fd, &st) == 0 && pread(fd, &foot, sizeof(foot), st.st_size - sizeof(foot)) == sizeof(foot) &&
+			pread(fd, &byte, 1, foot.index_off) == 1)
+		{
+			byte ^= 0xff;
+			(void) pwrite(fd, &byte, 1, foot.index_off);
+		}
+		close(fd);
+	}
+}
+
+static void
+test_page_gc_index_bounds(void)
+{
+	char store[TEST_TEMP_PATH_MAX] = "pagestore-gc-index-bounds-XXXXXX";
+	const uint32_t unrelated = 1024, nrecords = 256;
+	PsImgRec records[256] = {0};
+	PsLayerDesc desc;
+	unsigned char page[8192] = {0};
+	uint64_t reads, skips, cold_reads, warm_reads;
+	struct timespec begin, end;
+	double warm_seconds;
+	char noncover[4096] = "";
+	int ok = 1;
+
+	configure_timeline_core();
+	segment_size = 16384;
+	flush_pages = 1;
+	compact_layers = 100000;
+	if (test_mkdtemp(store, sizeof(store)) == NULL || ps_core_open(store) != 0)
+	{
+		check(0, "open GC index bounds fixture");
+		return;
+	}
+	check(write_timeline_layer(0, 0, 100) == 0 &&
+		write_timeline_layer(0, 1, 200) == 0 && write_timeline_layer(0, 2, 300) == 0,
+		"write layers with real segment provenance");
+	check(ps_test_gc_verified_local(0, 1, NULL, NULL) == 0, "warm the original GC bounds");
+	close_store();
+	check(ps_core_open(store) == 0, "reopen GC bounds fixture");
+	reads = ps_test_gc_index_reads();
+	check(ps_test_gc_verified_local(0, 1, NULL, NULL) == 0 &&
+		ps_test_gc_index_reads() - reads == 3, "reopen discards cached range authority");
+	for (uint32_t j = 0; j < nrecords; j++)
+	{
+		records[j].key = (PsKey) {1, 1, 1000, 0, PS_KLASS_RELATION};
+		records[j].block = j;
+		records[j].lsn = 100;
+		records[j].admission_seq = j + 1;
+		records[j].flags = PS_IMG_REC_SEG_VALID;
+	}
+	for (uint32_t i = 0; i <= unrelated && ok; i++)
+	{
+		for (uint32_t j = 0; j < nrecords; j++)
+		{
+			records[j].key.relNumber = 1000 + i;
+			records[j].flags = i == 0 ? 0 : PS_IMG_REC_SEG_VALID;
+			records[j].seg_id = i == unrelated ? (j % 2 ? 200 : 100) : 100000 + i;
+		}
+		ok = ps_image_layer_write_sorted_batch(300000 + i, 0, records, nrecords,
+			8192, gc_bounds_page, page, &desc) == 0;
+		if (ok)
+		{
+			ps_lock_map_wr();
+			ps_layer_map_add(&ps_layer_map, &desc);
+			ps_unlock_map();
+			if (i == 0)
+				snprintf(noncover, sizeof(noncover), "%s", desc.locations[0].uri);
+		}
+	}
+	check(ok, "create 1024 unrelated indexes and a sparse segment range");
+	reads = ps_test_gc_index_reads();
+	check(ps_test_gc_verified_local(0, 1, NULL, NULL) == 0, "cold GC reads verified index bounds");
+	cold_reads = ps_test_gc_index_reads() - reads;
+	check(cold_reads >= unrelated, "cold cache verifies the unrelated indexes once");
+	reads = ps_test_gc_index_reads();
+	skips = ps_test_gc_index_skips();
+	clock_gettime(CLOCK_MONOTONIC, &begin);
+	for (unsigned int pass = 0; pass < 8; pass++)
+		check(ps_test_gc_verified_local(0, 1, NULL, NULL) == 0, "warm GC retains a complete revalidated proof");
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	warm_reads = ps_test_gc_index_reads() - reads;
+	warm_seconds = end.tv_sec - begin.tv_sec + (end.tv_nsec - begin.tv_nsec) / 1e9;
+	fprintf(stderr, "BENCH gc_bounds layers=%u cold_reads=%llu warm_reads=%llu skips=%llu passes=8 seconds=%.6f\n",
+		ps_layer_map.nlayers, (unsigned long long) cold_reads, (unsigned long long) warm_reads,
+		(unsigned long long) (ps_test_gc_index_skips() - skips), warm_seconds);
+	check(warm_reads == 8 && ps_test_gc_index_skips() - skips >= (uint64_t) unrelated * 8,
+		"warm GC reads only the covering index and skips unrelated ranges");
+	reads = ps_test_gc_index_reads();
+	check(ps_test_gc_verified_local(0, 150, NULL, NULL) != 0 &&
+		ps_test_gc_index_reads() > reads, "range overlap does not prove a sparse hole covered");
+	check(ps_test_gc_verified_local(0, 100, NULL, NULL) == 0,
+		"a covering range still receives normal index and data checks");
+	gc_bounds_corrupt_index(noncover);
+	check(ps_test_gc_verified_local(0, 1, NULL, NULL) != 0,
+		"changed noncovering index invalidates a cached exclusion");
+	gc_bounds_corrupt_index(noncover);
+	check(ps_test_gc_verified_local(0, 1, NULL, NULL) == 0, "repaired index is reverified");
+	check(ps_test_gc_verified_local(0, 1, change_gc_layer, noncover) != 0,
+		"final cutover rejects changes even in a skipped noncovering layer");
+	change_gc_layer(noncover);
+	check(ps_test_gc_verified_local(0, 1, NULL, NULL) == 0, "restored noncovering file remains usable");
+	{
+		struct stat st;
+		char replacement[4096];
+		FILE *file = fopen(noncover, "rb");
+		unsigned char *bytes = NULL;
+		bool copied = file && fstat(fileno(file), &st) == 0 && st.st_size > 0;
+
+		if (copied)
+		{
+			bytes = malloc((size_t) st.st_size);
+			copied = bytes && fread(bytes, 1, (size_t) st.st_size, file) == (size_t) st.st_size;
+		}
+		if (file)
+			fclose(file);
+		snprintf(replacement, sizeof(replacement), "%s/replacement", store);
+		check(copied && write_bytes(replacement, bytes, (size_t) st.st_size) == 0 &&
+			rename(replacement, noncover) == 0, "replace a cached file at the same path and size");
+		gc_bounds_corrupt_index(noncover);
+		check(ps_test_gc_verified_local(0, 1, NULL, NULL) != 0,
+			"inode replacement cannot reuse the previous file's exclusion");
+		check(bytes && write_bytes(noncover, bytes, (size_t) st.st_size) == 0 &&
+			ps_test_gc_verified_local(0, 1, NULL, NULL) == 0, "restored replacement is reverified");
+		free(bytes);
+	}
+	/* More live IDs than ways in one bucket must fall back to index reads,
+	 * never mistake an evicted entry for a verified exclusion. */
+	for (uint32_t i = 1; i <= 4 && ok; i++)
+	{
+		for (uint32_t j = 0; j < nrecords; j++)
+		{
+			records[j].key.relNumber = 10000 + i;
+			records[j].seg_id = 200000 + i;
+			records[j].flags = PS_IMG_REC_SEG_VALID;
+		}
+		ok = ps_image_layer_write_sorted_batch(300000 + i * 32768, 0, records, nrecords,
+			8192, gc_bounds_page, page, &desc) == 0;
+		if (ok)
+		{
+			ps_lock_map_wr();
+			ps_layer_map_add(&ps_layer_map, &desc);
+			ps_unlock_map();
+		}
+	}
+	reads = ps_test_gc_index_reads();
+	check(ok && ps_test_gc_verified_local(0, 1, NULL, NULL) == 0 &&
+		ps_test_gc_verified_local(0, 1, NULL, NULL) == 0 &&
+		ps_test_gc_index_reads() - reads > 2, "cache collisions evict safely and reread the indexes");
+	close_store();
+	remove_tree(store);
+}
+
 static void
 test_page_gc_missing_prefix_preflight(void)
 {
@@ -5152,8 +5323,15 @@ test_page_gc_reopen_with_long_missing_prefix(void)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "--gc-index-bounds") == 0)
+	{
+		test_page_gc_index_bounds();
+		fprintf(stderr, "%d checks, %d failures\n", checks, failed);
+		return failed != 0;
+	}
+	test_page_gc_index_bounds();
 	test_page_gc_missing_prefix_preflight();
 	test_page_gc_reopen_with_long_missing_prefix();
 	test_page_gc_batch(0);

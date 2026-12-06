@@ -447,6 +447,9 @@ pagestore_timeline_test = executable('pagestore_timeline_test',
           + pagestore_cassert_c_args,
   install: false,
 )
+test('pagestore_gc_index_bounds', pagestore_timeline_test,
+  args: ['--gc-index-bounds'], suite: ['pagestore'], timeout: 60)
+
 test('pagestore_timeline',
   pagestore_timeline_test,
   suite: ['pagestore'],
