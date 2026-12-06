@@ -1703,6 +1703,184 @@ ps_image_compaction_verify_verified_batch(const PsImageVerifiedSources *sources,
 		selected, nselected, output, sources->page_size, sources->data_ends);
 }
 
+struct PsImageVerifyStream
+{
+	PsImageVerifiedSources *sources;
+	PsImageIndexMerge *merge;
+	unsigned char *src_page, *dst_page;
+	PsImgIndexEnt last_selected;
+	uint64_t max_id, last_output_id;
+	bool has_selected, exhausted, failed, finished;
+};
+
+void
+ps_image_compaction_verify_stream_close(PsImageVerifyStream *stream)
+{
+	if (!stream)
+		return;
+	ps_image_index_merge_close(stream->merge);
+	free(stream->src_page);
+	free(stream->dst_page);
+	free(stream);
+}
+
+int
+ps_image_compaction_verify_stream_open(PsImageVerifiedSources *sources,
+	PsImageVerifyStream **out)
+{
+	PsImageVerifyStream *stream;
+
+	if (!out)
+		return -1;
+	*out = NULL;
+	if (!sources || !sources->valid)
+		return -1;
+	stream = calloc(1, sizeof(*stream));
+	if (!stream)
+		return -1;
+	stream->sources = sources;
+	stream->src_page = malloc(sources->page_size);
+	stream->dst_page = malloc(sources->page_size);
+	if (!stream->src_page || !stream->dst_page ||
+		ps_image_index_merge_open(sources->layers, sources->count, &stream->merge) != 0)
+	{
+		ps_image_compaction_verify_stream_close(stream);
+		return -1;
+	}
+	for (uint32_t i = 0; i < sources->count; i++)
+		if (sources->layers[i].layer_id > stream->max_id)
+			stream->max_id = sources->layers[i].layer_id;
+	*out = stream;
+	return 0;
+}
+
+/* Validate even entries omitted by the pruning plan, including the tail after
+ * the last selection. A bounded source cursor's final checksum is mandatory. */
+static int
+image_verify_stream_next(PsImageVerifyStream *stream, PsImgIndexEnt *entry,
+	uint32_t *source)
+{
+	PsImageVerifiedSources *sources = stream->sources;
+	uint64_t id;
+	int next = ps_image_index_merge_next(stream->merge, entry, &id);
+
+	if (next == 0)
+		stream->exhausted = true;
+	if (next != 1)
+		return next;
+	for (*source = 0; *source < sources->count &&
+		 sources->layers[*source].layer_id != id; (*source)++)
+		;
+	if (*source == sources->count || sources->data_ends[*source] < sources->page_size ||
+		entry->data_off > sources->data_ends[*source] - sources->page_size ||
+		entry->data_off % sources->page_size != 0 ||
+		!layer_covers(&sources->layers[*source], &entry->key, entry->block) ||
+		entry->lsn < sources->layers[*source].lsn_start ||
+		entry->lsn > sources->layers[*source].lsn_end)
+		return -1;
+	return 1;
+}
+
+int
+ps_image_compaction_verify_stream_batch(PsImageVerifyStream *stream,
+	const PsImageGroupEntry *selected, uint32_t nselected, const PsLayerDesc *output)
+{
+	PsImageIndexCursor *dst = NULL;
+	PsImageVerifiedSources *sources;
+	uint64_t out_end;
+	int rc = -1;
+
+	if (!stream || stream->failed || stream->finished)
+		return -1;
+	sources = stream->sources;
+	if (!sources->valid || !selected || !output || nselected == 0 ||
+		nselected > PS_IMAGE_BATCH_MAX_RECORDS ||
+		output->kind != PS_LAYER_IMAGE || output->deleting || output->remote_durable ||
+		output->legacy_shard_zero || output->timeline != sources->layers[0].timeline ||
+		output->layer_id <= stream->max_id || output->layer_id <= stream->last_output_id ||
+		(output->layer_id >> PS_IMAGE_LAYER_SHARD_SHIFT) !=
+		(sources->layers[0].layer_id >> PS_IMAGE_LAYER_SHARD_SHIFT) ||
+		(stream->has_selected && image_identity_compare(&stream->last_selected,
+			&selected[0].entry) >= 0) ||
+		image_compaction_data_end(output, sources->page_size, &out_end) != 0)
+		goto done;
+	for (uint32_t i = 1; i < nselected; i++)
+		if (image_identity_compare(&selected[i - 1].entry, &selected[i].entry) >= 0)
+			goto done;
+	if (ps_image_index_cursor_open(output, &dst) != 0)
+		goto done;
+	for (uint32_t i = 0; i < nselected; i++)
+	{
+		const PsImageGroupEntry *want = &selected[i];
+		PsImgIndexEnt entry, actual;
+		uint32_t source;
+
+		for (;;)
+		{
+			int cmp;
+
+			if (image_verify_stream_next(stream, &entry, &source) != 1)
+				goto done;
+			cmp = image_identity_compare(&entry, &want->entry);
+			if (cmp > 0)
+				goto done;
+			if (cmp == 0 && sources->layers[source].layer_id == want->layer_id &&
+				entry.data_off == want->entry.data_off && image_metadata_equal(&entry, &want->entry))
+				break;
+		}
+		if (ps_image_index_cursor_next(dst, &actual) != 1 ||
+			!image_metadata_equal(&entry, &actual) || out_end < sources->page_size ||
+			actual.data_off > out_end - sources->page_size ||
+			actual.data_off % sources->page_size != 0 ||
+			!layer_covers(output, &actual.key, actual.block) ||
+			actual.lsn < output->lsn_start || actual.lsn > output->lsn_end ||
+			ps_layer_store->read_layer_block(&sources->layers[source], entry.data_off,
+				stream->src_page, sources->page_size) != 0 ||
+			ps_layer_store->read_layer_block(output, actual.data_off,
+				stream->dst_page, sources->page_size) != 0 ||
+			memcmp(stream->src_page, stream->dst_page, sources->page_size) != 0)
+			goto done;
+	}
+	{
+		PsImgIndexEnt extra;
+
+		if (ps_image_index_cursor_next(dst, &extra) != 0)
+			goto done;
+	}
+	stream->last_selected = selected[nselected - 1].entry;
+	stream->last_output_id = output->layer_id;
+	stream->has_selected = true;
+	rc = 0;
+done:
+	if (rc != 0)
+		stream->failed = true;
+	ps_image_index_cursor_close(dst);
+	return rc;
+}
+
+int
+ps_image_compaction_verify_stream_finish(PsImageVerifyStream *stream)
+{
+	PsImgIndexEnt entry;
+	uint32_t source;
+	int next;
+
+	if (!stream || stream->failed || stream->finished)
+		return -1;
+	if (!stream->sources->valid || !stream->has_selected)
+		goto fail;
+	while ((next = image_verify_stream_next(stream, &entry, &source)) == 1)
+		;
+	if (next != 0 || !stream->exhausted ||
+		ps_image_compaction_sources_revalidate(stream->sources) != 0)
+		goto fail;
+	stream->finished = true;
+	return 0;
+fail:
+	stream->failed = true;
+	return -1;
+}
+
 /* Compare durable/routing properties, not transient reader counts or cache
  * verification hints. A tier transition invalidates the captured snapshot. */
 int

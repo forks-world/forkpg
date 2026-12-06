@@ -347,6 +347,8 @@ test('pagestore_layer',
   suite: ['pagestore'],
   timeout: 60,
 )
+test('pagestore_compaction_verify_batches', pagestore_layer_test,
+  args: ['--verify-batches'], suite: ['pagestore'], timeout: 60)
 
 # Unit test for the filesystem-backed remote object provider (no daemon, no PG).
 pagestore_layer_store_test = executable('pagestore_layer_store_test',
