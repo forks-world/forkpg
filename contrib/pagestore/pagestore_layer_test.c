@@ -1029,6 +1029,111 @@ done:
 }
 
 static void
+control_prefix_coverage_test(void)
+{
+	PsKey key = {.klass = PS_KLASS_CONTROL};
+	unsigned char page[PSZ] = {0};
+	PsImgRec records[2] = {{.key = key, .block = 1, .lsn = 100,
+		.admission_seq = 7, .page = page}};
+	PsLayerDesc layers[5];
+	PsImgIndexEnt identities[4] = {0};
+	unsigned char none[5] = {0}, selected[5], covered[4];
+	const PsLayerStore *saved = ps_layer_store;
+	PsLayerStore counted = PsLayerStoreLocal;
+	int ok;
+
+	ok = ps_image_layer_write(32500, 0, records, 1, PSZ, &layers[0]) == 0;
+	records[1] = records[0];
+	records[1].admission_seq = 8;
+	ok = ok && ps_image_layer_write(32501, 0, records, 2, PSZ, &layers[1]) == 0;
+	records[0].lsn = 200;
+	ok = ok && ps_image_layer_write(32502, 0, records, 1, PSZ, &layers[2]) == 0;
+	records[0].lsn = UINT64_MAX;
+	ok = ok && ps_image_layer_write(32503, 0, records, 1, PSZ, &layers[3]) == 0;
+	records[0].key.klass = PS_KLASS_RELATION;
+	ok = ok && ps_image_layer_write(32504, 0, records, 1, PSZ, &layers[4]) == 0;
+	check(ok, "create duplicate copies, multi-sequence groups and a survivor for prefix selection");
+	if (!ok)
+		return;
+	for (uint32_t i = 0; i < 4; i++)
+	{
+		identities[i].key = key;
+		identities[i].block = 1;
+		identities[i].lsn = i < 2 ? 100 : i == 2 ? 200 : UINT64_MAX;
+		identities[i].admission_seq = i == 1 ? 8 : 7;
+	}
+	counted.read_layer_block = visitor_read;
+	ps_layer_store = &counted;
+	for (uint32_t budget = 1; budget <= 5; budget++)
+	{
+		PsCompactionCoverage *scan = NULL;
+		uint32_t prefix = 42;
+		uint64_t reads;
+		int rc;
+
+		memset(selected, 42, sizeof(selected));
+		check(ps_compaction_coverage_open(layers, 5, none, identities, 4, &scan) == 0 &&
+			  ps_compaction_coverage_require_control_groups(scan) == 0,
+			  "prepare a strict oldest-prefix source proof");
+		check(ps_compaction_coverage_select_control_prefix(scan, budget, selected, 5,
+				&prefix) == -1 && prefix == 42 && selected[0] == 42,
+			  "an unfinished proof cannot select even its earliest group");
+		do { rc = ps_compaction_coverage_step(scan, 2); } while (rc == 1);
+		reads = visitor_read_calls;
+		rc = rc == 0 ? ps_compaction_coverage_select_control_prefix(scan, budget,
+			selected, 5, &prefix) : -1;
+		if (budget < 3)
+			check(rc == 0 && prefix == 42 && selected[0] == 42,
+				  "an over-budget oldest group leaves the complete proof unchanged");
+		else
+		{
+			uint32_t expected = budget == 3 ? 2 : budget == 4 ? 3 : 4;
+			PsImageGroupEntry winners[4];
+
+			for (uint32_t i = 0; i < expected; i++)
+				winners[i] = (PsImageGroupEntry) {.entry = identities[i],
+					.layer_id = i < 2 ? 32501 : i == 2 ? 32502 : 32503};
+			check(rc == (int) budget && prefix == expected && selected[0] && selected[1] &&
+				  selected[4] && ps_compaction_coverage_results(scan, covered, prefix) == 0,
+				  "prefix selection preserves every physical copy and every same-LSN sequence");
+			for (uint32_t i = 0; i < prefix; i++)
+				check(covered[i] == 1, "reused discovery proof establishes complete prefix coverage");
+			check(ps_compaction_coverage_selected_winners_valid(scan, winners, prefix),
+				  "prefix proof retains the true highest-layer identity winner");
+		}
+		check(visitor_read_calls == reads, "prefix selection and coverage reuse perform no index I/O");
+		ps_compaction_coverage_close(scan);
+	}
+	/* A corrupt later group invalidates the entire scan, including any
+	 * earlier group that would have fitted the requested source budget. */
+	{
+		PsCompactionCoverage *scan = NULL;
+		uint32_t prefix = 42;
+		int fd = open(layers[3].locations[0].uri, O_RDWR);
+		unsigned char original = 0, bad;
+		int changed = fd >= 0 && pread(fd, &original, 1, PSZ) == 1;
+		int rc;
+
+		bad = original ^ 1;
+		changed = changed && pwrite(fd, &bad, 1, PSZ) == 1;
+		memset(selected, 42, sizeof(selected));
+		check(changed && ps_compaction_coverage_open(layers, 5, none, identities, 4, &scan) == 0 &&
+			  ps_compaction_coverage_require_control_groups(scan) == 0,
+			  "prepare prefix selection with a corrupt later candidate index");
+		do { rc = ps_compaction_coverage_step(scan, 2); } while (rc == 1);
+		check(rc == -1 && ps_compaction_coverage_select_control_prefix(scan, 3,
+				selected, 5, &prefix) == -1 && prefix == 42 && selected[0] == 42,
+			  "late checksum failure cannot authorize a partial prefix");
+		ps_compaction_coverage_close(scan);
+		if (changed)
+			check(pwrite(fd, &original, 1, PSZ) == 1, "restore the prefix test index");
+		if (fd >= 0)
+			close(fd);
+	}
+	ps_layer_store = saved;
+}
+
+static void
 control_identity_coverage_test(void)
 {
 	PsKey key = {0, 0, 0, 0, PS_KLASS_CONTROL};
@@ -2618,6 +2723,7 @@ main(int argc, char **argv)
 	control_long_chain_test();
 	coverage_unrelated_layers_test();
 	control_identity_coverage_test();
+	control_prefix_coverage_test();
 	verify_pruned_plan_test();
 	verify_pruned_plan_duplicate_test();
 	bounded_merge_test();

@@ -36,6 +36,7 @@ struct PsCompactionCoverage
 	unsigned char *source_seen;
 	CoverageIdentity *identities;
 	uint64_t *control_lsns;
+	uint64_t *source_first_lsn;
 	PsKey control_key;
 	PsImageIndexCursor *cursor;
 	PsCompactionPruneFence fence;
@@ -90,6 +91,7 @@ ps_compaction_coverage_close(PsCompactionCoverage *scan)
 	free(scan->source_seen);
 	free(scan->identities);
 	free(scan->control_lsns);
+	free(scan->source_first_lsn);
 	free(scan);
 }
 
@@ -121,6 +123,12 @@ ps_compaction_coverage_require_control_groups(PsCompactionCoverage *scan)
 	}
 	qsort(lsns, scan->nidentities, sizeof(*lsns), coverage_lsn_cmp);
 	scan->control_key = key;
+	scan->source_first_lsn = calloc(scan->nlayers, sizeof(*scan->source_first_lsn));
+	if (!scan->source_first_lsn)
+	{
+		free(lsns);
+		return -1;
+	}
 	scan->control_lsns = lsns;
 	return 0;
 }
@@ -302,6 +310,9 @@ ps_compaction_coverage_step(PsCompactionCoverage *scan, uint32_t max_work)
 			goto fail;
 		if (match)
 		{
+			if (scan->source_first_lsn && (!scan->source_seen[scan->current] ||
+				e.lsn < scan->source_first_lsn[scan->current]))
+				scan->source_first_lsn[scan->current] = e.lsn;
 			scan->source_seen[scan->current] = 1;
 			if (scan->selected[scan->current])
 			{
@@ -375,6 +386,90 @@ ps_compaction_coverage_select_found_sources(PsCompactionCoverage *scan,
 		scan->identities[i].seen_excluded = 0;
 	}
 	return (int) n;
+}
+
+/* Select a complete oldest prefix using verified physical membership, rather
+ * than counting broad descriptor overlaps as sources. The full scan remains
+ * the authority: failed or unfinished scans cannot provide a smaller proof.
+ * Original identities must be ordered by LSN, as the control candidate list is. */
+int
+ps_compaction_coverage_select_control_prefix(PsCompactionCoverage *scan,
+	uint32_t max_sources, unsigned char *selected, uint32_t count, uint32_t *prefix_count)
+{
+	uint32_t prefix;
+
+	if (!scan || scan->state != 1 || !scan->control_lsns || !scan->source_first_lsn ||
+		!selected || !prefix_count || count != scan->nlayers || max_sources == 0)
+		return -1;
+	for (uint32_t i = 0; i < count; i++)
+		if (scan->selected[i])
+			return -1;
+	prefix = scan->nidentities;
+	while (prefix > 0)
+	{
+		uint64_t cutoff = scan->control_lsns[prefix - 1];
+		uint64_t smallest = UINT64_MAX;
+		uint32_t extra = UINT32_MAX, sources = 0, kept = 0;
+		bool complete = true;
+
+		for (uint32_t i = 0; i < count; i++)
+		{
+			const PsLayerDesc *d = &scan->layers[i];
+
+			if (scan->source_seen[i] && scan->source_first_lsn[i] <= cutoff)
+			{
+				sources++;
+				continue;
+			}
+			/* The survivor ensures that an all-obsolete group still has a
+			 * nonempty publication. Preserve the existing smallest-layer choice. */
+			for (uint32_t j = 0; j < d->location_count && j < PS_LAYER_MAX_LOCATIONS; j++)
+				if (d->locations[j].available &&
+					(d->locations[j].tier == PS_LAYER_TIER_LOCAL_HOT ||
+					 d->locations[j].tier == PS_LAYER_TIER_LOCAL_COLD) &&
+					d->locations[j].size <= smallest)
+				{
+					smallest = d->locations[j].size;
+					extra = i;
+				}
+		}
+		if (sources != 0 && sources + (extra != UINT32_MAX) <= max_sources)
+		{
+			for (uint32_t i = 0; i < scan->nidentities; i++)
+			{
+				const CoverageIdentity *identity = &scan->identities[i];
+				bool retained = identity->identity.lsn <= cutoff;
+
+				if (retained != (identity->original < prefix))
+					return -1; /* caller's identities were not LSN-ordered */
+				if (retained && (!identity->seen_excluded || identity->seen_selected))
+					complete = false;
+			}
+			if (complete)
+			{
+				for (uint32_t i = 0; i < count; i++)
+					selected[i] = scan->selected[i] = i == extra ||
+						(scan->source_seen[i] && scan->source_first_lsn[i] <= cutoff);
+				for (uint32_t i = 0; i < scan->nidentities; i++)
+					if (scan->identities[i].identity.lsn <= cutoff)
+					{
+						CoverageIdentity identity = scan->identities[i];
+
+						identity.seen_selected = 1;
+						identity.seen_excluded = 0;
+						identity.selected_max = identity.excluded_max;
+						scan->identities[kept++] = identity;
+					}
+				scan->nidentities = kept;
+				*prefix_count = kept;
+				return sources + (extra != UINT32_MAX);
+			}
+		}
+		/* Reduce by an entire LSN group, including all admission sequences
+		 * and paired blocks. Never split the recovery unit to fit the budget. */
+		do { prefix--; } while (prefix > 0 && scan->control_lsns[prefix - 1] == cutoff);
+	}
+	return 0;
 }
 
 int
