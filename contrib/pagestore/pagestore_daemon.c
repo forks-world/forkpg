@@ -52,6 +52,8 @@ static PsShmHeader *daemon_hdr = NULL;
 static const char *maintenance_pause_file = NULL;
 static const char *test_admission_pause_file = NULL;
 static const char *test_admission_ready_file = NULL;
+static const char *test_reclaim_pause_file = NULL;
+static const char *test_reclaim_ready_file = NULL;
 static const char *shutdown_cancel_pause_file = NULL;
 static int shutdown_cancel_ready_fd = -1;
 static time_t archive_progress_error_logged[PS_INSPECTION_MAX_TIMELINES];
@@ -883,7 +885,6 @@ request_is_write(PsOpcode opcode)
 		case PS_OP_WAL_INDEX_ADD:
 		case PS_OP_WAL_INDEX_ADD_BATCH:
 		case PS_OP_IMMEDSYNC:
-		case PS_OP_ARCHIVE_PROGRESS_SNAPSHOT:
 		case PS_OP_ARCHIVE_PROGRESS_AUTHORIZED_SNAPSHOT:
 		case PS_OP_ARCHIVE_PROGRESS_START:
 		case PS_OP_ARCHIVE_PROGRESS_SAFE:
@@ -904,6 +905,11 @@ request_is_write(PsOpcode opcode)
 		case PS_OP_WAL_READ:
 		case PS_OP_WAL_INDEX_GET:
 		case PS_OP_WAL_RETAIN_FLOOR:
+		/* The plain status poll reads only the registry's synchronized
+		 * snapshot. Admission would make every retry cancel a maintenance
+		 * proof even though no history can change. Authorized snapshots
+		 * still use admission for the synced marker authority lease. */
+		case PS_OP_ARCHIVE_PROGRESS_SNAPSHOT:
 		case PS_OP_RETENTION_PIN_GET:
 		case PS_OP_RETENTION_PIN_LOOKUP:
 		case PS_OP_RETENTION_PIN_RESERVE:
@@ -1450,6 +1456,28 @@ cancel_deferred_channels(void *shm, uint32_t nchannels)
 	}
 }
 
+/* Test-only pause after reclaim drops reader-facing gates, with admission-wr
+ * and a sampled cancellation epoch still held by the real proof attempt. */
+static void
+test_pause_reclaim_floor(uint32_t timeline, void *arg)
+{
+	int fd;
+
+	(void) timeline;
+	(void) arg;
+	if (access(test_reclaim_pause_file, F_OK) != 0)
+		return;
+	fd = open(test_reclaim_ready_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (fd >= 0)
+		close(fd);
+	while (!stop_requested && access(test_reclaim_pause_file, F_OK) == 0)
+	{
+		struct timespec ts = {0, 1000000};
+
+		nanosleep(&ts, NULL);
+	}
+}
+
 /*
  * Keep potentially long tiering, GC, and compaction work off every shard's
  * foreground serve thread.  ps_core_maintenance() takes the shard and map
@@ -1642,6 +1670,12 @@ main(int argc, char **argv)
 			test_admission_pause_file = argv[++i];
 			test_admission_ready_file = argv[++i];
 		}
+		else if (strcmp(argv[i], "--test-reclaim-pause-file") == 0 &&
+				 i + 2 < argc)
+		{
+			test_reclaim_pause_file = argv[++i];
+			test_reclaim_ready_file = argv[++i];
+		}
 		else if (strcmp(argv[i], "--test-shutdown-cancel-pause-file") == 0 &&
 				 i + 1 < argc)
 			shutdown_cancel_pause_file = argv[++i];
@@ -1678,6 +1712,7 @@ main(int argc, char **argv)
 				"[--forkmeta-high-water-bytes N --forkmeta-catch-up-bytes N] "
 					"[--test-maintenance-pause-file PATH] "
 					"[--test-admission-pause-file PATH READY_PATH] "
+					"[--test-reclaim-pause-file PATH READY_PATH] "
 					"[--test-shutdown-cancel-pause-file PATH] "
 					"[--test-shutdown-cancel-ready-fd N]\n",
 					argv[0]);
@@ -1725,6 +1760,7 @@ main(int argc, char **argv)
 				"[--forkmeta-high-water-bytes N --forkmeta-catch-up-bytes N] "
 				"[--test-maintenance-pause-file PATH] "
 				"[--test-admission-pause-file PATH READY_PATH] "
+				"[--test-reclaim-pause-file PATH READY_PATH] "
 				"[--test-shutdown-cancel-pause-file PATH] "
 				"[--test-shutdown-cancel-ready-fd N]\n",
 				argv[0]);
@@ -1884,6 +1920,9 @@ main(int argc, char **argv)
 		else
 			ps_archive_progress_registry_close(&archive_progress_registry);
 	}
+
+	if (test_reclaim_pause_file != NULL)
+		ps_test_set_wal_reclaim_before_floor_hook(test_pause_reclaim_floor, NULL);
 
 	/*
 	 * Initialize the shared region.  NB: this zeroes the whole segment, so the
