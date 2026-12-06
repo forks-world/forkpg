@@ -40,6 +40,14 @@ extern int ps_compaction_coverage_selected_winners_valid(const PsCompactionCover
  * incomplete or over limit, and -1 on invalid state; no output on failure. */
 extern int ps_compaction_coverage_select_found_sources(PsCompactionCoverage *scan,
 	uint32_t extra_index, uint32_t max_sources, unsigned char *selected, uint32_t count);
+/* For a completed strict control-group scan with initially empty selection,
+ * choose the largest whole-LSN prefix fitting max_sources, plus one survivor
+ * when available. Candidate input must be ordered by LSN. On success, the
+ * scan and subsequent coverage results describe only *prefix_count identities.
+ * Return source count, 0 if no complete prefix fits, -1 on invalid state.
+ * Failure leaves the scan, selected output and prefix_count unchanged. */
+extern int ps_compaction_coverage_select_control_prefix(PsCompactionCoverage *scan,
+	uint32_t max_sources, unsigned char *selected, uint32_t count, uint32_t *prefix_count);
 extern void ps_compaction_coverage_close(PsCompactionCoverage *scan);
 
 /* Check physical coverage of one proposed dropped identity over a complete,

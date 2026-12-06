@@ -507,6 +507,8 @@ test('pagestore_wal_floor_index', pagestore_wal_reclaim_core_test,
   args: ['--wal-floor-index'], suite: ['pagestore'], timeout: 180)
 test('pagestore_wal_floor_overlap', pagestore_wal_reclaim_core_test,
   args: ['--wal-floor-overlap'], suite: ['pagestore'], timeout: 90)
+test('pagestore_control_retirement_overlap', pagestore_wal_reclaim_core_test,
+  args: ['--control-retirement-overlap'], suite: ['pagestore'], timeout: 90)
 test('pagestore_delete_reclaim_yield', pagestore_wal_reclaim_core_test,
   args: ['--delete-reclaim-yield'], suite: ['pagestore'], timeout: 60)
 test('pagestore_control_group_reclaim', pagestore_wal_reclaim_core_test,

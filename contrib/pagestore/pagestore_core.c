@@ -25551,7 +25551,6 @@ compact_control_pairs_bounded(uint32_t timeline, uint32_t shard, uint64_t floor,
 	unsigned char *selected = NULL, *coverage = NULL;
 	uint64_t *pin_ids = NULL, output_ids[PS_CONTROL_PRUNE_MAX_OUTPUTS];
 	PsCompactionCoverage *scan = NULL;
-	PsCompactionCoverage *drop_scan = NULL;
 	PsCompactionCoverage *winner_scan = NULL;
 	PsCompactionRelationPlan *plan = NULL;
 	PsImageVerifiedSources *verified_sources = NULL;
@@ -25684,8 +25683,6 @@ compact_control_pairs_bounded(uint32_t timeline, uint32_t shard, uint64_t floor,
 	if (!artifact_mode)
 	{
 		uint32_t batch = nfirst;
-		uint32_t sources = 0;
-		PsLayerDesc range = {0};
 
 		/* Retire up to twenty-one complete oldest groups per publication. Reserve
 		 * one source slot for the survivor selected by the coverage planner. */
@@ -25700,41 +25697,13 @@ compact_control_pairs_bounded(uint32_t timeline, uint32_t shard, uint64_t floor,
 				break;
 			batch = end;
 		}
-		range.start_key = range.end_key = key;
-		range.start_block = 0;
-		range.end_block = PS_CONTROL_PAIRED_BLOCKS - 1;
-		for (;;)
-		{
-			sources = 0;
-			for (uint32_t i = 0; i < ps_layer_map.nlayers; i++)
-			{
-				const PsLayerDesc *d = &ps_layer_map.layers[i];
-
-				if (d->timeline == timeline && layer_shard_from_id(d->layer_id) == shard &&
-					d->kind == PS_LAYER_IMAGE && !d->deleting &&
-					!ps_image_layer_ranges_disjoint(d, &range) &&
-					d->lsn_start <= candidates[batch - 1].lsn &&
-					d->lsn_end >= candidates[0].lsn)
-					sources++;
-			}
-			if (sources < PS_IMAGE_MERGE_MAX_INPUTS || batch == nfirst)
-				break;
-			/* Overlapping copies can put several layers behind one group.
-			 * Reduce by complete groups until the source budget fits. */
-			{
-				uint64_t last_lsn = candidates[batch - 1].lsn;
-				do { batch--; } while (batch > nfirst &&
-					candidates[batch - 1].lsn == last_lsn);
-			}
-		}
-		if (sources < PS_IMAGE_MERGE_MAX_INPUTS)
-			nfirst = batch;
+		nfirst = batch;
 	}
 	if (nfirst > PS_BOUNDED_PRUNE_MAX_DROPPED)
 		goto done;
 	/* Prove and retire only this batch. The remaining obsolete groups stay
-	 * intact and become candidates on later turns. Including the whole
-	 * backlog in drop_scan would reread it for every small publication. */
+	 * intact and become candidates on later turns. Source discovery may
+	 * reduce the batch by complete groups to fit its actual source budget. */
 	ncandidates = nfirst;
 	page_epoch = g_shards[shard].page_index_epoch;
 	if (page_epoch == UINT64_MAX)
@@ -25795,39 +25764,38 @@ compact_control_pairs_bounded(uint32_t timeline, uint32_t shard, uint64_t floor,
 	scan_rc = control_coverage_scan(scan, captured.admission_epoch);
 	if (scan_rc == 0)
 	{
-		int found = ps_compaction_coverage_select_found_sources(scan, UINT32_MAX,
-			PS_IMAGE_MERGE_MAX_INPUTS, selected, nlayers);
+		int found = artifact_mode ?
+			ps_compaction_coverage_select_found_sources(scan, UINT32_MAX,
+				PS_IMAGE_MERGE_MAX_INPUTS, selected, nlayers) :
+			ps_compaction_coverage_select_control_prefix(scan,
+				PS_IMAGE_MERGE_MAX_INPUTS, selected, nlayers, &ncandidates);
 
 		if (found > 0)
 		{
 			for (uint32_t i = 0; i < nlayers; i++)
 				if (selected[i])
 					inputs[ninputs++] = layers[i];
-			if (ps_compaction_coverage_open(layers, nlayers, selected,
-					candidates, ncandidates, &drop_scan) == 0 &&
-				(artifact_mode || ps_compaction_coverage_require_control_groups(drop_scan) == 0))
-			{
-				int drop_rc;
+			/* Source discovery already visited every relevant index to its
+			 * checked end. Reuse that complete proof after selecting all copies,
+			 * rather than reading the same identities a second time. */
+			if (ps_compaction_coverage_results(scan, coverage, ncandidates) == 0)
+				for (uint32_t first = 0; first < ncandidates;)
+				{
+					uint32_t end = first;
+					bool complete = true;
 
-				drop_rc = control_coverage_scan(drop_scan, captured.admission_epoch);
-				if (drop_rc == 0 && ps_compaction_coverage_results(drop_scan, coverage, ncandidates) == 0)
-					for (uint32_t first = 0; first < ncandidates;)
+					while (end < ncandidates && candidates[end].lsn == candidates[first].lsn)
+						complete &= coverage[end++] != 0;
+					if (complete && end - first <= PS_BOUNDED_PRUNE_MAX_DROPPED - ndrop)
 					{
-						uint32_t end = first;
-						bool complete = true;
-
-						while (end < ncandidates && candidates[end].lsn == candidates[first].lsn)
-							complete &= coverage[end++] != 0;
-						if (complete && end - first <= PS_BOUNDED_PRUNE_MAX_DROPPED - ndrop)
-						{
-							memcpy(drop + ndrop, candidates + first,
-								(size_t) (end - first) * sizeof(*drop));
-							ndrop += end - first;
-						}
-						first = end;
+						memcpy(drop + ndrop, candidates + first,
+							(size_t) (end - first) * sizeof(*drop));
+						ndrop += end - first;
 					}
-			}
+					first = end;
+				}
 		}
+
 		if (ndrop != 0 && ps_compaction_control_plan_open(inputs, ninputs,
 				PS_IMAGE_GROUP_MAX_VERSIONS, drop, ndrop, &plan) == 0)
 		{
@@ -25974,7 +25942,6 @@ done:
 	free(redo_prefetch.valid);
 	ps_compaction_relation_plan_close(plan);
 	ps_image_compaction_sources_close(verified_sources);
-	ps_compaction_coverage_close(drop_scan);
 	ps_compaction_coverage_close(winner_scan);
 	ps_compaction_coverage_close(scan);
 	if (npinned != 0)
