@@ -1415,6 +1415,11 @@ lifecycle_write_lock_interruptible(const volatile sig_atomic_t *stop_flag)
 		return ECANCELED;
 	}
 	lifecycle_waiting_writers++;
+	/* BEGIN_DELETE queues here before requesting admission-wr. Notify an
+	 * in-flight WAL proof now, so the lifecycle reader can yield rather than
+	 * forcing deletion to wait for the complete control history. The writer
+	 * still drains every reader before it changes timeline state. */
+	__atomic_fetch_add(&admission_mutation_epoch, 1, __ATOMIC_RELEASE);
 	if (lifecycle_write_queued_test_hook != NULL)
 		lifecycle_write_queued_test_hook(lifecycle_write_queued_test_hook_arg);
 	while (lifecycle_writer_active || lifecycle_active_readers != 0)
@@ -1476,6 +1481,18 @@ static int
 lifecycle_write_lock(void)
 {
 	return lifecycle_write_lock_interruptible(NULL);
+}
+
+/* Advisory scheduling only. The lifecycle gate remains the transition fence. */
+static bool
+lifecycle_writer_pending(void)
+{
+	bool pending;
+
+	pthread_mutex_lock(&lifecycle_turnstile);
+	pending = lifecycle_waiting_writers != 0;
+	pthread_mutex_unlock(&lifecycle_turnstile);
+	return pending;
 }
 
 int
@@ -17950,7 +17967,8 @@ wal_segment_reclaim_one(void)
 	/* A queued mutation already invalidated this attempt. Release the gate
 	 * before traversing indexes and control layers: the final cutover would
 	 * reject the same epoch, so that proof I/O cannot reclaim anything. */
-	if (__atomic_load_n(&admission_mutation_epoch, __ATOMIC_ACQUIRE) !=
+	if (lifecycle_writer_pending() ||
+		__atomic_load_n(&admission_mutation_epoch, __ATOMIC_ACQUIRE) !=
 		wal_reclaim_admission_epoch)
 	{
 		ps_admission_write_unlock();
@@ -31512,7 +31530,7 @@ wal_vacuum_pass(void)
 {
 	int did = wal_segment_reclaim_one();
 
-	if (!did)
+	if (!did && !lifecycle_writer_pending())
 	{
 		did = control_retirement_maintenance(core_shards());
 		if (did > 0 && metrics_header != NULL)
@@ -31587,6 +31605,10 @@ ps_core_maintenance_impl(void)
 	int			snapshot_cutover_due;
 	int			snapshot_generation_ready = 0;
 	uint64_t	snapshot_generation = 0;
+
+	/* Do not start another job while deletion is draining this read section. */
+	if (lifecycle_writer_pending())
+		return 0;
 
 	/* A failed timeline metadata append may already be durable.  Until reopen
 	 * resolves that ambiguity, background work must fail closed alongside the
@@ -31815,6 +31837,10 @@ ps_core_maintenance_impl(void)
 	 * continuous tier/remote-GC streams so those classes cannot starve it. */
 	if (wal_vacuum_pass())
 		return 1;
+	/* A canceled WAL proof must release lifecycle-rd before trying another
+	 * potentially long GC or compaction pass. */
+	if (lifecycle_writer_pending())
+		return did;
 	/* A failed post-unlink directory sync leaves counted segment debt until
 	 * absence is confirmed. Do that before draining a queue of layer GC. */
 	if (segment_gc_enabled && !timeline_delete_active() && ps_storage->seg_remove)
