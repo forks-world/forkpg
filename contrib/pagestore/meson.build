@@ -501,6 +501,8 @@ test('pagestore_wal_reclaim_core',
   suite: ['pagestore'],
   timeout: 60,
 )
+test('pagestore_wal_floor_index', pagestore_wal_reclaim_core_test,
+  args: ['--wal-floor-index'], suite: ['pagestore'], timeout: 180)
 test('pagestore_control_group_reclaim', pagestore_wal_reclaim_core_test,
   args: ['--many-control-layers'], suite: ['pagestore'], timeout: 45)
 test('pagestore_control_retirement', pagestore_wal_reclaim_core_test,
