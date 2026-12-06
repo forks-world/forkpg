@@ -27,6 +27,24 @@ typedef struct CoverageIdentity
 	uint64_t selected_max, excluded_max;
 } CoverageIdentity;
 
+/* Secondary order for rectangle queries over key/block and LSN. Private to
+ * this immutable proof; allocation failure keeps the original linear filter. */
+typedef struct CoverageLsnRef
+{
+	uint64_t lsn;
+	uint32_t slot;
+} CoverageLsnRef;
+
+static int
+coverage_lsn_ref_cmp(const void *va, const void *vb)
+{
+	const CoverageLsnRef *a = va, *b = vb;
+
+	if (a->lsn != b->lsn)
+		return a->lsn < b->lsn ? -1 : 1;
+	return a->slot < b->slot ? -1 : a->slot > b->slot;
+}
+
 struct PsCompactionCoverage
 {
 	PsLayerDesc *layers;
@@ -35,6 +53,7 @@ struct PsCompactionCoverage
 	unsigned char *selected;
 	unsigned char *source_seen;
 	CoverageIdentity *identities;
+	CoverageLsnRef *lsn_refs;
 	uint64_t *control_lsns;
 	uint64_t *source_first_lsn;
 	PsKey control_key;
@@ -42,6 +61,9 @@ struct PsCompactionCoverage
 	PsCompactionPruneFence fence;
 	int bound, started;
 	int state; /* 0 scanning, 1 complete, -1 failed */
+#ifdef PAGESTORE_COVERAGE_TEST
+	uint64_t relevance_probes;
+#endif
 };
 
 static int
@@ -90,6 +112,7 @@ ps_compaction_coverage_close(PsCompactionCoverage *scan)
 	free(scan->selected);
 	free(scan->source_seen);
 	free(scan->identities);
+	free(scan->lsn_refs);
 	free(scan->control_lsns);
 	free(scan->source_first_lsn);
 	free(scan);
@@ -182,6 +205,13 @@ ps_compaction_coverage_open(const PsLayerDesc *layers, uint32_t nlayers,
 	for (uint32_t i = 1; i < nidentities; i++)
 		if (coverage_identity_cmp(&scan->identities[i - 1], &scan->identities[i]) == 0)
 			goto done;
+	scan->lsn_refs = malloc((size_t) nidentities * sizeof(*scan->lsn_refs));
+	if (scan->lsn_refs)
+	{
+		for (uint32_t i = 0; i < nidentities; i++)
+			scan->lsn_refs[i] = (CoverageLsnRef) {scan->identities[i].identity.lsn, i};
+		qsort(scan->lsn_refs, nidentities, sizeof(*scan->lsn_refs), coverage_lsn_ref_cmp);
+	}
 	memcpy(scan->selected, selected, nlayers);
 	memcpy(scan->layers, layers, (size_t) nlayers * sizeof(*layers));
 	scan->nlayers = nlayers;
@@ -194,14 +224,64 @@ done:
 	return rc;
 }
 
+/* Count candidate inspections only in the standalone regression binary. */
+static int
+coverage_bound_cmp(PsCompactionCoverage *scan, uint32_t slot, const CoverageIdentity *bound)
+{
+#ifdef PAGESTORE_COVERAGE_TEST
+	scan->relevance_probes++;
+#endif
+	return coverage_identity_cmp(&scan->identities[slot], bound);
+}
+
+/* Bounds over the existing (key, block, LSN, sequence) sort order need no
+ * additional index allocation. upper includes all equal version identities. */
+static uint32_t
+coverage_bound_search(PsCompactionCoverage *scan, uint32_t lo, uint32_t hi,
+	const CoverageIdentity *bound, bool upper)
+{
+	while (lo < hi)
+	{
+		uint32_t mid = lo + (hi - lo) / 2;
+		int cmp = coverage_bound_cmp(scan, mid, bound);
+
+		if (cmp < 0 || (upper && cmp == 0))
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+static uint32_t
+coverage_lsn_search(PsCompactionCoverage *scan, uint64_t lsn, bool upper)
+{
+	uint32_t lo = 0, hi = scan->nidentities;
+
+	while (lo < hi)
+	{
+		uint32_t mid = lo + (hi - lo) / 2;
+		uint64_t candidate = scan->lsn_refs[mid].lsn;
+
+#ifdef PAGESTORE_COVERAGE_TEST
+		scan->relevance_probes++;
+#endif
+		if (candidate < lsn || (upper && candidate == lsn))
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
 /* Exact identities are sorted by key, block, LSN and admission sequence.
  * Durable descriptor bounds can disprove coverage without opening an index.
  * Invalid bounds prove nothing and must still reach the verifying cursor. */
 static int
-coverage_layer_relevant(const PsCompactionCoverage *scan, const PsLayerDesc *layer)
+coverage_layer_relevant(PsCompactionCoverage *scan, const PsLayerDesc *layer)
 {
 	CoverageIdentity first = {0}, last = {0};
-	uint32_t lo = 0, hi = scan->nidentities;
+	uint32_t lo, hi;
 
 	first.identity.key = layer->start_key;
 	first.identity.block = layer->start_block;
@@ -212,17 +292,54 @@ coverage_layer_relevant(const PsCompactionCoverage *scan, const PsLayerDesc *lay
 	if (layer->start_block > layer->end_block ||
 		coverage_identity_cmp(&first, &last) > 0)
 		return 1;
-	while (lo < hi)
+	if (scan->lsn_refs && layer->lsn_start <= layer->lsn_end)
 	{
-		uint32_t mid = lo + (hi - lo) / 2;
+		uint32_t lsn_lo, lsn_hi;
 
-		if (coverage_identity_cmp(&scan->identities[mid], &first) < 0)
-			lo = mid + 1;
+		if (layer->lsn_end < scan->lsn_refs[0].lsn ||
+			layer->lsn_start > scan->lsn_refs[scan->nidentities - 1].lsn)
+			return 0;
+		lsn_lo = coverage_lsn_search(scan, layer->lsn_start, false);
+		lsn_hi = coverage_lsn_search(scan, layer->lsn_end, true);
+		if (lsn_lo == lsn_hi)
+			return 0;
+		lo = coverage_bound_search(scan, 0, scan->nidentities, &first, false);
+		hi = coverage_bound_search(scan, lo, scan->nidentities, &last, true);
+		/* Both orders describe exactly the same immutable identities. Walk
+		 * the smaller interval and check its remaining independent bounds. */
+		if (lsn_hi - lsn_lo < hi - lo)
+		{
+			for (uint32_t i = lsn_lo; i < lsn_hi; i++)
+			{
+				uint32_t slot = scan->lsn_refs[i].slot;
+
+#ifdef PAGESTORE_COVERAGE_TEST
+				scan->relevance_probes++;
+#endif
+				if (slot >= lo && slot < hi &&
+					scan->identities[slot].identity.block >= layer->start_block &&
+					scan->identities[slot].identity.block <= layer->end_block)
+					return 1;
+			}
+		}
 		else
-			hi = mid;
+			for (uint32_t i = lo; i < hi; i++)
+			{
+				const PsImgIndexEnt *identity = &scan->identities[i].identity;
+
+#ifdef PAGESTORE_COVERAGE_TEST
+				scan->relevance_probes++;
+#endif
+				if (identity->block >= layer->start_block && identity->block <= layer->end_block &&
+					identity->lsn >= layer->lsn_start && identity->lsn <= layer->lsn_end)
+					return 1;
+			}
+		return 0;
 	}
-	for (uint32_t i = lo; i < scan->nidentities &&
-		 coverage_identity_cmp(&scan->identities[i], &last) <= 0; i++)
+	/* Unavailable optimization memory or invalid LSN bounds prove nothing
+	 * extra: retain the original key/block traversal and verification. */
+	lo = coverage_bound_search(scan, 0, scan->nidentities, &first, false);
+	for (uint32_t i = lo; i < scan->nidentities && coverage_bound_cmp(scan, i, &last) <= 0; i++)
 	{
 		const PsImgIndexEnt *identity = &scan->identities[i].identity;
 
@@ -233,6 +350,27 @@ coverage_layer_relevant(const PsCompactionCoverage *scan, const PsLayerDesc *lay
 	}
 	return 0;
 }
+
+#ifdef PAGESTORE_COVERAGE_TEST
+uint64_t
+ps_test_compaction_relevance_probes(const PsCompactionCoverage *scan)
+{
+	return scan->relevance_probes;
+}
+
+void
+ps_test_compaction_disable_lsn_index(PsCompactionCoverage *scan)
+{
+	free(scan->lsn_refs);
+	scan->lsn_refs = NULL;
+}
+
+int
+ps_test_compaction_layer_relevant(PsCompactionCoverage *scan, const PsLayerDesc *layer)
+{
+	return coverage_layer_relevant(scan, layer);
+}
+#endif
 
 int
 ps_compaction_coverage_step(PsCompactionCoverage *scan, uint32_t max_work)
@@ -460,6 +598,10 @@ ps_compaction_coverage_select_control_prefix(PsCompactionCoverage *scan,
 						identity.selected_max = identity.excluded_max;
 						scan->identities[kept++] = identity;
 					}
+				/* Prefix compaction changes primary slots. Completed scans
+				 * no longer need the optional descriptor-search index. */
+				free(scan->lsn_refs);
+				scan->lsn_refs = NULL;
 				scan->nidentities = kept;
 				*prefix_count = kept;
 				return sources + (extra != UINT32_MAX);
