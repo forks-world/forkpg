@@ -536,6 +536,8 @@ extern uint32_t ps_shard_of(const PsKey *key);
 extern void ps_test_admission_seq_observe(uint64_t seq);
 extern int ps_test_walidx_snapshot_horizon_header(uint32_t version, uint64_t seq);
 
+extern uint64_t ps_test_gc_index_reads(void);
+extern uint64_t ps_test_gc_index_skips(void);
 extern int ps_test_gc_verified_local(uint32_t shard, uint32_t victim,
 									 void (*interpose)(void *), void *arg);
 extern void ps_test_set_gc_batch_hook(void (*hook)(void *), void *arg);
