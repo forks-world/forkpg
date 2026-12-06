@@ -126,6 +126,7 @@ extern int ps_core_inspection_relation(uint32_t timeline,
 #ifdef PAGESTORE_RELATION_INSPECTION_TEST
 /* Test-only poison injection for the relation inspection fail-closed seam. */
 extern void ps_test_forkmeta_set_poisoned(int poisoned);
+extern void ps_test_control_note_identities_limit(size_t bytes);
 #endif
 
 /* Runtime lifecycle gate.  POSIX frontend requests and complete maintenance
