@@ -14993,8 +14993,38 @@ pagestore_prepare_branch(PG_FUNCTION_ARGS)
 	PG_RETURN_INT64(seeded);
 }
 
-/* R2-x uses the writer's local WAL even when SLRU reconstruction reads
- * archived WAL from the store.  A commit not archived yet still matters. */
+typedef struct PageStoreBranchWalRead
+{
+	/* The local callback interprets private_data as this first member. */
+	ReadLocalXLogPageNoWaitPrivate local;
+	XLogRecPtr	store_end;
+} PageStoreBranchWalRead;
+
+/* A recycled local prefix remains readable from the durable store. Freeze
+ * the source boundary for this proof, and retain the local reader for any
+ * unshipped tail: an unarchived post-fork commit must still reject the cut. */
+static int
+pagestore_branch_wal_page_read(XLogReaderState *state, XLogRecPtr targetPagePtr,
+							 int reqLen, XLogRecPtr targetRecPtr, char *readBuf)
+{
+	PageStoreBranchWalRead *pd = state->private_data;
+
+	if (targetPagePtr < pd->store_end &&
+		pd->store_end - targetPagePtr >= XLOG_BLCKSZ)
+	{
+		int n = pagestore_localsvc_wal_read(pagestore_localsvc_timeline(),
+										  targetPagePtr, XLOG_BLCKSZ, readBuf);
+
+		/* WAL_READ counts covered bytes, not a contiguous prefix. Only a
+		 * complete page can satisfy the header/record validation contract. */
+		return n == XLOG_BLCKSZ ? n : -1;
+	}
+	return read_local_xlog_page_no_wait(state, targetPagePtr, reqLen,
+									 targetRecPtr, readBuf);
+}
+
+/* R2-x checks all writer WAL through the captured insertion end, including
+ * the local tail that SLRU reconstruction's store-only reader cannot see. */
 static void
 pagestore_branch_wal_proof(XLogRecPtr checkpoint_lsn, XLogRecPtr fork_lsn)
 {
@@ -15002,7 +15032,7 @@ pagestore_branch_wal_proof(XLogRecPtr checkpoint_lsn, XLogRecPtr fork_lsn)
 	XLogRecPtr volatile scanned = fork_lsn;
 	XLogRecPtr volatile unsafe_lsn = InvalidXLogRecPtr;
 	uint8 volatile unsafe_info = 0;
-	ReadLocalXLogPageNoWaitPrivate *pd;
+	PageStoreBranchWalRead *pd;
 	XLogReaderState *reader;
 	char *errm = NULL;
 
@@ -15013,8 +15043,10 @@ pagestore_branch_wal_proof(XLogRecPtr checkpoint_lsn, XLogRecPtr fork_lsn)
 	if (end == fork_lsn)
 		return;
 	pd = palloc0(sizeof(*pd));
+	if (pagestore_redo_wal_from_store)
+		pd->store_end = pagestore_localsvc_wal_end();
 	reader = XLogReaderAllocate(wal_segment_size, NULL,
-		XL_ROUTINE(.page_read = &read_local_xlog_page_no_wait,
+		XL_ROUTINE(.page_read = &pagestore_branch_wal_page_read,
 			.segment_open = &wal_segment_open, .segment_close = &wal_segment_close), pd);
 	if (reader == NULL)
 		ereport(ERROR, (errmsg("pagestore: could not allocate a WAL reader")));
