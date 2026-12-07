@@ -1682,6 +1682,25 @@ badAuto=$($P -q -c "SET pagestore.allow_unsafe_branch_cut = on; SELECT pagestore
 	'$AUTOSEED.bad', 4, 0, '$mxC', '$autoL'::pg_lsn + 1, '$autoFork');" 2>/dev/null || echo ERROR)
 assert "$badAuto" "ERROR" \
 	"control-derived prepare rejects a target without an exact checkpoint control state"
+# Simulate ordinary writer-local WAL recycling after the checkpoint has
+# shipped. The branch proof must read that prefix from the store while still
+# checking the current, potentially unarchived local tail below.
+PROOFDIR=$(mktemp -d)
+proofSeg=$($P -c "SELECT pg_walfile_name('$autoL'::pg_lsn);")
+assert "$($P -c "SELECT pagestore_shipped_wal_lsn() >= '$autoFork'::pg_lsn;")" "t" \
+    "branch proof checkpoint prefix is durably shipped before local recycling"
+mv "$DATA/pg_wal/$proofSeg" "$PROOFDIR/$proofSeg"
+mkdir "$PROOFDIR/prepared"
+proofSeeded=$($P -q -c "SET pagestore.redo_wal_from_store = on;
+    SET pagestore.allow_unsafe_branch_cut = on; SELECT pagestore_prepare_branch_from_control(
+        '$PROOFDIR/prepared', 39, 0, '$mxC', '$autoL', '$autoFork');" 2>&1 || true)
+assert "$([ -s "$PROOFDIR/prepared/pagestore_branch.bootstrap" ] && echo yes || echo no)" \
+    "yes" "branch proof succeeds with archived checkpoint WAL absent locally ($proofSeeded)"
+assert "$([ ! -e "$DATA/pg_wal/$proofSeg" ] && echo yes || echo no)" "yes" \
+    "store-backed proof does not recreate writer-local historical WAL"
+"$BIN/psql" -h "$MAIN_SOCK" -p "$PORT" -U postgres -d template1 -tA \
+    -c "SELECT pagestore_delete_branch(39, 1);" >/dev/null
+
 # R2-x: a commit made after L can leave pre-S hint updates. It is unsafe
 # even when it has not yet been archived and the seeder uses store WAL.
 $P -c "CREATE TABLE r2_wal_probe (id int);" >/dev/null
@@ -1700,6 +1719,10 @@ assert "$([ ! -e "$R2SEED/pagestore_branch.bootstrap" ] && [ ! -e "$R2SEED/pages
 assert "$("$BIN/psql" -h "$MAIN_SOCK" -p "$PORT" -U postgres -d template1 -tA \
     -c "SELECT state IN ('deleting','deleted') FROM pagestore_timeline_state(40);")" \
     "t" "failed new branch proof durably deletes its own timeline"
+# Restore the local checkpoint copy for the remaining local-mode callers.
+mv "$PROOFDIR/$proofSeg" "$DATA/pg_wal/$proofSeg"
+rm -rf "$PROOFDIR"
+
 # An exact retry must not delete a timeline this SQL call did not create.
 "$BIN/psql" -h "$MAIN_SOCK" -p "$PORT" -U postgres -d template1 -tA \
     -q -c "SET pagestore.allow_unsafe_branch_cut = on; SELECT pagestore_create_branch_with_incarnation(41, 0, 1, '$autoFork');" >/dev/null
