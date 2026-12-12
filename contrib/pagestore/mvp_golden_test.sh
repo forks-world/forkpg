@@ -66,6 +66,9 @@ RWP=("$BIN/psql" -h "$PRIVATE_SOCKET" -p "$PRIVATE_PORT" -U postgres -tA -v ON_E
 
 cleanup()
 {
+	for sibling in "$TMPROOT"/sibling-*/postmaster.pid; do
+		[ ! -f "$sibling" ] || "$BIN/pg_ctl" -D "${sibling%/*}" -m immediate -w stop >/dev/null 2>&1 || true
+	done
 	"$BIN/pg_ctl" -D "$BRANCH" -m immediate -w stop >/dev/null 2>&1 || true
 	"$BIN/pg_ctl" -D "$MATERIALIZER" -m immediate -w stop >/dev/null 2>&1 || true
 	"$BIN/pg_ctl" -D "$WRITER" -m immediate -w stop >/dev/null 2>&1 || true
@@ -313,7 +316,7 @@ assert_eq "$api_count" "9" "1.6 exposes the branch, retention and timeline lifec
 assert_eq "$("${WP[@]}" -c "SELECT extversion FROM pg_extension WHERE extname = 'pagestore';")" "1.6" \
 	"fresh extension install uses version 1.6"
 if [ "$ONLINE" = --online ]; then
-	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.8';
+	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.9';
 		CREATE TABLE online_stream(id int PRIMARY KEY, before_lsn pg_lsn);" >/dev/null ||
 		fail "could not upgrade to the online branch API"
 fi
@@ -774,6 +777,9 @@ COPY bulk_cut FROM stdin;
 \.
 INSERT INTO bulk_cut VALUES (2,'replacement'), (3,'third')
 ON CONFLICT (id) DO UPDATE SET note = excluded.note;
+SQL
+	early_lsn=$("${WP[@]}" -c "SELECT pg_current_wal_flush_lsn()")
+	"${WP[@]}" >/dev/null <<'SQL' || fail "second segment workload failed"
 SELECT pg_switch_wal();
 CREATE TABLE cut_data(id int PRIMARY KEY, payload text);
 ALTER TABLE cut_data ALTER COLUMN payload SET STORAGE EXTERNAL;
@@ -825,6 +831,9 @@ fi
 # child must still fall back to timeline 0 only at or before fork_lsn.
 "${WP[@]}" -c "INSERT INTO mvp_golden VALUES (2, 'after_fork');" >/dev/null ||
 	fail "could not advance the parent"
+if [ -n "$AT_LSN" ]; then
+	late_lsn=$("${WP[@]}" -c "SELECT pg_current_wal_flush_lsn()")
+fi
 "${WP[@]}" -c "CHECKPOINT;" >/dev/null || fail "could not checkpoint the parent"
 archive_current_wal || fail "post-fork parent WAL did not reach pagestore"
 wait_materializer_note 2 after_fork || fail "post-fork parent page was not materialized"
@@ -873,6 +882,9 @@ fi
 # exact checkpoint control is restored.  Archive recovery consumes the real
 # checkpoint record and promotes at its record end; the store branch itself
 # remains cut at the later durable materialized fork.
+prepare_branch_cluster()
+{
+	local timeline=$1
 "$BIN/initdb" -D "$BRANCH" -U postgres -A trust >/dev/null 2>&1 ||
 	fail "branch bootstrap initdb failed"
 # Make the control read wait behind a live, paused daemon. Resume it even
@@ -882,7 +894,7 @@ if [ "$ONLINE" != --online ]; then
 	(sleep 15 && kill -CONT "$DPID") &
 	resume_pid=$!
 fi
-"$CONTROLRESTORE" --shm "$SHM" --timeline 1 --incarnation 1 --lsn "$checkpoint_redo" \
+"$CONTROLRESTORE" --shm "$SHM" --timeline $timeline --incarnation 1 --lsn "$checkpoint_redo" \
 	--archive-bootstrap \
 	"$BRANCH" >/dev/null
 restore_rc=$?
@@ -903,19 +915,22 @@ shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
 pagestore.localsvc_shm = '$SHM'
 pagestore.route_all = on
-pagestore.timeline = 1
+pagestore.timeline = $timeline
 pagestore.walredo_datadir = '$BRANCH_SCRATCH'
 io_method = sync
 archive_mode = off
 listen_addresses = '127.0.0.1'
 port = $BPORT
 track_commit_timestamp = on
-restore_command = '$WALRESTORE --shm $SHM --timeline 1 --incarnation 1 --segsize $branch_wal_segment_size $restore_options %f %p'
+restore_command = '$WALRESTORE --shm $SHM --timeline $timeline --incarnation 1 --segsize $branch_wal_segment_size $restore_options %f %p'
 recovery_target_lsn = '${target_record:-$checkpoint_lsn}'
 recovery_target_inclusive = on
 recovery_target_action = 'promote'
 EOF
 touch "$BRANCH/recovery.signal"
+
+}
+prepare_branch_cluster 1
 
 # Exercise the portable installer in a real writer backend.  Its process exits
 # at the named boundary; the target remains offline until an unarmed retry.
@@ -924,7 +939,7 @@ INSTALL_ORACLE="$(dirname "$0")/harness/tests/bootstrap_install_oracle.py"
 install_branch_bootstrap()
 {
 	"${WP[@]}" -c "SELECT pagestore_ext.pagestore_install_prepared_branch_bootstrap(
-		'$PREPARED', '$BRANCH', 1, 0, '$checkpoint_redo', '$checkpoint_lsn',
+		'$PREPARED', '$BRANCH', ${1:-1}, 0, '$checkpoint_redo', '$checkpoint_lsn',
 		'$fork_lsn');"
 }
 if [ "$ONLINE" = --online ]; then
@@ -1040,6 +1055,62 @@ if [ -n "$AT_LSN" ]; then
 	assert_eq "$("${BP[@]}" -c "SELECT count(*), count(*) FILTER (WHERE payload='updated'), count(*) FILTER (WHERE payload='v'||id AND id BETWEEN 101 AND 900) FROM cut_data")" '901|100|800' "updates, deletes, rollback and transaction spanning target"
 	assert_eq "$("${BP[@]}" -c "SELECT payload=repeat('toast',12000) FROM cut_data WHERE id=1001")" t "last transaction includes TOAST data"
 	assert_eq "$("${WP[@]}" -c "SELECT payload FROM cut_data WHERE id=2")" late "post-target commit stays on parent"
+	# Reuse the same base twice, first before and then after the active
+	# source branch's own recovery target. No source-local writes belong
+	# to either child. Reuse the portable boot path with independent PGDATA.
+	exercise_sibling()
+	{
+		local timeline=$1 target=$2
+		local BRANCH="$TMPROOT/sibling-$timeline" BRANCH_SCRATCH="$TMPROOT/scratch-$timeline"
+		local PREPARED="$TMPROOT/prepared-$timeline" config="$TMPROOT/child-$timeline.json"
+		local BPORT target_record restore_options="--end-lsn $target"
+		local -a BP cmd
+		BPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+		BP=("$BIN/psql" -h 127.0.0.1 -p "$BPORT" -U postgres -tA -v ON_ERROR_STOP=1)
+		python3 - "$BRANCH_CONFIG" "$PREPARED" "$timeline" >"$config" <<'PYCFG'
+import json, sys
+with open(sys.argv[1]) as f:
+    print(json.dumps(dict(json.load(f), prepared_dir=sys.argv[2], new_timeline=int(sys.argv[3]))))
+PYCFG
+		cmd=("$BRANCHPREP" --from-base "$BRANCH_CONFIG" --config "$config" --at-lsn "$target")
+		if [ "$timeline" = 2 ]; then
+			mkdir -m 700 "$TMPROOT/clone-fault" || fail "clone fault setup"
+			printf 'arm\n' >"$TMPROOT/clone-fault/arm"
+			env -u PAGESTORE_TEST_FAULT_OPERATION_ID -u PAGESTORE_TEST_FAULT_WATCHDOG_MS \
+				PAGESTORE_TEST_FAULT_NAME=branch_prepare.after_prepared_receipt \
+				PAGESTORE_TEST_FAULT_ACTION=crash PAGESTORE_TEST_FAULT_HIT=1 \
+				PAGESTORE_TEST_FAULT_DIR="$TMPROOT/clone-fault" \
+				PAGESTORE_TEST_FAULT_SCENARIO=mvp-golden PAGESTORE_TEST_FAULT_SEED=1 \
+				PAGESTORE_TEST_FAULT_OPERATION=clone-crash "${cmd[@]}"
+			assert_eq "$?" 88 "controller crashed after sibling publication"
+		fi
+		"${cmd[@]}" >"$config.out" || fail "could not reuse base on timeline $timeline"
+		"${cmd[@]}" >"$config.retry" || fail "sibling retry failed"
+		cmp "$config.out" "$config.retry" || fail "retry changed the sibling receipt"
+		target_record=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target_record_lsn"])' <"$config.out")
+		prepare_branch_cluster "$timeline"
+		install_branch_bootstrap "$timeline" >/dev/null || fail "sibling install failed"
+		"$BIN/pg_ctl" -D "$BRANCH" -l "$BRANCH/branch.log" -w start >/dev/null 2>&1 ||
+			fail "sibling $timeline did not boot"
+		wait_branch_promotion || fail "sibling failed to promote"
+		assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id=3")" 0 "sibling excludes source-local writes"
+		assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM bulk_cut")" 3 "sibling replays the common WAL prefix"
+		if [ "$timeline" = 2 ]; then
+			assert_eq "$("${BP[@]}" -c "SELECT to_regclass('cut_data') IS NULL")" t "earlier sibling excludes later DDL"
+		else
+			assert_eq "$("${BP[@]}" -c "SELECT payload FROM cut_data WHERE id=2")" late "later sibling includes the parent commit"
+			assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM cut_data WHERE id=1001")" 0 "later sibling includes the parent delete"
+			assert_eq "$("${BP[@]}" -c "SELECT note FROM mvp_golden WHERE id=2")" after_fork "later sibling sees its final commit"
+		fi
+		"${BP[@]}" -c "INSERT INTO mvp_golden VALUES (3, 'sibling_$timeline');" >/dev/null || fail "sibling write failed"
+		"$BIN/pg_ctl" -D "$BRANCH" -m fast -w stop >/dev/null 2>&1 || fail "sibling stop failed"
+	}
+	exercise_sibling 2 "$early_lsn"
+	exercise_sibling 3 "$late_lsn"
+	cmp "$TMPROOT/staged.json" <("$BRANCHPREP" --config "$BRANCH_CONFIG" --at-lsn "$target_lsn") ||
+		fail "base receipt changed during sibling preparation"
+	assert_eq "$("${BP[@]}" -c "SELECT note FROM mvp_golden WHERE id=3")" branch_local "active source stays independent"
+	assert_eq "$("${WP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id=3")" 0 "sibling writes stay private"
 	echo "pagestore exact LSN branch scenario: PASS"
 	exit 0
 fi

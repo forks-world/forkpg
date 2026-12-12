@@ -1781,7 +1781,8 @@ pagestore_localsvc_retention_get(uint32 index, PsRetentionPin *pin,
 static bool
 pagestore_localsvc_create_branch_impl(uint32 new_tl, uint32 parent_tl,
 									  uint64 branch_lsn, uint64 target_incarnation,
-									  uint64 parent_incarnation, bool proven)
+									  uint64 parent_incarnation, bool proven,
+									  uint32 source, uint64 source_incarnation)
 {
 	PsChannel  *ch = ls_chan();
 
@@ -1791,6 +1792,13 @@ pagestore_localsvc_create_branch_impl(uint32 new_tl, uint32 parent_tl,
 	if (proven)
 		pagestore_localsvc_require_branch_seq();
 	ch->is_redo = proven ? PS_BRANCH_R2_PROVEN : 0;
+	if (source != 0)
+	{
+		pagestore_localsvc_require_reusable_base();
+		ch->is_redo = PS_BRANCH_REUSE_BASE;
+		ch->blocknum = source;
+		ch->req_floor_lsn = source_incarnation;
+	}
 	ch->opcode = PS_OP_CREATE_BRANCH;
 	ch->timeline = new_tl;
 	ch->parent_timeline = parent_tl;
@@ -1811,7 +1819,7 @@ pagestore_localsvc_create_branch(uint32 new_tl, uint32 parent_tl,
 								 uint64 parent_incarnation)
 {
 	return pagestore_localsvc_create_branch_impl(new_tl, parent_tl, branch_lsn,
-												 target_incarnation, parent_incarnation, false);
+												 target_incarnation, parent_incarnation, false, 0, 0);
 }
 
 bool
@@ -1820,7 +1828,26 @@ pagestore_localsvc_create_branch_proven(uint32 new_tl, uint32 parent_tl,
 										uint64 parent_incarnation)
 {
 	return pagestore_localsvc_create_branch_impl(new_tl, parent_tl, branch_lsn,
-												 target_incarnation, parent_incarnation, true);
+												 target_incarnation, parent_incarnation, true, 0, 0);
+}
+
+void
+pagestore_localsvc_require_reusable_base(void)
+{
+	pagestore_localsvc_require_branch_seq();
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_REUSE_BASE))
+		ereport(ERROR, (errmsg("pagestore daemon does not support reusable branch bases")));
+}
+
+void
+pagestore_localsvc_reuse_base(uint32 child, uint32 parent, uint64 fork,
+							   uint64 incarnation, uint64 parent_incarnation,
+							   uint32 source, uint64 source_incarnation)
+{
+	if (source == 0 || source_incarnation == 0)
+		elog(ERROR, "invalid source for reusable branch base");
+	(void) pagestore_localsvc_create_branch_impl(child, parent, fork, incarnation,
+												parent_incarnation, true, source, source_incarnation);
 }
 
 /*

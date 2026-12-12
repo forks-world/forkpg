@@ -6741,6 +6741,26 @@ op_create_branch_proven(uint32_t child, uint32_t parent, uint64_t lsn)
 	return result;
 }
 
+static int
+op_reuse_base(uint32_t child, uint32_t source, uint64_t token, uint64_t fork)
+{
+	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+
+	ch->opcode = PS_OP_CREATE_BRANCH;
+	ch->timeline = child;
+	ch->parent_timeline = 0;
+	ch->req_lsn = fork;
+	ch->req_seq = 1;
+	ch->incarnation = 1;
+	ch->is_redo = PS_BRANCH_REUSE_BASE;
+	ch->blocknum = source;
+	ch->req_floor_lsn = token;
+	cl_exec();
+	ch->is_redo = 0;
+	ch->req_floor_lsn = 0;
+	return ch->status;
+}
+
 static void
 check_bugb_control_image(uint32_t timeline, const char *label)
 {
@@ -6826,6 +6846,10 @@ check_bugb_state(uint32_t ps, unsigned char *rb)
 	 * resets every request field of its own rather than relying on a fresh
 	 * channel. */
 	check_bugb_control_image(1, "branch");
+	check_bugb_control_image(5, "reused base");
+	op_read_tl(5, 103, 0, 0, rb);
+	check(page_has_tag(rb, ps, 0x10), "sibling inherits the original cut after a same-LSN rewrite");
+	check(op_nblocks_tl(5, 108, 0) == 0, "sibling cannot see the source's private writes");
 }
 
 
@@ -6916,6 +6940,14 @@ run_bugb_suite(const char *daemon_path, const char *tmpbase)
 		  "rel106: all-zero-page EXTEND (already-safe negative control)");
 	memset(p, 0x77, ps);
 	op_write_control(0, p, 1500);			/* post-fork rewrite at the SAME version -- must not leak */
+
+	check(op_reuse_base(5, 1, 2, 1500) == PS_STATUS_ERROR, "reject a stale source incarnation");
+	check(op_reuse_base(5, 1, 1, 1501) == PS_STATUS_ERROR, "reject a different source fork");
+	check(op_reuse_base(5, 2, 1, 1800) == PS_STATUS_ERROR, "reject a different parent");
+	check(op_reuse_base(5, 1, 1, 1500) == PS_STATUS_OK, "reuse the frozen edge of an active branch");
+	check(op_reuse_base(5, 1, 1, 1500) == PS_STATUS_OK, "exact sibling retry");
+	check(op_reuse_base(5, 3, 1, 1500) == PS_STATUS_ERROR, "reject a different admission cap");
+	check(op_reuse_base(5, 5, 1, 1500) == PS_STATUS_ERROR, "reject self reference");
 
 	op_read_tl(0, 103, 0, 0, rb);
 	check(page_has_tag(rb, ps, 0x30), "parent newest retains the rewrite bytes and ordering");
