@@ -1365,6 +1365,53 @@ class BranchPrepareTests(unittest.TestCase):
                 with self.assertRaises(MODULE.BranchPrepareError):
                     preparer.open_branch_window()
 
+    def test_online_cut_retries_with_new_checkpoint_without_writer_ownership(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        prep.pg_ctl = mock.Mock(side_effect=AssertionError("writer lifecycle"))
+        prep.writer_sql = mock.Mock()
+        prep.select_checkpoint = mock.Mock(side_effect=[
+            ("0/10", "0/20"), ("0/30", "0/40"), ("0/50", "0/60")])
+        prep.capture_branch_cut = mock.Mock(side_effect=[
+            MODULE.BranchPrepareError(MODULE.STALE_RESTARTPOINT),
+            ("0/41", "0/42"), ("0/61", "0/80")])
+        prep.wal_segment_size = mock.Mock(return_value=64)
+        prep.resume_materializer = mock.Mock()
+        self.assertEqual(prep.select_branch_cut("0/8"), ("0/50", "0/60", "0/61", "0/80"))
+        self.assertEqual(prep.resume_materializer.call_count, 2)
+        self.assertEqual(prep.writer_sql.call_args_list, [mock.call("CHECKPOINT")] * 3)
+        self.assertFalse(prep.journal_owns_writer())
+
+    def test_online_receipt_is_mode_bound_and_requires_valid_recovery_target(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        journal = dict(prep.new_journal(), state="prepared", intent=None,
+                       checkpoint_end_lsn="0/20", recovery_lsn="0/28", fork_lsn="0/30")
+        prep.write_journal(journal)
+        self.assertEqual(prep.read_journal()["recovery_lsn"], "0/28")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "operation"):
+            MODULE.BranchPreparer(config).read_journal()
+        for change in (dict(writer_owned=True), dict(restricted_writer_running=True),
+                       dict(state="writer_stopped"), dict(window_snapshot={}),
+                       dict(recovery_lsn="0/19"), dict(recovery_lsn="0/30")):
+            with self.subTest(change=change):
+                prep.write_journal(dict(journal, **change))
+                with self.assertRaises(MODULE.BranchPrepareError):
+                    prep.read_journal()
+
+    def test_online_source_rejects_routed_writer_or_mismatched_store(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        prep.materializer_extension_schema = '"store"'
+        prep.materializer_sql = mock.Mock(return_value="/shm|123")
+        for writer in ("", "/other|123", "/shm|555"):
+            prep.writer_sql = mock.Mock(return_value=writer)
+            with self.assertRaisesRegex(MODULE.BranchPrepareError, "WAL-only"):
+                prep.check_online_source()
+            self.assertIn("NOT current_setting('pagestore.route_all')", prep.writer_sql.call_args.args[0])
+        prep.writer_sql = mock.Mock(return_value="/shm|123")
+        prep.check_online_source()
+
     def test_window_snapshot_is_required_and_bound_to_checkpoint(self):
         config = MODULE.Config.load(self.write_config())
         preparer = MODULE.BranchPreparer(config)

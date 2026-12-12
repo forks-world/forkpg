@@ -101,6 +101,7 @@ install_data(
   'pagestore--1.5.sql',
   'pagestore--1.5--1.6.sql',
   'pagestore--1.6.sql',
+  'pagestore--1.6--1.7.sql',
   kwargs: contrib_data_args,
 )
 

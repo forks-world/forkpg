@@ -1,5 +1,14 @@
 # Branch snapshot seq cap: a read-side same-position freeze for Bug B
 
+**Online controller amendment.** The shutdown-checkpoint requirement below
+still applies when the live writer can publish relation pages. The separate
+[online path](MATERIALIZATION.md#online-branch-preparation) requires a WAL-only
+writer. The sole relation publisher is a materializer paused exactly at the
+durable fork L. This establishes G3-i even with active primary transactions.
+Its restartpoint flush provides G3-ii and CREATE samples the same finite S.
+The writer-side shutdown and post-fork WAL checks remain in force for the
+serialized path.
+
 **Status:** **Design frozen for implementation (2026-09-25), revision 9.** Changes made during implementation are recorded as amendments in the phase PRs. Items that code review must confirm are listed in §10.
 - Rev 9 (final) addresses round 7 (4101392015/4101392022/4101392030/4101392035/4101392043/4101392050); adds §10 and the detailed P1 scope (§9.3).
 - Rev 2 addressed PR #297 Codex round 1 and PR #296 comment 4100769750.

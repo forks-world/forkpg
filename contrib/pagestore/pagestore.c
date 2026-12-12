@@ -45,6 +45,7 @@
 #include "access/rmgr.h"
 #include "access/slru.h"
 #include "access/transam.h"
+#include "access/twophase.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/xlog_internal.h"
@@ -15170,13 +15171,21 @@ pagestore_branch_cleanup(const char *target_dir, uint32 timeline,
  * its transaction window; legacy callers must establish their own quiesce
  * between the selected checkpoint and L.
  */
-static Datum pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, bool window);
+typedef enum PsBranchSource
+{
+	PS_BRANCH_EXPERT,
+	PS_BRANCH_WINDOW,
+	PS_BRANCH_ONLINE
+} PsBranchSource;
+
+static Datum pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo,
+													  PsBranchSource source);
 
 PG_FUNCTION_INFO_V1(pagestore_prepare_branch_from_control);
 Datum
 pagestore_prepare_branch_from_control(PG_FUNCTION_ARGS)
 {
-	return pagestore_prepare_branch_from_control_impl(fcinfo, false);
+	return pagestore_prepare_branch_from_control_impl(fcinfo, PS_BRANCH_EXPERT);
 }
 
 /* A new C symbol makes SQL upgrades fail closed against an older library. */
@@ -15184,12 +15193,115 @@ PG_FUNCTION_INFO_V1(pagestore_prepare_branch_from_window);
 Datum
 pagestore_prepare_branch_from_window(PG_FUNCTION_ARGS)
 {
-	return pagestore_prepare_branch_from_control_impl(fcinfo, true);
+	return pagestore_prepare_branch_from_control_impl(fcinfo, PS_BRANCH_WINDOW);
+}
+
+/*
+ * The WAL-only writer never publishes relation pages. Its sole publisher is
+ * this recovery worker. While it is paused at L it cannot have observed a
+ * later commit, even if the primary continues to generate and archive WAL.
+ * Repeat the check after sampling the finite branch cap and the relation maps.
+ */
+static void
+pagestore_check_online_cut(XLogRecPtr fork_lsn)
+{
+	pagestore_require_materializer();
+	if (!pagestore_redo_wal_from_store || max_prepared_xacts != 0 ||
+		XLogRecPtrIsInvalid(fork_lsn) || fork_lsn % wal_segment_size != 0 ||
+		GetRecoveryPauseState() != RECOVERY_PAUSED ||
+		GetXLogReplayRecPtr(NULL) != fork_lsn ||
+		pagestore_materialized_wal_lsn_internal() != fork_lsn ||
+		pagestore_localsvc_wal_end() < fork_lsn)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("online branch requires a paused materializer at the exact durable WAL segment boundary"),
+				 errhint("Use the online controller with store WAL and max_prepared_transactions = 0.")));
+}
+
+/*
+ * recovery_target_lsn compares record START positions. A checkpoint end
+ * would stop at the very next record and miss concurrent commits. Require
+ * an intact chain ending in the switch that recovery consumed through L.
+ */
+static XLogRecPtr
+pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn)
+{
+	XLogReaderState *reader;
+	XLogRecPtr	result = InvalidXLogRecPtr;
+	char	   *errm = NULL;
+
+	reader = XLogReaderAllocate(wal_segment_size, NULL,
+								XL_ROUTINE(.page_read = &ps_slru_wal_page_read), NULL);
+	if (!reader)
+		ereport(ERROR, (errmsg("could not allocate online branch WAL reader")));
+	PG_TRY();
+	{
+		XLogBeginRead(reader, checkpoint);
+		while (XLogReadRecord(reader, &errm) != NULL)
+		{
+			CHECK_FOR_INTERRUPTS();
+			if (reader->EndRecPtr < fork_lsn)
+				continue;
+			if (reader->EndRecPtr == fork_lsn &&
+				XLogRecGetRmid(reader) == RM_XLOG_ID &&
+				(XLogRecGetInfo(reader) & ~XLR_INFO_MASK) == XLOG_SWITCH)
+				result = reader->ReadRecPtr;
+			break;
+		}
+	}
+	PG_FINALLY();
+	{
+		XLogReaderFree(reader);
+	}
+	PG_END_TRY();
+	if (XLogRecPtrIsInvalid(result))
+		ereport(ERROR, (errmsg("online branch WAL does not end at a verified switch record")));
+	return result;
+}
+
+/* The checkpoint can precede both XID allocation and multixact creation.
+ * Extend the seeding ranges through the paused worker's recovery state.
+ * Keep the checkpoint lower bounds so a truncation fails closed in seeding. */
+static void
+pagestore_online_horizons(PagestoreBranchHorizons *h)
+{
+	MultiXactOffset offset;
+	MultiXactId oldest;
+	Oid			dbid;
+
+	h->next_xid = XidFromFullTransactionId(ReadNextFullTransactionId());
+	if (TransactionIdIsNormal(h->oldest_commit_ts_xid))
+	{
+		TransactionId newest;
+
+		LWLockAcquire(CommitTsLock, LW_SHARED);
+		newest = TransamVariables->newestCommitTsXid;
+		LWLockRelease(CommitTsLock);
+		if (TransactionIdIsNormal(newest))
+		{
+			TransactionIdAdvance(newest);
+			h->next_commit_ts_xid = newest;
+		}
+	}
+	MultiXactGetCheckptMulti(false, &h->next_multi, &offset, &oldest, &dbid);
+	if ((uint64) offset > PG_INT64_MAX || oldest != h->oldest_multi)
+		ereport(ERROR, (errmsg("online branch multixact horizon changed during checkpoint")));
+	h->next_member = (int64) offset;
+}
+
+PG_FUNCTION_INFO_V1(pagestore_prepare_branch_online);
+Datum
+pagestore_prepare_branch_online(PG_FUNCTION_ARGS)
+{
+	return pagestore_prepare_branch_from_control_impl(fcinfo, PS_BRANCH_ONLINE);
 }
 
 static Datum
-pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, bool window)
+pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, PsBranchSource source)
 {
+	bool		window = source == PS_BRANCH_WINDOW;
+	bool		online = source == PS_BRANCH_ONLINE;
+	XLogRecPtr	recovery_lsn;
 	char	   *target_dir = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	int32		new_tl = PG_GETARG_INT32(1);
 	int32		parent_tl = PG_GETARG_INT32(2);
@@ -15212,7 +15324,12 @@ pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, bool window)
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("must be superuser to prepare a branch")));
-	if (window)
+	if (online)
+	{
+		pagestore_localsvc_require_branch_seq();
+		pagestore_check_online_cut(fork_lsn);
+	}
+	else if (window)
 	{
 		pagestore_require_localsvc_monitoring();
 		/* Reject mixed-version deployments before any preparation can unlink
@@ -15242,8 +15359,8 @@ pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, bool window)
 	 * later hint updates are unsafe for a frozen branch.  Check the actual
 	 * WAL record, not the control file's current database state: restarting
 	 * a writer changes that state without changing its shutdown checkpoint. */
-	if (h.checkpoint_info != XLOG_CHECKPOINT_SHUTDOWN ||
-		h.checkpoint_lsn != checkpoint_redo)
+	if (!online && (h.checkpoint_info != XLOG_CHECKPOINT_SHUTDOWN ||
+					h.checkpoint_lsn != checkpoint_redo))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("safe branch preparation requires a shutdown checkpoint"),
@@ -15257,6 +15374,15 @@ pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, bool window)
 				 errdetail("Fork %X/%08X precedes checkpoint record end %X/%08X.",
 							   LSN_FORMAT_ARGS(fork_lsn),
 							   LSN_FORMAT_ARGS(h.checkpoint_end_lsn))));
+	recovery_lsn = h.checkpoint_end_lsn;
+	if (online)
+	{
+		if (h.checkpoint_info != XLOG_CHECKPOINT_ONLINE ||
+			pagestore_branch_bootstrap_has_user_tablespaces())
+			ereport(ERROR, (errmsg("online branch requires an online checkpoint and default tablespaces")));
+		recovery_lsn = pagestore_online_recovery_target(h.checkpoint_lsn, fork_lsn);
+		pagestore_online_horizons(&h);
+	}
 	if (window)
 	{
 		FullTransactionId expected_next = PG_GETARG_FULLTRANSACTIONID(7);
@@ -15291,7 +15417,7 @@ pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, bool window)
 							   LSN_FORMAT_ARGS(materialized))));
 	}
 
-	if (!window)
+	if (source == PS_BRANCH_EXPERT)
 		pagestore_require_unsafe_branch_cut("pagestore_prepare_branch_from_control");
 
 	seeded = pagestore_prepare_branch_impl(target_dir, new_tl, parent_tl,
@@ -15301,7 +15427,7 @@ pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, bool window)
 											h.oldest_commit_ts_xid,
 											h.next_commit_ts_xid,
 											h.oldest_multi, h.next_multi,
-											h.oldest_member, h.next_member, &created_new, window);
+											h.oldest_member, h.next_member, &created_new, window || online);
 	/*
 	 * The portable artifact is its own readiness marker in the prepared dir.
 	 * Publish it only after the SLRU manifest exists, and bind its checksum to
@@ -15318,7 +15444,7 @@ pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, bool window)
 		/* A retry must retain the relation maps captured at the original fork;
 		 * recapturing live parent maps can name filenodes absent on the child. */
 		existing = pagestore_load_branch_bootstrap(target_dir, new_tl,
-			parent_tl, checkpoint_redo, h.checkpoint_end_lsn, fork_lsn,
+			parent_tl, checkpoint_redo, recovery_lsn, fork_lsn,
 			&existing_header);
 
 		pfree(existing);
@@ -15336,11 +15462,16 @@ pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, bool window)
 		 */
 		PG_TRY();
 		{
-			pagestore_branch_wal_proof(h.checkpoint_lsn, fork_lsn);
+			if (online)
+				pagestore_check_online_cut(fork_lsn);
+			else
+				pagestore_branch_wal_proof(h.checkpoint_lsn, fork_lsn);
 			pagestore_write_branch_bootstrap(target_dir, new_tl, parent_tl,
 										checkpoint_redo,
-										h.checkpoint_end_lsn, fork_lsn,
+										recovery_lsn, fork_lsn,
 										h.system_identifier);
+			if (online)
+				pagestore_check_online_cut(fork_lsn);
 		}
 		PG_CATCH();
 		{
@@ -15365,6 +15496,16 @@ pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, bool window)
 				(errcode_for_file_access(),
 				 errmsg("could not inspect branch bootstrap artifact \"%s\": %m",
 						bootstrap_path)));
+	if (online)
+	{
+		TupleDesc	desc;
+		Datum		values[2] = {Int64GetDatum(seeded), LSNGetDatum(recovery_lsn)};
+		bool		nulls[2] = {false, false};
+
+		if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+			elog(ERROR, "return type must be a row type");
+		PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls)));
+	}
 	PG_RETURN_INT64(seeded);
 }
 

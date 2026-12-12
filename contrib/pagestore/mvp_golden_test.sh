@@ -10,7 +10,9 @@
 # and is materialized past the fork, proving that the branch's ancestry cutoff
 # -- rather than timing or a missing parent page -- provides isolation.
 #
-# Self-asserting; needs a full PostgreSQL build.  Pass the meson build dir as $1.
+# Pass the meson build dir as $1. With --online, hold a writer transaction
+# open across preparation, crash the controller, and boot through the switch
+# record while the original postmaster keeps serving clients.
 #
 set -uo pipefail
 
@@ -19,6 +21,11 @@ BUILD=$(CDPATH= cd -- "$BUILD" && pwd) || {
 	echo "FAIL - cannot resolve build directory: $BUILD"
 	exit 1
 }
+ONLINE=${2:-}
+if [ -n "$ONLINE" ] && [ "$ONLINE" != --online ]; then
+	echo "usage: $0 BUILD [--online]" >&2
+	exit 2
+fi
 PGCTL=$(find "$BUILD/tmp_install" -path '*/bin/pg_ctl' -type f 2>/dev/null | head -1)
 [ -z "$PGCTL" ] && { echo "FAIL - no tmp_install"; exit 1; }
 BIN=$(dirname "$PGCTL")
@@ -299,6 +306,11 @@ assert_eq "$api_count" "9" "1.6 exposes the branch, retention and timeline lifec
 	fail "could not install a fresh 1.6 extension"
 assert_eq "$("${WP[@]}" -c "SELECT extversion FROM pg_extension WHERE extname = 'pagestore';")" "1.6" \
 	"fresh extension install uses version 1.6"
+if [ "$ONLINE" = --online ]; then
+	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.7';
+		CREATE TABLE online_stream(id int PRIMARY KEY, before_lsn pg_lsn);" >/dev/null ||
+		fail "could not upgrade to the online branch API"
+fi
 "${WP[@]}" -c "CREATE FUNCTION pagestore_read_at(regclass, int, int, pg_lsn) RETURNS bytea
  AS 'pagestore','pagestore_read_at' LANGUAGE C STRICT;
 CREATE TABLE mvp_golden(id int primary key, note text);" >/dev/null ||
@@ -401,6 +413,33 @@ cat > "$BRANCH_CONFIG" <<EOF
   "command_timeout_seconds": 60
 }
 EOF
+if [ "$ONLINE" = --online ]; then
+	# Keep a transaction with an assigned XID open across the cut, and a
+	# separate connection committing rows throughout the entire preparation.
+	mkfifo "$TMPROOT/session"
+	"${WP[@]}" <"$TMPROOT/session" >"$TMPROOT/txn.log" &
+	session_pid=$!
+	exec 4>"$TMPROOT/session"
+	echo "BEGIN; INSERT INTO mvp_golden VALUES (5, 'in_progress'); SELECT 'ready';" >&4
+	for _ in $(seq 1 100); do
+		grep -q ready "$TMPROOT/txn.log" && break
+		sleep 0.05
+	done
+	grep -q ready "$TMPROOT/txn.log" || fail "long transaction did not start"
+	(
+		i=0
+		while [ ! -e "$TMPROOT/stop-stream" ]; do
+			i=$((i + 1))
+			echo "INSERT INTO online_stream VALUES ($i, pg_current_wal_insert_lsn());"
+			echo "SELECT $i, pg_current_wal_flush_lsn();"
+			sleep 0.02
+		done
+	) | "${WP[@]}" -q >"$TMPROOT/stream.log" &
+	stream_pid=$!
+	online_args=(--online)
+else
+	online_args=()
+fi
 # Crash the installed controller after it has published the prepared receipt.
 # The real writer, materializer, retention registry, and branch-preparation SQL
 # are active here; only the process-abort point is injected by the canonical
@@ -419,9 +458,10 @@ env \
 	PAGESTORE_TEST_FAULT_SCENARIO=mvp-golden \
 	PAGESTORE_TEST_FAULT_SEED=1 \
 	PAGESTORE_TEST_FAULT_OPERATION=branch-prepare-crash \
-	"$BRANCHPREP" --config "$BRANCH_CONFIG" --verify-seed-against-materializer \
+	"$BRANCHPREP" "${online_args[@]}" --config "$BRANCH_CONFIG" --verify-seed-against-materializer \
 	> "$TMPROOT/branch-crash.stdout" 2> "$TMPROOT/branch-crash.stderr"
 branch_crash_status=$?
+[ "$branch_crash_status" = 88 ] || cat "$TMPROOT/branch-crash.stderr" >&2
 assert_eq "$branch_crash_status" "88" \
 	"installed branch controller aborts with the canonical crash status"
 # The seeders' replay of (C, L] onto the base snapshot is compared, page by
@@ -454,6 +494,53 @@ assert report["operation"] == "branch-prepare-crash"
 assert isinstance(report["pid"], int) and report["pid"] > 0
 PY
 echo "ok   - installed controller published an authenticated crash report"
+if [ "$ONLINE" = --online ]; then
+	assert_eq "$("${MP[@]}" -c "SELECT pg_get_wal_replay_pause_state()")" paused "only replay paused at controller crash"
+	proof_marker=$("${MP[@]}" -c "SELECT pg_last_wal_replay_lsn()")
+	mkdir "$TMPROOT/bad-cut"
+	if "${MP[@]}" -c "SET pagestore.redo_wal_from_store = on;
+		SELECT * FROM pagestore_ext.pagestore_prepare_branch_online(
+			'$TMPROOT/bad-cut', 2, 0, '0/1', '0/2', '$proof_marker'::pg_lsn - 1, 1)" \
+			>"$TMPROOT/bad-cut.log" 2>&1; then
+		fail "online prepare accepted a cut that disagrees with paused replay"
+	fi
+	grep -q 'exact durable WAL segment boundary' "$TMPROOT/bad-cut.log" ||
+		fail "online cut failed for the wrong reason"
+	assert_eq "$("${WP[@]}" -c "SELECT incarnation IS NULL FROM pagestore_ext.pagestore_timeline_state(2)")" t "invalid cut creates no timeline"
+	"${WP[@]}" -c "INSERT INTO mvp_golden VALUES (6, 'during_crash')" >/dev/null ||
+		fail "writer unavailable during online controller failure"
+	if "$BRANCHPREP" --config "$BRANCH_CONFIG" >/dev/null 2>&1; then
+		fail "serialized controller accepted an online receipt"
+	fi
+	"$BRANCHPREP" --online --config "$BRANCH_CONFIG" >"$TMPROOT/online.json" ||
+		fail "online prepare failed"
+	touch "$TMPROOT/stop-stream"
+	wait "$stream_pid" || fail "writer connection interrupted during online preparation"
+	echo "COMMIT;" >&4
+	exec 4>&-
+	wait "$session_pid" || fail "parent transaction interrupted during online preparation"
+	assert_eq "$("${WP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id=5")" 1 "long transaction committed on parent"
+	"$BRANCHPREP" --online --config "$BRANCH_CONFIG" >"$TMPROOT/retry.json" ||
+		fail "online receipt retry failed"
+	cmp "$TMPROOT/online.json" "$TMPROOT/retry.json" || fail "online retry changed the cut"
+	read -r checkpoint_redo checkpoint_lsn fork_lsn seeded < <(
+		python3 -c 'import json,sys; j=json.load(sys.stdin); print(j["checkpoint_redo_lsn"],j["recovery_lsn"],j["fork_lsn"],j["seeded_slru_pages"])' <"$TMPROOT/online.json")
+	assert_eq "$("${MP[@]}" -c "SELECT pg_get_wal_replay_pause_state()")" "not paused" "online retry resumed replay"
+	parent_rows=$("${WP[@]}" -c "SELECT count(*) FROM online_stream")
+	# The switch may race one insert. Bound the exact prefix independently
+	# using a WAL position before each insert and a flush after its commit.
+	lower=$(python3 - "$fork_lsn" "$TMPROOT/stream.log" <<'PY'
+import sys
+def lsn(value):
+    return tuple(int(part, 16) for part in value.split("/"))
+with open(sys.argv[2]) as stream:
+    print(max(int(row) for row, end in (line.split("|") for line in stream)
+              if lsn(end) <= lsn(sys.argv[1])))
+PY
+	) || fail "no observed parent commits before fork"
+	upper=$("${WP[@]}" -c "SELECT max(id) FROM online_stream WHERE before_lsn < '$fork_lsn'")
+	echo "ok   - online writer committed $parent_rows rows across fork $fork_lsn"
+else
 python3 - "$PREPARED/pagestore_branch.prepare.json" <<'PY' || fail "crashed branch controller did not leave a prepared journal"
 import json
 import sys
@@ -666,6 +753,8 @@ start_daemon || fail "pagestore daemon did not recover its durable store"
 assert_eq "$("${MP[@]}" -c "SELECT pg_is_in_recovery();")" "t" \
 	"store, writer, and materializer restart without losing the prepared branch"
 
+fi
+
 # Advance and materialize the parent after timeline 1 already exists.  The
 # child must still fall back to timeline 0 only at or before fork_lsn.
 "${WP[@]}" -c "INSERT INTO mvp_golden VALUES (2, 'after_fork');" >/dev/null ||
@@ -689,14 +778,18 @@ echo "ok   - parent advanced and was durably materialized beyond the child fork"
 	fail "branch bootstrap initdb failed"
 # Make the control read wait behind a live, paused daemon. Resume it even
 # if the restore exits early so cleanup and the remaining clients can run.
-kill -STOP "$DPID" || fail "could not pause daemon for control restore"
-(sleep 15 && kill -CONT "$DPID") &
-resume_pid=$!
+if [ "$ONLINE" != --online ]; then
+	kill -STOP "$DPID" || fail "could not pause daemon for control restore"
+	(sleep 15 && kill -CONT "$DPID") &
+	resume_pid=$!
+fi
 "$CONTROLRESTORE" --shm "$SHM" --timeline 1 --incarnation 1 --lsn "$checkpoint_redo" \
 	--archive-bootstrap \
 	"$BRANCH" >/dev/null
 restore_rc=$?
-wait "$resume_pid" || fail "could not resume daemon for control restore"
+if [ "$ONLINE" != --online ]; then
+	wait "$resume_pid" || fail "could not resume daemon for control restore"
+fi
 [ "$restore_rc" -eq 0 ] || fail "could not restore branch checkpoint control after daemon delay"
 branch_wal_segment_size=$(wal_segment_size "$BRANCH") ||
 	fail "could not read branch WAL segment size"
@@ -735,6 +828,9 @@ install_branch_bootstrap()
 		'$PREPARED', '$BRANCH', 1, 0, '$checkpoint_redo', '$checkpoint_lsn',
 		'$fork_lsn');"
 }
+if [ "$ONLINE" = --online ]; then
+	install_branch_bootstrap >/dev/null || fail "online portable install failed"
+else
 for install_phase in after_maps after_slru_remove before_manifest after_manifest; do
 	install_control="$TMPROOT/install-$install_phase"
 	mkdir -m 700 "$install_control" || fail "could not create install fault control"
@@ -805,6 +901,7 @@ for install_phase in after_maps after_slru_remove before_manifest after_manifest
 		"$install_control/before.json" || fail "install retry changed its source or control"
 	echo "ok   - portable bootstrap crash/retry: $install_phase"
 done
+fi
 
 "$BIN/pg_ctl" -D "$BRANCH" -l "$BRANCH/branch.log" -w start >/dev/null 2>&1 ||
 	fail "independent branch compute did not boot"
@@ -836,6 +933,14 @@ assert_eq "$("${BP[@]}" -c "SELECT note FROM mvp_golden WHERE id=3;")" \
 	"branch_local" "branch write survives compute restart on timeline 1"
 assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id=2;")" \
 	"0" "branch ancestry cutoff survives compute restart"
+
+if [ "$ONLINE" = --online ]; then
+	assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id IN (5,6)")" 0 "branch excludes in-flight and post-cut parent transactions"
+	assert_eq "$("${BP[@]}" -c "SELECT count(*) = max(id) AND count(*) BETWEEN $lower AND $upper AND count(*) < $parent_rows FROM online_stream")" t "child sees a strict committed prefix"
+	assert_eq "$("${WP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id=3")" 0 "branch writes stay private"
+	echo "pagestore online branch scenario: PASS"
+	exit 0
+fi
 
 # A branch can still be generating WAL at positions numerically below the
 # store fork after bootstrap.  Crash after a checkpoint in that interval so

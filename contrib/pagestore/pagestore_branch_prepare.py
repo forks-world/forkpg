@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare one pagestore branch while serializing its correctness boundary."""
+"""Prepare a pagestore branch with a restricted writer or an online WAL-only source."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ CONFIG_SCHEMA = artifact_schema.ARTIFACTS["branch_config"].schema
 RECEIPT_SCHEMA = artifact_schema.ARTIFACTS["branch_journal"].schema
 LEGACY_RECEIPT_SCHEMA = 1
 JOURNAL_OPERATION = "pagestore_branch_prepare"
+ONLINE_OPERATION = "pagestore_branch_prepare_online"
 JOURNAL_STATES = {
     "started", "preflight_complete", "base_captured", "writer_stopped",
     "writer_restricted", "window_opened", "checkpoint_selected", "checkpoint_archived",
@@ -399,7 +400,10 @@ class OwnerLock:
 
 
 class BranchPreparer:
-    def __init__(self, config: Config, verify_seed_against_materializer: bool = False) -> None:
+    def __init__(self, config: Config, verify_seed_against_materializer: bool = False,
+                 *, online: bool = False) -> None:
+        self.online = online
+        self.operation = ONLINE_OPERATION if online else JOURNAL_OPERATION
         self.config = config
         # Compare every SLRU page the seeders reconstruct with the same page in
         # the materializer's PGDATA, which is paused at the fork LSN right
@@ -441,7 +445,7 @@ class BranchPreparer:
     def new_journal(self) -> dict[str, Any]:
         return {
             "schema": RECEIPT_SCHEMA,
-            "operation": JOURNAL_OPERATION,
+            "operation": self.operation,
             "identity": self.config_identity(),
             "state": "started",
             "intent": "preflight",
@@ -484,7 +488,7 @@ class BranchPreparer:
             artifact_schema.parse("branch_journal", value)
         except ArtifactError as error:
             raise BranchPrepareError(f"branch journal is invalid: {error}") from error
-        if value.get("operation") != JOURNAL_OPERATION:
+        if value.get("operation") != self.operation:
             raise BranchPrepareError("branch journal operation is invalid")
         if value.get("identity") != self.config_identity():
             raise BranchPrepareError("branch journal config identity mismatch")
@@ -500,6 +504,18 @@ class BranchPreparer:
             if not isinstance(value[field], bool):
                 raise BranchPrepareError(f"branch journal {field} is invalid")
         snapshot = value["window_snapshot"]
+        if self.online:
+            if (snapshot is not None or value["writer_owned"] or value["restricted_writer_running"]
+                    or value["state"] in {"writer_stopped", "writer_restricted", "window_opened"}):
+                raise BranchPrepareError("online journal cannot own the writer")
+            if value["state"] in {"branch_prepared", "prepared", "materializer_resumed",
+                                  "writer_restored", "complete"}:
+                if not (parse_lsn(value["checkpoint_end_lsn"]) <= parse_lsn(value.get("recovery_lsn"))
+                        < parse_lsn(value["fork_lsn"])):
+                    raise BranchPrepareError("invalid online recovery target")
+            return value
+        if "recovery_lsn" in value:
+            raise BranchPrepareError("serialized journal contains an online recovery target")
         if snapshot is not None:
             self.validate_window_snapshot(snapshot)
         if value["state"] in {
@@ -559,6 +575,8 @@ class BranchPreparer:
     def journal_owns_writer(self) -> bool:
         """Infer writer ownership when a stop completed before its state write."""
         if self.journal is None:
+            return False
+        if self.online:
             return False
         if self.journal["writer_owned"]:
             return True
@@ -959,6 +977,17 @@ class BranchPreparer:
         )
         if materializer_ok != "t":
             raise BranchPrepareError("materializer failed the recovery-role health check")
+        if self.online:
+            self.check_online_source()
+            state = self.extension_function(self.writer_extension_schema, "pagestore_timeline_state(")
+            if last_output_line(self.writer_sql(
+                f"SELECT incarnation IS NULL OR (state = 'deleted' AND incarnation < "
+                f"{self.config.new_incarnation}) FROM {state}{self.config.new_timeline})"
+            )) != "t":
+                raise BranchPrepareError("online branch requires a fresh timeline incarnation")
+            if any((self.config.prepared_dir / name).exists() for name in
+                   ("pagestore_branch.manifest", "pagestore_branch.bootstrap")):
+                raise BranchPrepareError("online branch requires a fresh prepared directory")
         self.reserve_branch_retention_generation()
         pause_state = last_output_line(
             self.materializer_sql("SELECT pg_get_wal_replay_pause_state()")
@@ -966,6 +995,31 @@ class BranchPreparer:
         if pause_state != "not paused":
             raise BranchPrepareError(
                 f"materializer pause is already externally owned ({pause_state})"
+            )
+
+    def check_online_source(self) -> None:
+        # Only the paused recovery worker may publish relation versions.
+        # The writer can advance its private buffers and archive WAL throughout.
+        identity = ("current_setting('pagestore.localsvc_shm'), "
+                    "(pg_control_system()).system_identifier")
+        writer = self.writer_sql(
+            f"SELECT {identity} WHERE NOT pg_is_in_recovery()"
+            " AND NOT current_setting('pagestore.route_all')::boolean"
+            " AND NOT current_setting('pagestore.route_user_tablespaces')::boolean"
+            " AND current_setting('max_prepared_transactions') = '0'"
+            " AND current_setting('data_directory') = " + sql_literal(str(self.config.writer_data_dir))
+        )
+        signature = self.extension_function(self.materializer_extension_schema,
+            "pagestore_prepare_branch_online(text,integer,integer,pg_lsn,pg_lsn,pg_lsn,bigint)")
+        worker = self.materializer_sql(
+            f"SELECT {identity} WHERE pg_is_in_recovery()"
+            " AND current_setting('max_prepared_transactions') = '0'"
+            " AND to_regprocedure(" + sql_literal(signature) + ") IS NOT NULL"
+        )
+        if not writer or writer != worker:
+            raise BranchPrepareError(
+                "online branch requires a WAL-only writer and matching 1.7 materializer "
+                "with max_prepared_transactions = 0"
             )
 
     def wait_until(self, description: str, predicate: Any) -> None:
@@ -1262,17 +1316,15 @@ class BranchPreparer:
         return snapshot
 
     def select_checkpoint(self) -> tuple[str, str]:
-        # The fast stop that established writer ownership already completed a
-        # shutdown checkpoint after draining every public client.  The server
-        # API verifies its exact store image/fence and resolves the checkpoint
-        # record end from WAL; the current insert/flush point may be newer.
+        # Both modes need the mirrored checkpoint and its actual record end.
+        # Only the serialized mode uses a shutdown checkpoint and private socket.
         output = last_output_line(
             self.writer_sql(
                 "SELECT * FROM "
                 + self.extension_function(
                     self.writer_extension_schema, "pagestore_branch_checkpoint()"
                 ),
-                private=True,
+                private=not self.online,
             )
         )
         fields = output.split("|")
@@ -1361,10 +1413,84 @@ class BranchPreparer:
             == "t",
         )
 
+    def select_branch_cut(self, base: str) -> tuple[str, str, str, str]:
+        # A busy writer may fill another segment while we request a pause.
+        # Never round a mid-segment snapshot or reuse it with a different
+        # checkpoint. Before CREATE we can resume and choose a fresh cut.
+        attempts = BASE_CAPTURE_ATTEMPTS if self.online else 1
+        for attempt in range(attempts):
+            if self.online:
+                self.journal_update("base_captured", "online_checkpoint")
+                self.writer_sql("CHECKPOINT")
+                redo, checkpoint_end = self.select_checkpoint()
+            else:
+                self.journal_update("base_captured", "stop_writer")
+                self.stop_writer()
+                self.journal_update(
+                    "writer_stopped", None, writer_owned=self.writer_owned,
+                )
+                self.journal_update("writer_stopped", "start_restricted_writer")
+                self.start_restricted_writer()
+                self.journal_update(
+                    "writer_restricted", None,
+                    writer_owned=self.writer_owned,
+                    restricted_writer_running=self.restricted_writer_running,
+                )
+                self.journal_update("writer_restricted", "open_branch_window")
+                snapshot = self.open_branch_window()
+                self.journal_update("window_opened", None, window_snapshot=snapshot)
+                self.journal_update("window_opened", "select_checkpoint")
+                redo, checkpoint_end = self.select_checkpoint()
+                if parse_lsn(redo) != parse_lsn(snapshot["checkpoint_redo_lsn"]):
+                    raise BranchPrepareError("writer checkpoint changed since the branch window was opened")
+            if parse_lsn(base) > parse_lsn(redo):
+                raise BranchPrepareError("proven SLRU base follows the selected checkpoint")
+            try:
+                switch_lsn, fork = self.capture_branch_cut(redo, checkpoint_end)
+            except BranchPrepareError as exc:
+                if not self.online or STALE_RESTARTPOINT not in str(exc) or attempt + 1 == attempts:
+                    raise
+            else:
+                if not self.online or attempt + 1 == attempts:
+                    self.require_fork_on_segment_boundary(fork)
+                elif parse_lsn(fork) % self.wal_segment_size() != 0:
+                    self.resume_materializer()
+                    continue
+                return redo, checkpoint_end, switch_lsn, fork
+            self.resume_materializer()
+        raise BranchPrepareError("no stable online WAL boundary")
+
+    def capture_branch_cut(self, redo: str, checkpoint_end: str) -> tuple[str, str]:
+        self.journal_update(
+            "checkpoint_selected", None,
+            checkpoint_redo_lsn=redo, checkpoint_end_lsn=checkpoint_end,
+        )
+        self.journal_update("checkpoint_selected", "archive_checkpoint")
+        switch_lsn = self.archive_checkpoint(private=False) if self.online else self.archive_checkpoint()
+        if parse_lsn(checkpoint_end) > parse_lsn(switch_lsn):
+            raise BranchPrepareError("WAL switch did not cover the selected checkpoint")
+        self.journal_update("checkpoint_archived", None, switch_lsn=switch_lsn)
+        self.journal_update("checkpoint_archived", "wait_materializer")
+        # The branch inherits the parent's WAL up to the fork and owns it
+        # from there.  A fork inside a segment leaves that segment with
+        # no complete copy on either timeline, so the branch could never
+        # restore it and would fail to find its checkpoint.  The WAL
+        # switch above ends the parent's segment; the materializer's
+        # replay position after replaying the switch record is the next
+        # segment boundary, so wait for that, not just the checkpoint.
+        segment_size = self.wal_segment_size()
+        boundary = self.segment_boundary_after(switch_lsn, segment_size)
+        if parse_lsn(boundary) < parse_lsn(checkpoint_end):
+            raise BranchPrepareError("WAL switch did not end the checkpoint's segment")
+        self.wait_materializer(boundary)
+        self.journal_update("checkpoint_archived", None)
+        self.journal_update("checkpoint_archived", "capture_fork")
+        fork = self.pause_and_capture(keep_paused=True)
+        if parse_lsn(fork) < parse_lsn(checkpoint_end):
+            raise BranchPrepareError("materialized fork does not cover the checkpoint")
+        return switch_lsn, fork
+
     def prepare_branch(self, base: str, redo: str, fork: str) -> int:
-        snapshot = self.branch_window_snapshot()
-        if parse_lsn(redo) != parse_lsn(snapshot["checkpoint_redo_lsn"]):
-            raise BranchPrepareError("branch window checkpoint changed before preparation")
         reference = ""
         if self.verify_seed_against_materializer:
             # the comparison report is a NOTICE; a role or database that
@@ -1376,29 +1502,34 @@ class BranchPreparer:
                 + sql_literal(str(self.config.materializer_data_dir))
                 + "; "
             )
-        output = last_output_line(
-            self.writer_sql(
-                reference
-                + "SET pagestore.redo_wal_from_store = on; "
-                "SELECT "
-                + self.extension_function(
-                    self.writer_extension_schema,
-                    "pagestore_prepare_branch_from_window(",
-                )
-                + sql_literal(str(self.config.prepared_dir))
-                + f", {self.config.new_timeline}, {self.config.parent_timeline}, "
-                + sql_literal(base)
-                + "::pg_lsn, "
-                + sql_literal(redo)
-                + "::pg_lsn, "
-                + sql_literal(fork)
-                + "::pg_lsn, "
-                + str(self.config.new_incarnation)
-                + ", " + sql_literal(snapshot["next_xid"]) + "::xid8, "
-                + str(snapshot["prepared_count"]) + ")",
-                private=True,
-            )
+        prefix = reference + "SET pagestore.redo_wal_from_store = on; "
+        args = (
+            sql_literal(str(self.config.prepared_dir))
+            + f", {self.config.new_timeline}, {self.config.parent_timeline}, "
+            + sql_literal(base) + "::pg_lsn, " + sql_literal(redo) + "::pg_lsn, "
+            + sql_literal(fork) + "::pg_lsn, " + str(self.config.new_incarnation)
         )
+        if self.online:
+            self.check_online_source()
+            function = self.extension_function(
+                self.materializer_extension_schema, "pagestore_prepare_branch_online")
+            result = last_output_line(self.materializer_sql(
+                f"{prefix}SELECT * FROM {function}({args})"))
+            output, target = result.split("|")
+            if not (parse_lsn(self.journal["checkpoint_end_lsn"]) <= parse_lsn(target)
+                    < parse_lsn(fork)) or self.journal.get("recovery_lsn", target) != target:
+                raise BranchPrepareError("online branch returned an inconsistent recovery target")
+            self.journal["recovery_lsn"] = target
+        else:
+            snapshot = self.branch_window_snapshot()
+            if parse_lsn(redo) != parse_lsn(snapshot["checkpoint_redo_lsn"]):
+                raise BranchPrepareError("branch window checkpoint changed before preparation")
+            function = self.extension_function(
+                self.writer_extension_schema, "pagestore_prepare_branch_from_window")
+            output = last_output_line(self.writer_sql(
+                f"{prefix}SELECT {function}({args}, "
+                + sql_literal(snapshot["next_xid"]) + "::xid8, "
+                + str(snapshot["prepared_count"]) + ")", private=True))
         try:
             seeded = int(output)
         except ValueError as error:
@@ -1478,6 +1609,9 @@ class BranchPreparer:
             )
         if run_faults:
             self.fault("branch_prepare.after_materializer_resume")
+        if self.online:
+            self.journal_update("complete", None, writer_restored=True)
+            return
         self.journal_update("materializer_resumed", "restore_writer")
         self.restore_writer()
         self.journal_update(
@@ -1646,7 +1780,11 @@ class BranchPreparer:
                 archived_through_lsn=self.journal["switch_lsn"],
             )
             state = "branch_prepared"
-        if entered_state in ("branch_prepared", "prepared"):
+        if self.online and entered_state in ("branch_prepared", "prepared") and not self.pause_owned:
+            if self.verify_seed_against_materializer:
+                raise BranchPrepareError("cannot verify SLRUs after the materializer resumed")
+            self.validate_recovered_materialization(self.journal["fork_lsn"], mode)
+        elif entered_state in ("branch_prepared", "prepared"):
             # An older controller may have published this state without the
             # writer-side materializer proof.  Always repeat the checked API
             # before publishing or restoring services, even without optional
@@ -1772,55 +1910,7 @@ class BranchPreparer:
                 retention_set_attempted=self.branch_retention_set_attempted,
                 materializer_resumed=True,
             )
-            self.journal_update("base_captured", "stop_writer")
-            self.stop_writer()
-            self.journal_update(
-                "writer_stopped", None, writer_owned=self.writer_owned,
-            )
-            self.journal_update("writer_stopped", "start_restricted_writer")
-            self.start_restricted_writer()
-            self.journal_update(
-                "writer_restricted", None,
-                writer_owned=self.writer_owned,
-                restricted_writer_running=self.restricted_writer_running,
-            )
-            self.journal_update("writer_restricted", "open_branch_window")
-            snapshot = self.open_branch_window()
-            self.journal_update("window_opened", None, window_snapshot=snapshot)
-            self.journal_update("window_opened", "select_checkpoint")
-            redo, checkpoint_end = self.select_checkpoint()
-            if parse_lsn(redo) != parse_lsn(snapshot["checkpoint_redo_lsn"]):
-                raise BranchPrepareError("writer checkpoint changed since the branch window was opened")
-            if parse_lsn(base) > parse_lsn(redo):
-                raise BranchPrepareError("proven SLRU base follows the selected checkpoint")
-            self.journal_update(
-                "checkpoint_selected", None,
-                checkpoint_redo_lsn=redo, checkpoint_end_lsn=checkpoint_end,
-            )
-            self.journal_update("checkpoint_selected", "archive_checkpoint")
-            switch_lsn = self.archive_checkpoint()
-            if parse_lsn(checkpoint_end) > parse_lsn(switch_lsn):
-                raise BranchPrepareError("WAL switch did not cover the selected checkpoint")
-            self.journal_update("checkpoint_archived", None, switch_lsn=switch_lsn)
-            self.journal_update("checkpoint_archived", "wait_materializer")
-            # The branch inherits the parent's WAL up to the fork and owns it
-            # from there.  A fork inside a segment leaves that segment with
-            # no complete copy on either timeline, so the branch could never
-            # restore it and would fail to find its checkpoint.  The WAL
-            # switch above ends the parent's segment; the materializer's
-            # replay position after replaying the switch record is the next
-            # segment boundary, so wait for that, not just the checkpoint.
-            segment_size = self.wal_segment_size()
-            boundary = self.segment_boundary_after(switch_lsn, segment_size)
-            if parse_lsn(boundary) < parse_lsn(checkpoint_end):
-                raise BranchPrepareError("WAL switch did not end the checkpoint's segment")
-            self.wait_materializer(boundary)
-            self.journal_update("checkpoint_archived", None)
-            self.journal_update("checkpoint_archived", "capture_fork")
-            fork = self.pause_and_capture(keep_paused=True)
-            if parse_lsn(fork) < parse_lsn(checkpoint_end):
-                raise BranchPrepareError("materialized fork does not cover the checkpoint")
-            self.require_fork_on_segment_boundary(fork)
+            redo, checkpoint_end, switch_lsn, fork = self.select_branch_cut(base)
             self.journal_update(
                 "fork_captured", None, fork_lsn=fork, pause_owned=self.pause_owned,
                 archived_through_lsn=switch_lsn, materializer_resumed=False,
@@ -1910,6 +2000,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--check-config", action="store_true")
+    parser.add_argument("--online", action="store_true",
+                        help="leave the WAL-only writer running and prepare on the paused materializer")
     parser.add_argument(
         "--verify-seed-against-materializer", action="store_true",
         help="compare every seeded SLRU page with the materializer's, which recovery "
@@ -1934,7 +2026,7 @@ def main(argv: list[str] | None = None) -> int:
                             "materializer supervisor or branch prepare",
                         ):
                             preparer = BranchPreparer(
-                                config, args.verify_seed_against_materializer
+                                config, args.verify_seed_against_materializer, online=args.online
                             )
 
                             def cancel(signum: int, _frame: object) -> None:
