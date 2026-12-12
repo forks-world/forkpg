@@ -7,6 +7,8 @@ to become production-grade.
 
 Current MVP progress and scope are tracked in [MVP_STATUS.md](MVP_STATUS.md).
 The test direction and rollout plan are in [HARNESS_DESIGN.md](HARNESS_DESIGN.md).
+For each new feature, use the [pagestored deployment model](PAGESTORED_DEPLOYMENT.md)
+to specify local and distributed behavior behind the same local IPC interface.
 
 ## 1. Storage & indexes should become LSM-like
 

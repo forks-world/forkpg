@@ -70,6 +70,11 @@ flowchart TB
 
 ## Module boundaries
 
+The diagram shows the standalone path. In a distributed deployment, the
+compute-host daemon can forward operations to the storage owner that runs
+the same core. See the [pagestored deployment model](PAGESTORED_DEPLOYMENT.md)
+for the IPC boundary, vendor guarantees and ownership rules.
+
 ### PostgreSQL-facing shim
 
 Existing responsibility:

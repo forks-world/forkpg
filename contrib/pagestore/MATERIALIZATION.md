@@ -251,6 +251,67 @@ while a stale response stops the fenced worker.  Supervisor handoff does not
 drop the pin because the healthy worker remains live, and crashes retain it
 until a higher controller generation takes over.
 
+## Online branch preparation
+
+Use the installed controller with the same schema-2 configuration as the
+serialized flow below. Install the matching library and controller, upgrade
+the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.7'`, and
+let the materializer replay the upgrade before invoking the controller.
+
+```sh
+pagestore_branch_prepare --online --config branch.json
+```
+
+This mode supports a WAL-only writer and one continuous recovery materializer.
+The writer keeps serving existing sessions, including transactions that span
+the fork. Checkpoints, WAL switches and archive backlog can still affect
+latency. Only materializer replay pauses. The controller still needs the
+supervisor lock and the retention authority. Use a fresh prepared directory
+and child incarnation. The existing private-writer fields are required by the
+configuration schema but the controller never starts a private writer.
+
+The writer must have both `route_all` and `route_user_tablespaces` off. Both
+processes must use the same localsvc store, cluster identity and parent
+timeline, default tablespaces and `max_prepared_transactions = 0`. Keep the
+materializer as the **only publisher of parent relation pages** throughout
+the operation. Do not attach another routed writer, promote the materializer
+or change roles during preparation. The controller checks the configured
+pair. The current IPC protocol does not fence additional independent clients.
+Other topologies must use the serialized flow. Online mode never falls back
+to stopping the writer.
+
+1. Capture and pin an SLRU base as in the serialized flow. Request a public
+   checkpoint and verify its exact mirrored control image and admission
+   fence. Switch WAL and wait for archive and replay.
+2. Pause recovery and flush a restartpoint. If replay has advanced into
+   another segment, resume it and retry with a new checkpoint before creating
+   the timeline. Attempts are bounded. The cut is a verified switch boundary,
+   not an arbitrary timestamp or user-selected LSN.
+3. Run `pagestore_prepare_branch_online` on the paused materializer. It checks
+   the exact replay and durable marker, verifies the WAL chain through the
+   switch, extends the checkpoint's SLRU ranges through replay and captures
+   the worker's catalog maps. The worker has seen no later commits. The
+   daemon samples the same finite admission cap used in serialized branching.
+   The worker rechecks the pause and position around bootstrap publication.
+4. Publish the receipt, release temporary retention and resume recovery.
+   After an interruption retry with the same mode and configuration. Only
+   consume a `complete` receipt. The two modes reject each other's journals.
+
+For portable boot, restore control with `--archive-bootstrap` at
+`checkpoint_redo_lsn`. Pass **`recovery_lsn`** as the sixth argument to
+`pagestore_install_prepared_branch_bootstrap` and as the inclusive
+`recovery_target_lsn`. This is the **start** of the final switch record.
+PostgreSQL compares record starts. Using `checkpoint_end_lsn` here could stop
+replay before concurrent commits. The seventh argument is `fork_lsn`, the
+segment boundary immediately after the switch. The serialized receipt
+continues to use `checkpoint_end_lsn` for recovery.
+
+`mvp_golden_test.sh BUILD --online` exercises concurrent commits, an open
+transaction, a controller crash, exact retry, SLRU comparison, promotion,
+isolated child writes and child restart. A distributed vendor must enforce
+exclusive publication and an exact replay frontier at the owner before it
+can support this operation through the same local interface.
+
 ## Local serialized branch prepare
 
 Meson also installs the one-shot `pagestore_branch_prepare --config PATH`

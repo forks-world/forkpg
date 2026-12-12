@@ -1,0 +1,158 @@
+# pagestored deployment model
+
+## Architecture decision
+
+**Every forkpg compute talks to a local pagestored over shared memory.**
+The daemon chooses how to serve each request. Changing where data lives or
+how many replicas persist it must leave the PostgreSQL client and its request
+semantics unchanged. Design each feature for both local and distributed
+operation, even when the first implementation ships with one vendor.
+
+`pagestored` names the service in this design. The existing executables are
+`pagestore_daemon` and `pagestore_daemon_spdk`. This decision preserves the
+existing process boundary and does not rename either binary. The distributed
+roles and guarantees below are targets. [MVP status](MVP_STATUS.md) tracks
+what runs today.
+
+```text
+  compute host
+  +-----------------------------------------------------------+
+  | forkpg                                                    |
+  |   PostgreSQL hooks and localsvc client                    |
+  |                  |                                        |
+  |                  | shared-memory IPC                      |
+  |                  v                                        |
+  | local pagestored                                          |
+  |   standalone: serve through the local core and vendors    |
+  |   distributed: cache, route and forward to the owner      |
+  +----------+------------------------------+-----------------+
+             |                              | network
+             v                              v
+        local storage             WAL and storage services
+                                            |
+                                            v
+                                   durable storage vendors
+```
+
+In this document a *vendor* is a daemon-side implementation of a capability,
+such as persisting WAL or accessing immutable layers. A deployment selects
+compatible implementations. It can combine local and remote capabilities.
+
+## Who owns each decision?
+
+| Component | Responsibility |
+|---|---|
+| forkpg | Execute SQL, enforce MVCC, generate WAL, supply PostgreSQL state and invoke the local client at the required read, flush and recovery boundaries. |
+| Local pagestored | Own the IPC endpoint, handle request lifetime and backpressure, and serve locally or route to the authoritative service. Keep discovery, network retries and replica placement here or in downstream services. |
+| Pagestore core at the owner | Resolve timeline ancestry and page visibility, validate recovery coverage, publish branches, plan compaction and decide when history is safe to reclaim. |
+| Vendors | Implement the requested persistence, publication, ownership and I/O guarantees. Report completion, failure or an uncertain outcome. |
+
+PostgreSQL-specific work such as decoding WAL and running `rm_redo` can stay
+in a PostgreSQL worker. The daemon controls where storage requests go. A
+worker uses the same local interface wherever it runs. The client never
+selects a remote shard, votes on a WAL quorum or opens an object-store URI.
+
+## Deployment examples
+
+| Deployment | Compute-host daemon | Authoritative state and failure boundary |
+|---|---|---|
+| Local | Runs the core directly against local storage. POSIX is the reference path. SPDK supports a subset of functionality. | The local store owns the history it has persisted. Local sync relies on the device surviving. The current writer can still hold unarchived WAL. |
+| Local with an object tier | Keeps local ownership and caches or evicts verified immutable layers. | A remote layer protects those bytes. Recovering a lost host also requires the metadata, bootstrap state and WAL covering the recovery point. |
+| Distributed | Acts as a local proxy and cache. It routes requests to the current storage or WAL owner. | The WAL service protects the acknowledged prefix. The storage owner publishes recoverable history. Losing the compute cache must leave both intact. |
+
+Today the object tier uses a filesystem directory. A cloud object provider
+and replicated WAL are independent capabilities. Enabling one must never
+implicitly advertise the guarantees of the other.
+
+Standalone, compute proxy, storage owner and WAL service are logical roles.
+They can be colocated or run separately. A standalone request calls the
+core directly without a loopback RPC or a consensus round. In a distributed
+deployment many compute proxies can share one timeline. Only its designated
+authority may publish changes to a given resource. A proxy cache cannot
+advance a durable frontier or independently authorize GC.
+
+## Keep the local IPC boundary
+
+[`backend_localsvc.c`](backend_localsvc.c) uses a private channel in the
+daemon's [shared-memory protocol](pagestore_ipc.h). The read path can hand
+PostgreSQL a shared-memory file descriptor and offset so its usual read
+completion and page verification still run. Keep this path for every
+deployment. A network protocol belongs behind the daemon. A channel number,
+file descriptor or process ID has meaning only on the local host.
+
+Adding a vendor should require no IPC change. If a feature needs a new
+semantic operation, version it once for all deployments. For longer remote
+waits, preserve the short local fast path and provide bounded polling followed
+by interruptible waiting. Bound outstanding work and propagate backpressure.
+Cancellation stops a wait but cannot prove a remote mutation was rolled back.
+On reconnect, validate the daemon generation and the requested timeline
+incarnation before accepting a reply or reusing cached state.
+
+## Contracts shared by vendors
+
+Start with [`PsStorage`](pagestore_storage.h) for byte logs and
+[`PsLayerStore`](pagestore_layer_store.h) for immutable layers. Add a
+capability where a feature needs a stronger guarantee than those interfaces
+provide. The daemon validates required capabilities at configuration or
+attachment time and rejects unsupported operations before mutation. For
+example, a request requiring replicated durability cannot fall back to a
+local flush when a peer is unavailable.
+
+### WAL durability
+
+For a future synchronous WAL flush, forkpg supplies the timeline and target
+LSN at the PostgreSQL durability boundary. The local daemon returns success
+only when the entire prefix through that LSN is durable under the configured
+policy. A local vendor can sync the log. A replicated vendor must obtain
+durable quorum acknowledgement under the current writer epoch. Both permit
+grouping several waiters behind the same flush.
+
+Keep the acknowledged WAL prefix, materialization progress and remotely
+recoverable history distinct. A commit need not wait for image construction
+or object upload. WAL reclamation must still respect every consumer and
+recovery dependency. Today's [archive path](WAL_REDO.md) ships completed
+segments asynchronously. A synchronous guarantee requires integration with
+PostgreSQL WAL flush and recovery, including the open segment.
+
+### Publication, retries and ownership
+
+The core defines the preconditions for publication. A local vendor can use
+exclusive ownership and a durable manifest update. A distributed vendor
+must reject stale owners at the authority that applies the mutation, even
+if an old process resumes after a lease expires. Keep the writer or storage
+ownership epoch separate from the timeline incarnation and IPC channel
+generation. Each protects a different lifetime.
+
+For example, consider branch creation when the reply is lost.
+
+1. Protect the parent history needed at the selected fork point and validate
+   the page, WAL and PostgreSQL bootstrap state against that same view.
+2. Publish the child identity, ancestry, visibility limits and retention
+   dependencies together from the reader's perspective. A crash before
+   publication must leave the child unavailable.
+3. If the reply is lost, resolve the original operation at the authority.
+   An exact retry returns the existing result. A conflicting request fails.
+   A timeout alone cannot justify deleting the child or releasing its pins.
+4. Apply the same retention and ancestry rules during GC on either topology.
+   The vendor performs physical deletion only after the core authorizes it.
+
+This sequence defines the storage contract. The current local branch
+controller still coordinates a restricted writer and a materializer. Online
+branch creation needs a separate proof of a consistent historical cut.
+
+## Review checklist for a new feature
+
+- What does forkpg request over local IPC, and what does success mean?
+- Which state is authoritative, which is disposable, and which failures
+  must an acknowledged operation survive?
+- How do local and distributed vendors meet the same preconditions? Which
+  unsupported configurations must the daemon reject?
+- What happens if an owner changes, a reply is lost after publication, or
+  the caller retries while recovery or GC runs?
+- Can the same assertions run against the local implementation and a
+  fault-injecting vendor? Include a stale-owner case and a lost-reply case
+  for mutations. Verify that local execution adds no network dependency.
+
+Run the same behavioral tests against real distributed services as they
+become available. Fault injection can exercise the core's decisions early.
+Quorum durability and host-loss recovery require independent failure domains.
