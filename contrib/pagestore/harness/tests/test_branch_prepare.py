@@ -145,7 +145,13 @@ class BranchPrepareTests(unittest.TestCase):
         path.write_text(json.dumps(value))
         history = MODULE.History.load(path)
         self.assertEqual([c.new_timeline for c in history.bases()], [10, 11])
+        self.assertIsNone(history.retention_seconds)
+        path.write_text(json.dumps(dict(value, retention_seconds=86400)))
+        self.assertEqual(MODULE.History.load(path).retention_seconds, 86400)
         for override in (dict(schema=True), dict(timelines=[]), dict(timelines=[1, 1]),
+                         dict(retention_seconds=True), dict(retention_seconds=None),
+                         dict(retention_seconds=0), dict(retention_seconds=-5),
+                         dict(retention_seconds=60, timelines=[1]),
                          dict(timelines=[True]), dict(timelines=[1024]), dict(timelines=[0]),
                          dict(interval_seconds=False), dict(interval_seconds=0), dict(extra=1)):
             with self.subTest(override=override), self.assertRaises(MODULE.ConfigError):
@@ -209,6 +215,90 @@ class BranchPrepareTests(unittest.TestCase):
             self.assertEqual(sleep.call_args_list, [mock.call(30), mock.call(5)])
             with self.assertRaises(MODULE.OwnershipError):
                 history.run(False)
+
+    def retention_fixture(self):
+        history, bases, child = self.history_fixture()
+        for i, base in enumerate(bases):
+            self.history_receipt(base, f"0/{30 + i * 10}", history_ready_at=100 + i * 60)
+        return MODULE.replace(history, retention_seconds=60), bases, child
+
+    def test_history_retention_keeps_boundary_and_newer(self):
+        history, (first, boundary, recent), _ = self.retention_fixture()
+        with mock.patch.object(MODULE.time, "time", return_value=219), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql") as sql:
+            self.assertEqual(history.prune(), [])
+            self.assertEqual(history.capture_due(True), 60)
+            sql.assert_not_called()
+        with mock.patch.object(MODULE.time, "time", return_value=220), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["t", str(self.writer), "store", "live", "0/28",
+                                               "live", "t", "deleted"]):
+            self.assertEqual(history.prune(), [10])
+            self.assertEqual(history.prune(), [])
+        self.assertTrue(first.config.retired_file.exists())
+        self.assertIsNone(first.read_journal())
+        self.assertTrue(boundary.read_journal())
+        self.assertTrue(recent.read_journal())
+        recycled, due = history.next_capture()
+        self.assertEqual((recycled.new_timeline, recycled.new_incarnation, due), (10, 2, 280))
+        first.config.retired_file.write_text("{}")
+        with self.assertRaises(MODULE.BranchPrepareError):
+            history.next_capture()
+
+    def test_history_retention_rejects_broken_boundary(self):
+        history, (first, _, _), _ = self.retention_fixture()
+        with mock.patch.object(MODULE.time, "time", return_value=220), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["t", str(self.writer), "store", "deleted"]):
+            with self.assertRaisesRegex(MODULE.BranchPrepareError, "retention boundary"):
+                history.prune()
+        self.assertIsNone(first.read_journal()["intent"])
+
+    def test_history_pin_precedes_destination_journal_and_protects_retry(self):
+        history, (first, _, _), child = self.retention_fixture()
+        first.pending_clone(child.config, True)
+        first.pending_clone(child.config, True)
+        self.assertEqual(len(first.read_journal()["history_pending"]), 1)
+        self.assertEqual(history.choose(child, "0/90"), first.config)
+        with mock.patch.object(MODULE.time, "time", return_value=220), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["t", str(self.writer), "store", "live", "0/28"]):
+            self.assertEqual(history.prune(), [])
+        first.pending_clone(child.config, False)
+        self.assertNotIn("history_pending", first.read_journal())
+
+    def test_history_retirement_defers_owner_and_recovers_lost_reply(self):
+        history, (first, _, _), _ = self.retention_fixture()
+        first.writer_extension_schema = '"store"'
+        first.writer_sql = mock.Mock(side_effect=["live", "f", "live",
+                                                 MODULE.BranchPrepareError("lost reply")])
+        self.assertFalse(history.retire(first))
+        self.assertIsNone(first.read_journal()["intent"])
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "lost reply"):
+            history.retire(first)
+        self.assertEqual(first.read_journal()["intent"], "retire_history")
+        with mock.patch.object(MODULE.time, "time", return_value=120), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["t", str(self.writer), "store", "deleting", "deleting", "deleted"]):
+            self.assertEqual(history.prune(), [10])
+        self.assertEqual(next(history.bases()).new_incarnation, 2)
+
+    def test_history_refuses_unrelated_files_and_symlinks_before_retirement(self):
+        history, (first, _, _), _ = self.retention_fixture()
+        first.writer_extension_schema = '"store"'
+        first.writer_sql = mock.Mock(return_value="live")
+        root = first.config.prepared_dir
+        marker = root / "PG_VERSION"
+        marker.touch()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "unexpected history artifact"):
+            history.retire(first)
+        self.assertTrue(marker.exists())
+        marker.unlink()
+        (root / "pg_xact").symlink_to(self.writer, target_is_directory=True)
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "unsafe history artifact"):
+            history.retire(first)
+        self.assertIsNone(first.read_journal()["intent"])
+        self.assertTrue((self.writer / "PG_VERSION").exists())
 
     def test_config_is_strict_and_prepares_private_paths(self):
         config = MODULE.Config.load(self.write_config())

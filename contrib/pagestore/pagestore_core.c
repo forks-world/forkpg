@@ -29182,6 +29182,19 @@ timeline_begin_delete(uint32_t timeline, PsChannel *ch)
 	ch->result = PS_DELETE_REFUSE_INCARNATION;
 	if (ch->req_seq != incarnation || state == PS_TIMELINE_DELETED)
 		return -1;
+	/* Retirement runs under the lifecycle and admission write locks. Check
+	 * the sealed edge and absence of private writes at the deletion point. */
+	if (ch->is_redo == PS_RETIRE_HISTORY &&
+		(ps_storage != &PsStoragePosix || !ch->req_lsn ||
+		 timeline_shared_end(timeline) != ch->req_lsn ||
+		 timelines[timeline].branch_lsn != ch->req_lsn ||
+		 timelines[timeline].parent != (int) ch->parent_timeline ||
+		 timelines[timeline].parent_incarnation != ch->req_floor_lsn ||
+		 timeline_is_used(timeline) || wal_end_read(timeline)))
+	{
+		ch->result = PS_DELETE_REFUSE_INVALID;
+		return -1;
+	}
 	if (state == PS_TIMELINE_DELETING)
 	{
 		ch->result = PS_DELETE_REFUSE_STORAGE;

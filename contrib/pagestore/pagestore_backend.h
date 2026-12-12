@@ -251,6 +251,8 @@ extern bool pagestore_localsvc_timeline_info(uint32 timeline,
 	uint64 *parent_incarnation, int timeout_ms);
 extern uint8 pagestore_localsvc_begin_delete(uint32 timeline,
 	uint64 expected_incarnation);
+extern bool pagestore_localsvc_retire_history(uint32 timeline, uint64 incarnation,
+											 uint64 parent_incarnation, uint64 fork);
 extern uint8 pagestore_localsvc_begin_delete_reason(uint32 timeline,
 													uint64 expected_incarnation,
 													uint32 *reason);

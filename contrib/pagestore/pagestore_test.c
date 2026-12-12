@@ -6762,6 +6762,24 @@ op_share_wal(uint32_t child, uint64_t incarnation, uint64_t floor, uint64_t end)
 	return ch->status;
 }
 
+static int
+op_retire_history(uint32_t child, uint64_t token, uint64_t parent_token, uint64_t fork)
+{
+	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+
+	ch->opcode = PS_OP_BEGIN_DELETE;
+	ch->is_redo = PS_RETIRE_HISTORY;
+	ch->timeline = child;
+	ch->parent_timeline = 0;
+	ch->req_seq = token;
+	ch->req_floor_lsn = parent_token;
+	ch->req_lsn = fork;
+	cl_exec();
+	ch->is_redo = 0;
+	ch->req_floor_lsn = 0;
+	return ch->status;
+}
+
 static void
 run_shared_wal_suite(const char *daemon_path, const char *tmpbase)
 {
@@ -6789,6 +6807,22 @@ run_shared_wal_suite(const char *daemon_path, const char *tmpbase)
 	check(op_share_wal(1, 1, 1000, 1800) == PS_STATUS_OK, "seal overlapping interval");
 	check(op_share_wal(1, 1, 1000, 1800) == PS_STATUS_OK, "repeat exact seal");
 	check(op_share_wal(1, 1, 1000, 1801) != PS_STATUS_OK, "reject retarget");
+	check(op_retire_history(1, 1, 1, 1500) != PS_STATUS_OK, "keep sibling with later WAL");
+	check(op_retire_history(3, 1, 1, 1500) != PS_STATUS_OK, "keep ordinary branch");
+	op_create_branch_proven(4, 0, 1500);
+	check(op_share_wal(4, 1, 1200, 1500) == PS_STATUS_OK, "seal unused base");
+	check(op_retire_history(4, 2, 1, 1500) != PS_STATUS_OK, "fence stale snapshot generation");
+	check(op_retire_history(4, 1, 2, 1500) != PS_STATUS_OK, "fence stale parent generation");
+	check(op_retire_history(4, 1, 1, 1501) != PS_STATUS_OK, "fence wrong snapshot cut");
+	check(op_retention_set(4, PS_RETENTION_OWNER_READER, 4100, 1,
+						   PS_RETENTION_RESOURCE_PAGE_HISTORY, 1500) == PS_STATUS_OK, "pin snapshot");
+	check(op_retire_history(4, 1, 1, 1500) != PS_STATUS_OK, "retain pinned snapshot");
+	check(op_retention_drop(4, PS_RETENTION_OWNER_READER, 4100, 1) == PS_STATUS_OK, "unpin snapshot");
+	check(op_retire_history(4, 1, 1, 1500) == PS_STATUS_OK, "retire unpinned snapshot");
+	op_create_branch_proven(5, 0, 1500);
+	check(op_share_wal(5, 1, 1200, 1500) == PS_STATUS_OK, "seal exact-cut child");
+	op_wal_append(5, 1500, wal, 10);
+	check(op_retire_history(5, 1, 1, 1500) != PS_STATUS_OK, "retain child with private WAL");
 	check(op_wal_size(1) == 1800 && op_wal_size(2) == 1700, "independent WAL ends");
 	check(op_timeline_info(1, &parent, &fork) && parent == 0 && fork == 1500,
 		  "shared WAL keeps original page edge");

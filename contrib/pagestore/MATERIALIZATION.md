@@ -255,7 +255,7 @@ until a higher controller generation takes over.
 
 Use the installed controller with the same schema-2 configuration as the
 serialized flow below. Install the matching library and controller, upgrade
-the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.10'`, and
+the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.11'`, and
 let the materializer replay the upgrade before invoking the controller.
 
 ```sh
@@ -399,7 +399,7 @@ for one writer.
 
 ### Managed snapshot history
 
-Use the 1.10 controller and extension with a POSIX daemon advertising
+Use the 1.10 or later controller and extension with a POSIX daemon advertising
 `PS_FRONTEND_CAP_REUSE_BASE` and `PS_FRONTEND_CAP_SHARED_WAL`. Upgrade
 the daemon first. **Once a shared interval has been recorded, older daemons
 will refuse to open the store**, even after the timeline is retired.
@@ -408,7 +408,7 @@ The online topology and WAL replay restrictions above still apply.
 Start with a working schema-2 online configuration. Give the pool a dedicated
 directory, reserve unused timeline IDs and keep them separate from compute
 timelines. The controller replaces the template's `new_timeline` for each
-snapshot and uses its `new_incarnation` for all slots. The template path
+snapshot and uses its `new_incarnation` for the first use of each slot. The template path
 is relative to the history file.
 
 ```sh
@@ -426,7 +426,7 @@ configured interval after the last completion. The process releases the
 controller locks while sleeping and retries busy locks. Run the continuous
 materializer without a supervisor holding its lock during captures. Both
 commands try to finish an interrupted slot first. If recovery cannot prove
-the original cut, resolve that journal before continuing. When full, the
+the original cut, resolve that journal before continuing. By default, when full, the
 watcher reports exhaustion and exits successfully. A one-shot capture
 fails. Add fresh IDs to the configuration and restart to extend the pool.
 
@@ -456,8 +456,56 @@ prefix matches. The controller still copies the small bootstrap files.
 Retained history can grow even after the pool fills. Monitor capacity and
 retire unused timelines explicitly with `pagestore_delete_branch` and the
 correct incarnation after outstanding preparations finish. Deleting a
-snapshot leaves completed siblings' retention in place. The controller
-never deletes snapshots or reuses their directories automatically.
+snapshot leaves completed siblings' retention in place. Automatic retirement
+and reuse require an explicit retention policy.
+
+### Rolling retention for point-in-time recovery
+
+Upgrade the POSIX daemon, library and controller together, then update the
+writer extension to 1.11 and wait for materializer replay. Finish any
+interrupted clones created by older controllers before enabling retention.
+They have no durable registration in their source receipts. Keep snapshot
+slots exclusively for the controller. Never boot a compute on a pool slot.
+
+For a 24-hour recovery window with hourly snapshots, this example reserves
+26 timelines. Adjust the IDs to avoid existing timelines. When enabling the
+policy on an existing pool, keep the same template, IDs and directories.
+
+```sh
+jq '.retention_seconds=86400 | .timelines=[range(10;36)]' history.json >rolling.json
+pagestore_branch_prepare --history rolling.json --watch
+```
+
+`retention_seconds` is a positive integer and requires at least two slots.
+Allow one slot per capture interval within the window, one for the preceding
+snapshot and spare slots for delayed deletion or pinned clones. Both
+`--snapshot` and `--watch` apply the policy before capture. A full pool
+causes the watcher to wait and retry. A one-shot capture reports exhaustion.
+To run a single collection without capturing, use
+`pagestore_branch_prepare --history rolling.json --prune`. It returns
+the retired timeline IDs as JSON. This command deletes eligible snapshots.
+
+The cutoff uses the controller's wall clock and completed snapshot times.
+Keep clocks synchronized. The controller retains all snapshots newer than
+the cutoff and the highest fork LSN completed at or before it. It verifies
+that boundary snapshot and its WAL before retiring older bases. The window
+is a retention policy. Requests still use exact LSNs and require a snapshot
+and continuous WAL coverage. Enabling or extending the policy cannot
+recover history already removed.
+
+An unfinished clone holds a source reference until its own complete receipt
+is durable. Retry with the same configuration and target to release it.
+The daemon also defers deletion for registered owners and descendants.
+Completed siblings keep their independent parent WAL floors. Actual storage
+can therefore exceed the configured time window, and physical WAL reclamation
+runs separately in the daemon.
+
+The controller journals retirement, waits for `deleted` at the exact
+incarnation and removes only recognized bootstrap and SLRU artifacts. It
+renames the receipt to `pagestore_branch.retired.json` in the same slot.
+Leave this file in place. It supplies the preceding incarnation for the
+next capture. After an interrupted retirement rerun `--prune` with the same
+configuration. Avoid manual deletion or replacement of managed slots.
 
 ## Local serialized branch prepare
 

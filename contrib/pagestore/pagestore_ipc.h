@@ -381,6 +381,10 @@ typedef struct PsWalIndexEntry
  * and data contains the exclusive uint64_t end. */
 #define PS_BRANCH_SHARE_WAL UINT32_C(0x5348574c)
 #define PS_FRONTEND_CAP_SHARED_WAL (UINT32_C(1) << 11)
+/* BEGIN_DELETE for an unused history snapshot only. req_seq fences the
+ * child, req_floor_lsn the parent, req_lsn the sealed page and WAL cut. */
+#define PS_RETIRE_HISTORY UINT32_C(0x48524554)
+#define PS_FRONTEND_CAP_RETIRE_HISTORY (UINT32_C(1) << 12)
 #define PS_FRONTEND_CAP_REUSE_BASE (UINT32_C(1) << 10)
 #define PS_FRONTEND_CAP_BRANCH_SEQ (UINT32_C(1) << 1)
 #define PS_FRONTEND_CAP_ATOMIC_PINS (UINT32_C(1) << 2)

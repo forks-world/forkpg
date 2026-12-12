@@ -366,6 +366,10 @@ class Config:
     def prepared_lock_file(self) -> Path:
         return self.prepared_dir / ".pagestore-branch-prepare.lock"
 
+    @property
+    def retired_file(self) -> Path:
+        return self.prepared_dir / "pagestore_branch.retired.json"
+
 
 class OwnerLock:
     def __init__(self, path: Path, owner_name: str) -> None:
@@ -469,8 +473,8 @@ class BranchPreparer:
             "prepared_dir": str(self.config.prepared_dir),
         }
 
-    def read_journal(self) -> dict[str, Any] | None:
-        path = self.config.receipt_file
+    @staticmethod
+    def load_journal(path: Path) -> dict[str, Any] | None:
         try:
             file_stat = path.lstat()
             if not stat.S_ISREG(file_stat.st_mode) or path.is_symlink():
@@ -489,6 +493,12 @@ class BranchPreparer:
             artifact_schema.parse("branch_journal", value)
         except ArtifactError as error:
             raise BranchPrepareError(f"branch journal is invalid: {error}") from error
+        return value
+
+    def read_journal(self) -> dict[str, Any] | None:
+        value = self.load_journal(self.config.receipt_file)
+        if value is None:
+            return None
         if value.get("operation") != self.operation:
             raise BranchPrepareError("branch journal operation is invalid")
         if value.get("identity") != self.config_identity():
@@ -506,8 +516,14 @@ class BranchPreparer:
                 raise BranchPrepareError(f"branch journal {field} is invalid")
         if "history_ready_at" in value and (
                 not self.online or value["state"] != "complete" or "target_lsn" in value
+                or value["intent"] not in (None, "retire_history")
                 or type(value["history_ready_at"]) is not int or value["history_ready_at"] <= 0):
             raise BranchPrepareError("invalid history snapshot receipt")
+        if "history_pending" in value and (
+                "history_ready_at" not in value or value["intent"] is not None
+                or not isinstance(value["history_pending"], list)
+                or any(not isinstance(item, dict) for item in value["history_pending"])):
+            raise BranchPrepareError("invalid pending history clones")
         if "shared_wal" in value and (value["shared_wal"] is not True or "source_identity" not in value):
             raise BranchPrepareError("invalid shared WAL receipt")
         if ("target_lsn" in value or "target_record_lsn" in value
@@ -1913,7 +1929,8 @@ class BranchPreparer:
     def capture_history(self) -> dict[str, Any]:
         # A lost reply after the seal but before publication is an exact retry.
         if not self.read_journal() and any(
-                p != self.config.prepared_lock_file for p in self.config.prepared_dir.iterdir()):
+                p not in (self.config.prepared_lock_file, self.config.retired_file)
+                for p in self.config.prepared_dir.iterdir()):
             raise BranchPrepareError("a new history slot must be empty")
         receipt = self.execute()
         if receipt["state"] != "complete" or "target_lsn" in receipt:
@@ -1922,6 +1939,30 @@ class BranchPreparer:
         self.journal = receipt
         self.journal_update("complete", history_ready_at=math.ceil(time.time()))
         return dict(self.journal)
+
+    @staticmethod
+    def clone_key(child: Config) -> dict[str, Any]:
+        return dict(timeline=child.new_timeline, incarnation=child.new_incarnation,
+                    directory=str(child.prepared_dir))
+
+    def pending_clone(self, child: Config, add: bool) -> None:
+        """Caller holds the source directory lock and writer authority."""
+        if self.journal is None or "history_ready_at" not in self.journal:
+            return
+        pending = list(self.journal.get("history_pending", []))
+        key = self.clone_key(child)
+        if add and key not in pending:
+            pending.append(key)
+        elif not add and key in pending:
+            pending.remove(key)
+        else:
+            return
+        if pending:
+            self.journal_update(history_pending=pending)
+        else:
+            updated = dict(self.journal)
+            del updated["history_pending"]
+            self.write_journal(updated)
 
     def reuse_base(self, source: Config, existing: dict[str, Any] | None,
                    requested: str, *, shared: bool = False) -> dict[str, Any]:
@@ -1942,13 +1983,22 @@ class BranchPreparer:
             if existing.get("source_identity") != identity:
                 raise BranchPrepareError("branch is bound to another base")
             if existing["state"] in {"complete", "staging_wal"}:
-                return self.stage_target(existing, requested)
+                result = self.stage_target(existing, requested)
+                if source.receipt_file.exists():
+                    with OwnerLock(source.prepared_lock_file, "source prepared artifact directory"):
+                        current = self.load_journal(source.receipt_file)
+                        if current and current["identity"] == identity:
+                            base.journal = base.read_journal()
+                            base.pending_clone(self.config, False)
+                return result
         elif any(p != self.config.prepared_lock_file for p in self.config.prepared_dir.iterdir()):
             raise BranchPrepareError("reusing a base requires an empty destination directory")
         with OwnerLock(source.prepared_lock_file, "source prepared artifact directory"):
             receipt = base.read_journal()
-            if not receipt or receipt["state"] != "complete" or (shared and "history_ready_at" not in receipt):
+            if (not receipt or receipt["state"] != "complete" or receipt["intent"] is not None
+                    or (shared and "history_ready_at" not in receipt)):
                 raise BranchPrepareError("reusable base requires a completed online receipt")
+            base.journal = receipt
             if existing:
                 if existing["state"] != "cloning_base" or any(
                         receipt[k] != existing[k] for k in ("checkpoint_redo_lsn", "recovery_lsn", "fork_lsn")):
@@ -1964,11 +2014,14 @@ class BranchPreparer:
                 existing["source_identity"] = identity
                 if shared:
                     existing["shared_wal"] = True
-            return self.stage_target(existing, requested, source)
+            result = self.stage_target(existing, requested, base)
+            base.pending_clone(self.config, False)
+            return result
 
     def stage_target(self, existing: dict[str, Any], requested: str,
-                     source: Config | None = None) -> dict[str, Any]:
+                     base: BranchPreparer | None = None) -> dict[str, Any]:
         """Bind one exact WAL record end to a completed online snapshot."""
+        source = base.config if base else None
         if not re.fullmatch(r"[a-fA-F0-9]{1,8}/[a-fA-F0-9]{1,8}", requested):
             raise BranchPrepareError("expected --at-lsn X/Y")
         target = parse_lsn(requested)
@@ -2022,6 +2075,10 @@ class BranchPreparer:
             record = stage("0/0", source)
             if not self.valid_record(existing, record, target):
                 raise BranchPrepareError("unexpected WAL target record")
+            # A crash can strand a conservative pin. Retrying the same child
+            # finishes the clone and removes it after durable publication.
+            if base:
+                base.pending_clone(self.config, True)
             self.journal_update("cloning_base" if source else "staging_wal",
                                 "clone_base" if source else "stage_wal",
                                 target_lsn=requested, target_record_lsn=record)
@@ -2187,6 +2244,7 @@ class History:
     template: Config
     interval: int
     timelines: tuple[int, ...]
+    retention_seconds: int | None = None
 
     @classmethod
     def load(cls, path: Path) -> History:
@@ -2194,7 +2252,11 @@ class History:
             value = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise ConfigError(f"cannot load history configuration: {error}") from error
-        if (not isinstance(value, dict) or set(value) != {"schema", "template", "interval_seconds", "timelines"}
+        if (not isinstance(value, dict)
+                or set(value) - {"retention_seconds"} != {"schema", "template", "interval_seconds", "timelines"}
+                or ("retention_seconds" in value and
+                    (type(value["retention_seconds"]) is not int or value["retention_seconds"] < 1
+                     or not isinstance(value["timelines"], list) or len(value["timelines"]) < 2))
                 or type(value["schema"]) is not int or value["schema"] != 1
                 or not isinstance(value["template"], str) or not value["template"]
                 or type(value["interval_seconds"]) is not int or value["interval_seconds"] < 1
@@ -2205,14 +2267,26 @@ class History:
         template = Config.load(path.parent / value["template"])
         if template.parent_timeline in value["timelines"]:
             raise ConfigError("history pool must exclude its parent")
-        return cls(template, value["interval_seconds"], tuple(value["timelines"]))
+        return cls(template, value["interval_seconds"], tuple(value["timelines"]),
+                   value.get("retention_seconds"))
 
     def bases(self):
         for timeline in self.timelines:
             directory = self.template.prepared_dir / f"snapshot-{timeline}"
             if directory.is_symlink():
                 raise ConfigError("history snapshot directory cannot be a symlink")
-            yield replace(self.template, new_timeline=timeline, prepared_dir=directory)
+            config = replace(self.template, new_timeline=timeline, prepared_dir=directory)
+            retired = BranchPreparer.load_journal(config.retired_file)
+            if retired:
+                token = retired["identity"].get("new_incarnation") if isinstance(retired["identity"], dict) else None
+                if (type(token) is not int or not config.new_incarnation <= token < (1 << 63) - 1
+                        or retired["operation"] != ONLINE_OPERATION or retired["state"] != "complete"
+                        or "history_ready_at" not in retired or retired["intent"] != "retire_history"
+                        or retired["identity"] != BranchPreparer(
+                            replace(config, new_incarnation=token), online=True).config_identity()):
+                    raise BranchPrepareError("invalid retired snapshot identity")
+                config = replace(config, new_incarnation=token + 1)
+            yield config
 
     def choose(self, child: BranchPreparer, target: str) -> Config:
         # Bind retries to the durable choice even if a newer base was captured.
@@ -2229,12 +2303,23 @@ class History:
         for config in self.bases():
             base = BranchPreparer(config, online=True)
             if prior:
+                # A published sibling has its own WAL dependency. A receipt
+                # retry needs only the identity of the original incarnation.
+                if prior["state"] == "complete" and prior.get("shared_wal"):
+                    token = prior["source_identity"].get("new_incarnation")
+                    if type(token) is int and 0 < token < config.new_incarnation:
+                        config = replace(config, new_incarnation=token)
+                        base = BranchPreparer(config, online=True)
                 if prior.get("source_identity") == base.config_identity():
                     return config
                 continue
             receipt = base.read_journal()
-            if not receipt or "history_ready_at" not in receipt:
+            if not receipt or "history_ready_at" not in receipt or receipt["intent"]:
                 continue
+            # The source pin is published just before the destination
+            # journal. A lost write between the two must not strand the pin.
+            if child.clone_key(child.config) in receipt.get("history_pending", []):
+                return config
             fork = parse_lsn(receipt["fork_lsn"])
             if fork <= parse_lsn(target):
                 candidates.append((fork, config.new_timeline, config))
@@ -2249,6 +2334,144 @@ class History:
                         f"FROM {state}({config.new_timeline})")) == "t":
                     return config
         raise BranchPrepareError("no live history snapshot at or before the requested LSN")
+
+    @staticmethod
+    def bundle_paths(config: Config) -> tuple[list[Path], list[Path]]:
+        # Only clean the prepared SLRU layout. Never recursively remove an
+        # arbitrary directory, follow links, or touch a compute's PGDATA.
+        root = config.prepared_dir
+        files = []
+        directories = []
+
+        def inspect(directory: Path) -> None:
+            for path in directory.iterdir():
+                relative = str(path.relative_to(root))
+                if path.is_symlink() or path.stat().st_dev != root.stat().st_dev:
+                    raise BranchPrepareError(f"unsafe history artifact: {path}")
+                if path.is_dir() and relative in {"pg_multixact", "pg_multixact/offsets",
+                                                  "pg_multixact/members", "pg_xact", "pg_commit_ts"}:
+                    inspect(path)
+                    directories.append(path)
+                elif path.is_file() and (relative in {"pagestore_branch.manifest", "pagestore_branch.bootstrap"}
+                                         or re.fullmatch(r"(pg_xact|pg_commit_ts|pg_multixact/(offsets|members))/[0-9A-F]{4,16}", relative)):
+                    files.append(path)
+                elif not path.is_file() or path not in (config.receipt_file, config.prepared_lock_file,
+                                                         config.retired_file):
+                    raise BranchPrepareError(f"unexpected history artifact: {path}")
+
+        inspect(root)
+        return files, directories
+
+    @staticmethod
+    def remove_bundle(config: Config) -> None:
+        root = config.prepared_dir
+        files, directories = History.bundle_paths(config)
+        for path in files:
+            path.unlink()
+        for path in directories:
+            path.rmdir()
+        # Keep one checksummed predecessor per slot. The atomic rename
+        # publishes the next incarnation only after the old files are gone.
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+            os.replace(config.receipt_file, config.retired_file)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def snapshot_state(base: BranchPreparer) -> str:
+        state = base.extension_function(base.writer_extension_schema, "pagestore_timeline_state")
+        result = last_output_line(base.writer_sql(
+            f"SELECT state FROM {state}({base.config.new_timeline}) "
+            f"WHERE incarnation = {base.config.new_incarnation}"))
+        if result not in ("live", "deleting", "deleted"):
+            raise BranchPrepareError("invalid snapshot timeline state")
+        return result
+
+    def retire(self, base: BranchPreparer) -> bool:
+        config = base.config
+        with OwnerLock(config.prepared_lock_file, "history directory"):
+            receipt = base.read_journal()
+            if not receipt or receipt != base.journal or receipt.get("history_pending"):
+                return False
+            state = self.snapshot_state(base)
+            if state == "live":
+                self.bundle_paths(config)
+                base.journal_update(intent="retire_history")
+                retire = base.extension_function(base.writer_extension_schema,
+                                                 "pagestore_retire_history_snapshot")
+                args = [sql_literal(str(config.prepared_dir)), str(config.new_timeline),
+                        str(config.parent_timeline), str(config.new_incarnation),
+                        sql_literal(receipt["checkpoint_redo_lsn"]), sql_literal(receipt["recovery_lsn"]),
+                        sql_literal(receipt["fork_lsn"])]
+                result = last_output_line(base.writer_sql(f"SELECT {retire}({', '.join(args)})"))
+                if result == "f":
+                    base.journal_update(intent=None)
+                    return False
+                if result != "t":
+                    raise BranchPrepareError("unexpected snapshot retirement result")
+            elif receipt["intent"] != "retire_history":
+                raise BranchPrepareError("snapshot was deleted outside history management")
+            if state != "deleted":
+                base.wait_until("snapshot deletion", lambda: self.snapshot_state(base) == "deleted")
+            self.remove_bundle(config)
+            return True
+
+    def prune_locked(self) -> list[int]:
+        if self.retention_seconds is None:
+            return []
+        cutoff = math.floor(time.time()) - self.retention_seconds
+        eligible = []
+        retiring = []
+        for config in self.bases():
+            base = BranchPreparer(config, online=True)
+            receipt = base.read_journal()
+            if not receipt or "history_ready_at" not in receipt:
+                continue
+            base.journal = receipt
+            if receipt["intent"] == "retire_history":
+                retiring.append(base)
+            elif receipt["history_ready_at"] <= cutoff:
+                eligible.append((parse_lsn(receipt["fork_lsn"]), config.new_timeline, base))
+        if not retiring and len(eligible) < 2:
+            return []
+        writer = BranchPreparer(self.template, online=True)
+        writer.validate_recovery_writer(private=False)
+        if last_output_line(writer.writer_sql("SHOW data_directory")) != str(self.template.writer_data_dir):
+            raise BranchPrepareError("history retention requires the configured writer data directory")
+        schema = writer.extension_schema(writer.writer_sql, "writer")
+        retired = []
+        for base in retiring:
+            # Resolve a lost reply even if the configured window widened.
+            # A LIVE timeline must qualify under the current policy again.
+            base.writer_extension_schema = schema
+            if self.snapshot_state(base) == "live":
+                if base.journal["history_ready_at"] <= cutoff:
+                    eligible.append((parse_lsn(base.journal["fork_lsn"]), base.config.new_timeline, base))
+            elif self.retire(base):
+                retired.append(base.config.new_timeline)
+        if len(eligible) < 2:
+            return retired
+        # A restore at the start of the window can require a strictly
+        # older snapshot. Prove the newest such base before retiring any.
+        eligible.sort()
+        anchor = eligible[-1][2]
+        anchor.writer_extension_schema = schema
+        if anchor.journal["intent"] or self.snapshot_state(anchor) != "live":
+            raise BranchPrepareError("no live snapshot covering the retention boundary")
+        anchor.bind_shared_wal(anchor.journal)
+        for _, timeline, base in eligible[:-1]:
+            base.writer_extension_schema = schema
+            if self.retire(base):
+                retired.append(timeline)
+        return retired
+
+    def prune(self) -> list[int]:
+        with OwnerLock(self.template.retention_authority_lock_file, "retention owner authority"), \
+                OwnerLock(self.template.lock_file, "branch prepare"):
+            return self.prune_locked()
 
     def next_capture(self) -> tuple[Config | None, int]:
         available = None
@@ -2267,8 +2490,11 @@ class History:
     def capture_due(self, watch: bool) -> float | None:
         with OwnerLock(self.template.retention_authority_lock_file, "retention owner authority"), \
                 OwnerLock(self.template.lock_file, "branch prepare"):
+            self.prune_locked()
             config, due = self.next_capture()
             if not config:
+                if watch and self.retention_seconds is not None:
+                    return min(self.interval, 60)
                 if watch:
                     print("history pool exhausted", file=sys.stderr)
                     return None
@@ -2307,7 +2533,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--history", type=Path, help="select a retained snapshot from this history pool")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--snapshot", action="store_true", help="capture one history snapshot now")
-    mode.add_argument("--watch", action="store_true", help="capture periodically until the pool is full")
+    mode.add_argument("--watch", action="store_true", help="capture periodically and apply configured retention")
+    mode.add_argument("--prune", action="store_true", help="retire expired snapshots without capturing")
     parser.add_argument("--check-config", action="store_true")
     parser.add_argument("--from-base", type=Path, metavar="SOURCE_CONFIG",
                         help="reuse a completed online snapshot on a new timeline with --at-lsn")
@@ -2332,12 +2559,16 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGINT, cancel)
         signal.signal(signal.SIGTERM, cancel)
         history = History.load(args.history) if args.history else None
-        if args.snapshot or args.watch:
+        if args.snapshot or args.watch or args.prune:
             if (not history or args.config or args.at_lsn or args.from_base or args.online
                     or args.verify_seed_against_materializer):
-                raise ConfigError("use --history PATH with --snapshot or --watch alone")
+                raise ConfigError("use --history PATH with --snapshot, --watch or --prune alone")
+            if args.prune and history.retention_seconds is None:
+                raise ConfigError("--prune requires retention_seconds")
             if args.check_config:
                 print("ok")
+            elif args.prune:
+                print(json.dumps({"retired": history.prune()}))
             else:
                 history.run(args.watch)
             return 0

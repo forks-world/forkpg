@@ -2502,6 +2502,7 @@ pagestore_localsvc_begin_delete_reason(uint32 timeline,
 	uint8		status;
 
 	ch->opcode = PS_OP_BEGIN_DELETE;
+	ch->is_redo = 0;
 	ch->timeline = timeline;
 	ch->req_seq = expected_incarnation;
 	ch->result = PS_DELETE_REFUSE_UNAVAILABLE;
@@ -2509,6 +2510,31 @@ pagestore_localsvc_begin_delete_reason(uint32 timeline,
 	if (reason != NULL)
 		*reason = status == PS_STATUS_OK ? 0 : ch->result;
 	return status;
+}
+
+bool
+pagestore_localsvc_retire_history(uint32 timeline, uint64 incarnation,
+								 uint64 parent_incarnation, uint64 fork)
+{
+	PsChannel  *ch = ls_chan();
+
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_RETIRE_HISTORY))
+		ereport(ERROR, (errmsg("pagestore daemon does not support history retirement")));
+	ch->opcode = PS_OP_BEGIN_DELETE;
+	ch->is_redo = PS_RETIRE_HISTORY;
+	ch->timeline = timeline;
+	ch->parent_timeline = pagestore_localsvc_timeline();
+	ch->req_floor_lsn = parent_incarnation;
+	ch->req_seq = incarnation;
+	ch->req_lsn = fork;
+	ch->result = PS_DELETE_REFUSE_UNAVAILABLE;
+	if (ls_exec_wait(ch, 0) == PS_STATUS_OK)
+		return true;
+	if (ch->result == PS_DELETE_REFUSE_OWNER || ch->result == PS_DELETE_REFUSE_DESCENDANT)
+		return false;
+	ereport(ERROR, (errmsg("pagestore refused history retirement for timeline %u (reason %u)",
+						   timeline, ch->result)));
+	return false;
 }
 
 bool

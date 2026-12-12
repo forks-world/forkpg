@@ -321,7 +321,7 @@ assert_eq "$api_count" "9" "1.6 exposes the branch, retention and timeline lifec
 assert_eq "$("${WP[@]}" -c "SELECT extversion FROM pg_extension WHERE extname = 'pagestore';")" "1.6" \
 	"fresh extension install uses version 1.6"
 if [ "$ONLINE" = --online ]; then
-	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.10';
+	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.11';
 		CREATE TABLE online_stream(id int PRIMARY KEY, before_lsn pg_lsn);" >/dev/null ||
 		fail "could not upgrade to the online branch API"
 fi
@@ -1111,8 +1111,30 @@ PYCFG
 				PAGESTORE_TEST_FAULT_SCENARIO=mvp-golden PAGESTORE_TEST_FAULT_SEED=1 \
 				PAGESTORE_TEST_FAULT_OPERATION=clone-crash "${cmd[@]}"
 			assert_eq "$?" 88 "controller crashed preparing sibling $timeline at $fault"
+			if [ -n "$HISTORY" ] && [ "$timeline" = 2 ]; then
+				sed 's/"schema":1/"schema":1,"retention_seconds":1/' "$history" >"$TMPROOT/rolling.json"
+				rolling="$TMPROOT/rolling.json"
+				sleep 2
+				assert_eq "$("$BRANCHPREP" --history "$rolling" --prune)" '{"retired": []}' \
+					"interrupted clone protects an expired snapshot"
+			fi
 		fi
 		"${cmd[@]}" >"$config.out" || fail "could not reuse base on timeline $timeline"
+		if [ -n "$HISTORY" ] && [ "$timeline" = 2 ]; then
+			assert_eq "$("$BRANCHPREP" --history "$rolling" --prune)" '{"retired": [10]}' \
+				"retire the expired base and preserve the window boundary"
+			assert_eq "$("${WP[@]}" -c "SELECT state FROM pagestore_ext.pagestore_timeline_state(10)")" \
+				deleted "expired snapshot is deleted before reuse"
+			"$BRANCHPREP" --history "$rolling" --snapshot >"$TMPROOT/recycled.json" ||
+				fail "could not recycle expired history slot"
+			assert_eq "$("${WP[@]}" -c "SELECT state || ':' || incarnation FROM pagestore_ext.pagestore_timeline_state(10)")" \
+				live:2 "recycled snapshot uses the next incarnation"
+		elif [ -n "$HISTORY" ] && [ "$timeline" = 4 ]; then
+			"$BRANCHPREP" --history "$rolling" --snapshot >"$TMPROOT/automatic.json" ||
+				fail "automatic retirement before capture failed"
+			assert_eq "$("${WP[@]}" -c "SELECT state || ':' || incarnation FROM pagestore_ext.pagestore_timeline_state(11)")" \
+				live:2 "automatic retention rotates the other slot"
+		fi
 		"${cmd[@]}" >"$config.retry" || fail "sibling retry failed"
 		cmp "$config.out" "$config.retry" || fail "retry changed the sibling receipt"
 		target_record=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target_record_lsn"])' <"$config.out")

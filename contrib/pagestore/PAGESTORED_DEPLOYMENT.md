@@ -168,6 +168,23 @@ The authority must restore these bounds and dependencies before serving
 reads or starting GC after failover. Scheduling and selecting a snapshot
 do not require a separate forkpg transport.
 
+[Rolling retention](MATERIALIZATION.md#rolling-retention-for-point-in-time-recovery)
+requires `PS_FRONTEND_CAP_RETIRE_HISTORY`. The controller selects expired
+snapshots, preserves the predecessor covering the window boundary and
+records unfinished clones in their source receipts. The POSIX vendor
+checks the exact parent and child incarnations, sealed fork, absence of
+private writes, descendants and retention owners while holding the lifecycle
+and admission locks. The controller waits for durable deletion before
+recycling the timeline ID with a higher incarnation.
+
+A distributed implementation must serialize source references and
+retirement at the metadata authority across controllers. Fence stale
+owners through deletion and slot reuse, preserve independent sibling
+dependencies, and resolve lost replies by incarnation. A local file lock
+only coordinates controllers sharing that lock. A vendor lacking these
+guarantees must leave the capability clear. The client never falls back
+to an unrestricted branch delete.
+
 ## Review checklist for a new feature
 
 - What does forkpg request over local IPC, and what does success mean?
