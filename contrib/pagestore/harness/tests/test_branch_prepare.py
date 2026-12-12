@@ -118,6 +118,98 @@ class BranchPrepareTests(unittest.TestCase):
         )
         return path
 
+    def history_fixture(self):
+        template = MODULE.Config.load(self.write_config())
+        history = MODULE.History(template, 60, (10, 11, 12))
+        bases = []
+        for config in history.bases():
+            config.prepared_dir.mkdir(mode=0o700)
+            bases.append(MODULE.BranchPreparer(config, online=True))
+        child = MODULE.BranchPreparer(MODULE.Config.load(self.write_config(
+            prepared_dir=str(self.root / "child"), new_timeline=2)), online=True)
+        child.extension_schema = mock.Mock(return_value='"store"')
+        child.writer_sql = mock.Mock(return_value="t")
+        return history, bases, child
+
+    def history_receipt(self, base, fork="0/30", **updates):
+        receipt = dict(base.new_journal(), state="complete", intent=None,
+                       checkpoint_redo_lsn="0/10", checkpoint_end_lsn="0/20",
+                       recovery_lsn="0/28", fork_lsn=fork)
+        base.write_journal(dict(receipt, **updates))
+        return base.read_journal()
+
+    def test_history_config_resolves_template_and_checks_pool(self):
+        path = self.root / "history.json"
+        value = dict(schema=1, template=self.write_config().name,
+                     interval_seconds=60, timelines=[10, 11])
+        path.write_text(json.dumps(value))
+        history = MODULE.History.load(path)
+        self.assertEqual([c.new_timeline for c in history.bases()], [10, 11])
+        for override in (dict(schema=True), dict(timelines=[]), dict(timelines=[1, 1]),
+                         dict(timelines=[True]), dict(timelines=[1024]), dict(timelines=[0]),
+                         dict(interval_seconds=False), dict(interval_seconds=0), dict(extra=1)):
+            with self.subTest(override=override), self.assertRaises(MODULE.ConfigError):
+                path.write_text(json.dumps(dict(value, **override)))
+                MODULE.History.load(path)
+
+    def test_history_selects_latest_live_snapshot_inclusively(self):
+        history, (first, second, unfinished), child = self.history_fixture()
+        self.history_receipt(first, history_ready_at=100)
+        self.history_receipt(second, "0/60", history_ready_at=200)
+        self.history_receipt(unfinished, "0/80")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "no live"):
+            history.choose(child, "0/2F")
+        child.writer_sql.assert_not_called()
+        self.assertEqual(history.choose(child, "0/30"), first.config)
+        self.assertEqual(history.choose(child, "0/90"), second.config)
+        child.writer_sql.side_effect = ["f", "t"]
+        self.assertEqual(history.choose(child, "0/90"), first.config)
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "reserved"):
+            history.choose(first, "0/90")
+
+    def test_history_retry_keeps_chosen_source_and_mode(self):
+        history, (first, second, _), child = self.history_fixture()
+        self.history_receipt(first, history_ready_at=100)
+        prior = self.history_receipt(child, state="cloning_base", shared_wal=True,
+                                     source_identity=first.config_identity(),
+                                     target_record_lsn="0/88", target_lsn="0/00000090")
+        self.history_receipt(second, "0/60", history_ready_at=200)
+        self.assertEqual(history.choose(child, "0/90"), first.config)
+        child.writer_sql.assert_not_called()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "original snapshot"):
+            MODULE.History(history.template, 60, (11,)).choose(child, "0/90")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "WAL mode"):
+            child.reuse_base(first.config, prior, "0/90")
+
+    def test_history_resume_unpublished_snapshot_before_empty_slot(self):
+        history, (first, unused, interrupted), _ = self.history_fixture()
+        self.history_receipt(first, history_ready_at=100)
+        with mock.patch.object(MODULE.time, "time", return_value=125):
+            self.assertEqual(history.capture_due(True), 35)
+        interrupted.execute = mock.Mock(return_value=self.history_receipt(interrupted, "0/60"))
+        interrupted.bind_shared_wal = mock.Mock(side_effect=MODULE.BranchPrepareError("lost reply"))
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "lost reply"):
+            interrupted.capture_history()
+        self.assertNotIn("history_ready_at", interrupted.read_journal())
+        self.assertEqual(history.next_capture(), (interrupted.config, 0))
+        interrupted.bind_shared_wal.side_effect = None
+        with mock.patch.object(MODULE.time, "time", return_value=200):
+            interrupted.capture_history()
+        self.assertEqual(history.next_capture(), (unused.config, 260))
+
+    def test_history_watch_defers_busy_capture_and_exits_on_exhaustion(self):
+        history, (first, _, _), _ = self.history_fixture()
+        (first.config.prepared_dir / "existing").touch()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "must be empty"):
+            first.capture_history()
+        busy = MODULE.OwnershipError("busy")
+        with mock.patch.object(MODULE.History, "capture_due", side_effect=[busy, 5, None, busy]), \
+                mock.patch.object(MODULE.time, "sleep") as sleep, contextlib.redirect_stderr(io.StringIO()):
+            history.run(True)
+            self.assertEqual(sleep.call_args_list, [mock.call(30), mock.call(5)])
+            with self.assertRaises(MODULE.OwnershipError):
+                history.run(False)
+
     def test_config_is_strict_and_prepares_private_paths(self):
         config = MODULE.Config.load(self.write_config())
         self.assertEqual(config.new_timeline, 1)

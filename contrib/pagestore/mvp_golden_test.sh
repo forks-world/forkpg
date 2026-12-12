@@ -24,12 +24,17 @@ BUILD=$(CDPATH= cd -- "$BUILD" && pwd) || {
 }
 ONLINE=${2:-}
 AT_LSN=
+HISTORY=
+if [ "$ONLINE" = --history ]; then
+	HISTORY=yes
+	ONLINE=--at-lsn
+fi
 if [ "$ONLINE" = --at-lsn ]; then
 	AT_LSN=yes
 	ONLINE=--online
 fi
 if [ -n "$ONLINE" ] && [ "$ONLINE" != --online ]; then
-	echo "usage: $0 BUILD [--online|--at-lsn]" >&2
+	echo "usage: $0 BUILD [--online|--at-lsn|--history]" >&2
 	exit 2
 fi
 PGCTL=$(find "$BUILD/tmp_install" -path '*/bin/pg_ctl' -type f 2>/dev/null | head -1)
@@ -316,7 +321,7 @@ assert_eq "$api_count" "9" "1.6 exposes the branch, retention and timeline lifec
 assert_eq "$("${WP[@]}" -c "SELECT extversion FROM pg_extension WHERE extname = 'pagestore';")" "1.6" \
 	"fresh extension install uses version 1.6"
 if [ "$ONLINE" = --online ]; then
-	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.9';
+	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.10';
 		CREATE TABLE online_stream(id int PRIMARY KEY, before_lsn pg_lsn);" >/dev/null ||
 		fail "could not upgrade to the online branch API"
 fi
@@ -765,6 +770,13 @@ assert_eq "$("${MP[@]}" -c "SELECT pg_is_in_recovery();")" "t" \
 fi
 
 if [ -n "$AT_LSN" ]; then
+	if [ -n "$HISTORY" ]; then
+		history="$TMPROOT/history.json"
+		sed "s|$PREPARED|$TMPROOT/history|" "$BRANCH_CONFIG" >"$TMPROOT/template.json"
+		echo '{"schema":1,"interval_seconds":1,"timelines":[10,11],"template":"template.json"}' >"$history"
+		"$BRANCHPREP" --history "$history" --snapshot >"$TMPROOT/first.json" ||
+			fail "initial history snapshot failed"
+	fi
 	# Roll back a subtransaction and an entire transaction. Keep a second
 	# backend's uncommitted changes in the WAL prefix through the target.
 	"${WP[@]}" >/dev/null <<'SQL' || fail "mixed branch workload failed"
@@ -779,6 +791,14 @@ INSERT INTO bulk_cut VALUES (2,'replacement'), (3,'third')
 ON CONFLICT (id) DO UPDATE SET note = excluded.note;
 SQL
 	early_lsn=$("${WP[@]}" -c "SELECT pg_current_wal_flush_lsn()")
+	if [ -n "$HISTORY" ]; then
+		"$BRANCHPREP" --history "$history" --watch >"$TMPROOT/second.json" ||
+			fail "periodic history capture failed"
+		if "$BRANCHPREP" --history "$history" --snapshot >/dev/null 2>&1; then
+			fail "history overwrote a reserved base"
+		fi
+		echo "ok   - history scheduler captured two independent snapshots"
+	fi
 	"${WP[@]}" >/dev/null <<'SQL' || fail "second segment workload failed"
 SELECT pg_switch_wal();
 CREATE TABLE cut_data(id int PRIMARY KEY, payload text);
@@ -1072,30 +1092,45 @@ import json, sys
 with open(sys.argv[1]) as f:
     print(json.dumps(dict(json.load(f), prepared_dir=sys.argv[2], new_timeline=int(sys.argv[3]))))
 PYCFG
-		cmd=("$BRANCHPREP" --from-base "$BRANCH_CONFIG" --config "$config" --at-lsn "$target")
-		if [ "$timeline" = 2 ]; then
-			mkdir -m 700 "$TMPROOT/clone-fault" || fail "clone fault setup"
-			printf 'arm\n' >"$TMPROOT/clone-fault/arm"
+		if [ -n "$HISTORY" ]; then
+			cmd=("$BRANCHPREP" --history "$history" --config "$config" --at-lsn "$target")
+		else
+			cmd=("$BRANCHPREP" --from-base "$BRANCH_CONFIG" --config "$config" --at-lsn "$target")
+		fi
+		if [ "$timeline" = 2 ] || { [ -n "$HISTORY" ] && [ "$timeline" = 3 ]; }; then
+			local fault=branch_prepare.after_prepared_receipt
+			if [ "$timeline" = 3 ]; then
+				fault=branch_prepare.before_prepared_receipt
+			fi
+			mkdir -m 700 "$TMPROOT/clone-fault-$timeline" || fail "clone fault setup"
+			printf 'arm\n' >"$TMPROOT/clone-fault-$timeline/arm"
 			env -u PAGESTORE_TEST_FAULT_OPERATION_ID -u PAGESTORE_TEST_FAULT_WATCHDOG_MS \
-				PAGESTORE_TEST_FAULT_NAME=branch_prepare.after_prepared_receipt \
+				PAGESTORE_TEST_FAULT_NAME="$fault" \
 				PAGESTORE_TEST_FAULT_ACTION=crash PAGESTORE_TEST_FAULT_HIT=1 \
-				PAGESTORE_TEST_FAULT_DIR="$TMPROOT/clone-fault" \
+				PAGESTORE_TEST_FAULT_DIR="$TMPROOT/clone-fault-$timeline" \
 				PAGESTORE_TEST_FAULT_SCENARIO=mvp-golden PAGESTORE_TEST_FAULT_SEED=1 \
 				PAGESTORE_TEST_FAULT_OPERATION=clone-crash "${cmd[@]}"
-			assert_eq "$?" 88 "controller crashed after sibling publication"
+			assert_eq "$?" 88 "controller crashed preparing sibling $timeline at $fault"
 		fi
 		"${cmd[@]}" >"$config.out" || fail "could not reuse base on timeline $timeline"
 		"${cmd[@]}" >"$config.retry" || fail "sibling retry failed"
 		cmp "$config.out" "$config.retry" || fail "retry changed the sibling receipt"
 		target_record=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target_record_lsn"])' <"$config.out")
+		if [ -n "$HISTORY" ]; then
+			local checkpoint_redo checkpoint_lsn fork_lsn chosen
+			read -r checkpoint_redo checkpoint_lsn fork_lsn chosen < <(
+				python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["shared_wal"]; print(j["checkpoint_redo_lsn"],j["recovery_lsn"],j["fork_lsn"],j["source_identity"]["new_timeline"])' <"$config.out")
+			assert_eq "$chosen" "$((timeline == 2 ? 10 : 11))" "newest history snapshot at or before target $target"
+		fi
 		prepare_branch_cluster "$timeline"
 		install_branch_bootstrap "$timeline" >/dev/null || fail "sibling install failed"
 		"$BIN/pg_ctl" -D "$BRANCH" -l "$BRANCH/branch.log" -w start >/dev/null 2>&1 ||
 			fail "sibling $timeline did not boot"
 		wait_branch_promotion || fail "sibling failed to promote"
+		assert_eq "$("${BP[@]}" -c "SELECT pagestore_ext.pagestore_shipped_wal_lsn()")" "$target" "sibling has an exact WAL boundary"
 		assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id=3")" 0 "sibling excludes source-local writes"
 		assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM bulk_cut")" 3 "sibling replays the common WAL prefix"
-		if [ "$timeline" = 2 ]; then
+		if [ "$timeline" != 3 ]; then
 			assert_eq "$("${BP[@]}" -c "SELECT to_regclass('cut_data') IS NULL")" t "earlier sibling excludes later DDL"
 		else
 			assert_eq "$("${BP[@]}" -c "SELECT payload FROM cut_data WHERE id=2")" late "later sibling includes the parent commit"
@@ -1107,6 +1142,10 @@ PYCFG
 	}
 	exercise_sibling 2 "$early_lsn"
 	exercise_sibling 3 "$late_lsn"
+	if [ -n "$HISTORY" ]; then
+		exact=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["fork_lsn"])' <"$TMPROOT/second.json")
+		exercise_sibling 4 "$exact"
+	fi
 	cmp "$TMPROOT/staged.json" <("$BRANCHPREP" --config "$BRANCH_CONFIG" --at-lsn "$target_lsn") ||
 		fail "base receipt changed during sibling preparation"
 	assert_eq "$("${BP[@]}" -c "SELECT note FROM mvp_golden WHERE id=3")" branch_local "active source stays independent"

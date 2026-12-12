@@ -6742,6 +6742,102 @@ op_create_branch_proven(uint32_t child, uint32_t parent, uint64_t lsn)
 }
 
 static int
+op_share_wal(uint32_t child, uint64_t incarnation, uint64_t floor, uint64_t end)
+{
+	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+
+	ch->opcode = PS_OP_CREATE_BRANCH;
+	ch->is_redo = PS_BRANCH_SHARE_WAL;
+	ch->timeline = child;
+	ch->parent_timeline = 0;
+	ch->req_seq = 1;
+	ch->incarnation = incarnation;
+	ch->req_lsn = 1500;
+	ch->req_floor_lsn = floor;
+	ch->datalen = sizeof(end);
+	memcpy(ch->data, &end, sizeof(end));
+	cl_exec();
+	ch->is_redo = 0;
+	ch->req_floor_lsn = 0;
+	return ch->status;
+}
+
+static void
+run_shared_wal_suite(const char *daemon_path, const char *tmpbase)
+{
+	char		shm[64], store[256];
+	unsigned char wal[1000], buf[1000];
+	uint64_t	floor = 0, fork;
+	uint32_t	parent;
+	pid_t		pid;
+
+	snprintf(shm, sizeof(shm), "/pstest_%d_shared", (int) getpid());
+	snprintf(store, sizeof(store), "%s/store_shared", tmpbase);
+	memset(wal, 0x31, sizeof(wal));
+	pid = spawn_daemon(daemon_path, shm, store, 8192, test_nshards);
+	check(wait_ready(shm, 8192) & PS_FRONTEND_CAP_SHARED_WAL, "daemon supports shared WAL");
+	client_attach(shm, 8192);
+	op_wal_append(0, 1000, wal, sizeof(wal));
+	op_create_branch_proven(1, 0, 1500);
+	op_create_branch_proven(2, 0, 1500);
+	op_create_branch(3, 0, 1500);
+	check(op_share_wal(3, 1, 1000, 1800) != PS_STATUS_OK, "reject unbounded edge");
+	check(op_share_wal(1, 2, 1000, 1800) != PS_STATUS_OK, "reject stale child");
+	check(op_share_wal(1, 1, 999, 1800) != PS_STATUS_OK, "reject missing checkpoint prefix");
+	check(op_share_wal(1, 1, 1000, 2001) != PS_STATUS_OK, "reject missing tail");
+	check(op_share_wal(2, 1, 1100, 1700) == PS_STATUS_OK, "seal inside a cold parent log");
+	check(op_share_wal(1, 1, 1000, 1800) == PS_STATUS_OK, "seal overlapping interval");
+	check(op_share_wal(1, 1, 1000, 1800) == PS_STATUS_OK, "repeat exact seal");
+	check(op_share_wal(1, 1, 1000, 1801) != PS_STATUS_OK, "reject retarget");
+	check(op_wal_size(1) == 1800 && op_wal_size(2) == 1700, "independent WAL ends");
+	check(op_timeline_info(1, &parent, &fork) && parent == 0 && fork == 1500,
+		  "shared WAL keeps original page edge");
+	check(op_wal_read(1, 1400, 600, buf) == 400 && memcmp(buf, wal, 400) == 0,
+		  "parent read-through stops at exact target");
+	memset(buf, 0x71, 200);
+	check(op_wal_append_status(1, 1700, buf, 200) != PS_STATUS_OK, "reject divergent overlap");
+	memcpy(buf, wal, 100);
+	check(op_wal_append_status(1, 1700, buf, 200) == PS_STATUS_OK, "first child segment spans the target");
+	client_detach();
+	stop_daemon(pid);
+	ps_shm_unlink(shm);
+	pid = spawn_daemon(daemon_path, shm, store, 8192, test_nshards);
+	wait_ready(shm, 8192);
+	client_attach(shm, 8192);
+	check(op_wal_read(1, 1600, 400, buf) == 300 && buf[199] == 0x31 && buf[200] == 0x71,
+		  "restart restores shared parent prefix followed by private suffix");
+	check(op_wal_read(2, 1600, 400, buf) == 100 && op_wal_size(2) == 1700,
+		  "restart restores sibling cutoff");
+	check(op_retention_floor(0, PS_RETENTION_RESOURCE_WAL, &floor) == PS_STATUS_OK &&
+		  floor == 1000, "GC protects earliest shared segment after restart");
+	{
+		PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+
+		ch->opcode = PS_OP_BEGIN_DELETE;
+		ch->timeline = 1;
+		ch->incarnation = 1;
+		ch->req_seq = 1;
+		check(cl_exec()->status == PS_STATUS_OK, "retire one shared WAL reader");
+		for (int retry = 0; retry < 500; retry++)
+		{
+			ch->opcode = PS_OP_TIMELINE_STATE;
+			ch->timeline = 1;
+			if (cl_exec()->status == PS_STATUS_OK && ch->result == PS_TIMELINE_DELETED)
+				break;
+			usleep(10000);
+		}
+		check(ch->result == PS_TIMELINE_DELETED, "shared child deletion completes");
+		check(op_retention_floor(0, PS_RETENTION_RESOURCE_WAL, &floor) == PS_STATUS_OK &&
+			  floor == 1100, "GC releases only the deleted child's dependency");
+		check(op_wal_read(2, 1600, 400, buf) == 100, "surviving sibling retains its prefix");
+	}
+	client_detach();
+	stop_daemon(pid);
+	ps_shm_unlink(shm);
+	rm_rf(store);
+}
+
+static int
 op_reuse_base(uint32_t child, uint32_t source, uint64_t token, uint64_t fork)
 {
 	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
@@ -7232,6 +7328,7 @@ main(int argc, char **argv)
 	}
 	if (getenv("PAGESTORE_TEST_BUGB_ONLY"))
 	{
+		run_shared_wal_suite(daemon_path, tmpbase);
 		run_bugb_suite(daemon_path, tmpbase);
 		rm_rf(tmpbase);
 		fprintf(stderr, "%d checks, %d failed\n", tests_run, tests_failed);
@@ -7277,6 +7374,7 @@ main(int argc, char **argv)
 	/* branch / snapshot isolation (page-size independent, run once) */
 	run_wal_base_suite(daemon_path, tmpbase);
 	run_branch_suite(daemon_path, tmpbase);
+	run_shared_wal_suite(daemon_path, tmpbase);
 	run_bugb_suite(daemon_path, tmpbase);
 
 	/* shipped-WAL durability */

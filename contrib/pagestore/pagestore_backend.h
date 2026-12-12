@@ -212,6 +212,9 @@ extern bool pagestore_localsvc_create_branch_proven(uint32 new_tl, uint32 parent
 												   uint64 parent_incarnation);
 extern bool pagestore_localsvc_branch_is_finite(uint32 timeline, uint64 incarnation);
 extern void pagestore_localsvc_require_reusable_base(void);
+extern void pagestore_localsvc_share_wal(uint32 child, uint32 parent, uint64 fork,
+										 uint64 incarnation, uint64 parent_incarnation,
+										 uint64 floor, uint64 end);
 extern void pagestore_localsvc_reuse_base(uint32 child, uint32 parent, uint64 fork,
 										 uint64 incarnation, uint64 parent_incarnation,
 										 uint32 source, uint64 source_incarnation);

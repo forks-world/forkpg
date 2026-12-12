@@ -15384,7 +15384,7 @@ pagestore_copy_branch_base(const char *src, const char *dst,
  * byte-for-byte overlap check, including the last partial chunk.
  */
 static Datum
-pagestore_stage_branch_wal_impl(FunctionCallInfo fcinfo, bool clone)
+pagestore_stage_branch_wal_impl(FunctionCallInfo fcinfo, bool clone, bool share)
 {
 	char	   *dir = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	int32		child = PG_GETARG_INT32(1);
@@ -15411,7 +15411,7 @@ pagestore_stage_branch_wal_impl(FunctionCallInfo fcinfo, bool clone)
 		child <= 0 || parent < 0 || token <= 0 ||
 		(uint32) parent != pagestore_localsvc_timeline() ||
 		redo == 0 || redo > recovery || recovery >= base ||
-		base % wal_segment_size != 0 || target <= base ||
+		base % wal_segment_size != 0 || target < base || (target == base && !share && !clone) ||
 		target > GetFlushRecPtr(NULL) || target > pagestore_localsvc_wal_end())
 		ereport(ERROR, (errmsg("branch target requires a WAL-only writer and flushed, archived WAL after the online fork")));
 
@@ -15439,6 +15439,18 @@ pagestore_stage_branch_wal_impl(FunctionCallInfo fcinfo, bool clone)
 		pagestore_copy_branch_base(dir, text_to_cstring(PG_GETARG_TEXT_PP(9)),
 								   manifest, header, inc, parent_inc,
 								   PG_GETARG_INT32(10), PG_GETARG_INT64(11), !expected);
+		PG_RETURN_LSN(record);
+	}
+	if (share)
+	{
+		/* The checkpoint can begin in a segment preceding the page cut.
+		 * Keep the whole segment so restore_command can reconstruct it. */
+		XLogRecPtr	floor = redo - redo % wal_segment_size;
+
+		record = pagestore_online_recovery_target(recovery, base, target);
+		if (!expected || expected != record)
+			ereport(ERROR, (errmsg("shared WAL target differs from controller intent")));
+		pagestore_localsvc_share_wal(child, parent, base, inc, parent_inc, floor, target);
 		PG_RETURN_LSN(record);
 	}
 	child_end = pagestore_localsvc_wal_end_for(child, inc, 0);
@@ -15473,14 +15485,21 @@ PG_FUNCTION_INFO_V1(pagestore_stage_branch_wal);
 Datum
 pagestore_stage_branch_wal(PG_FUNCTION_ARGS)
 {
-	return pagestore_stage_branch_wal_impl(fcinfo, false);
+	return pagestore_stage_branch_wal_impl(fcinfo, false, false);
+}
+
+PG_FUNCTION_INFO_V1(pagestore_share_branch_wal);
+Datum
+pagestore_share_branch_wal(PG_FUNCTION_ARGS)
+{
+	return pagestore_stage_branch_wal_impl(fcinfo, false, true);
 }
 
 PG_FUNCTION_INFO_V1(pagestore_clone_branch_base);
 Datum
 pagestore_clone_branch_base(PG_FUNCTION_ARGS)
 {
-	return pagestore_stage_branch_wal_impl(fcinfo, true);
+	return pagestore_stage_branch_wal_impl(fcinfo, true, false);
 }
 
 /* The checkpoint can precede both XID allocation and multixact creation.

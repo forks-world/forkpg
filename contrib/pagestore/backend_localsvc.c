@@ -1840,6 +1840,32 @@ pagestore_localsvc_require_reusable_base(void)
 }
 
 void
+pagestore_localsvc_share_wal(uint32 child, uint32 parent, uint64 fork,
+							 uint64 incarnation, uint64 parent_incarnation,
+							 uint64 floor, uint64 end)
+{
+	PsChannel  *ch = ls_chan();
+
+	if (localsvc_read_lsn != 0)
+		ls_reject_pinned_write("branch WAL sharing");
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_SHARED_WAL))
+		ereport(ERROR, (errmsg("pagestore daemon does not support shared branch WAL")));
+	ch->opcode = PS_OP_CREATE_BRANCH;
+	ch->is_redo = PS_BRANCH_SHARE_WAL;
+	ch->timeline = child;
+	ch->parent_timeline = parent;
+	ch->req_lsn = fork;
+	ch->req_floor_lsn = floor;
+	ch->incarnation = incarnation;
+	ch->req_seq = parent_incarnation;
+	ch->datalen = sizeof(end);
+	memcpy(ch->data, &end, sizeof(end));
+	ls_exec(ch);
+	if (ch->result != PS_BRANCH_RESULT_FINITE)
+		ereport(ERROR, (errmsg("pagestore refused the shared WAL interval")));
+}
+
+void
 pagestore_localsvc_reuse_base(uint32 child, uint32 parent, uint64 fork,
 							   uint64 incarnation, uint64 parent_incarnation,
 							   uint32 source, uint64 source_incarnation)
