@@ -1903,7 +1903,8 @@ main(int argc, char **argv)
 	(void) ps_channel_pid_namespace(&hdr->channel_pidns_dev, &hdr->channel_pidns_ino);
 	hdr->frontend_capabilities = PS_FRONTEND_CAP_WAL_VACUUM |
 		PS_FRONTEND_CAP_RELATION_INSPECTION |
-		PS_FRONTEND_CAP_BRANCH_SEQ | PS_FRONTEND_CAP_ATOMIC_PINS |
+		PS_FRONTEND_CAP_BRANCH_SEQ | PS_FRONTEND_CAP_REUSE_BASE |
+		PS_FRONTEND_CAP_ATOMIC_PINS |
 		PS_FRONTEND_CAP_FSM_RESET | PS_FRONTEND_CAP_WAL_BASE |
 		PS_FRONTEND_CAP_WAL_BASE_STATE | PS_FRONTEND_CAP_BRANCH_REDO_READ;
 	if (archive_progress_registry_ready)

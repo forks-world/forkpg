@@ -29582,7 +29582,8 @@ ps_handle_meta(PsChannel *ch)
 				uint64_t new_incarnation;
 				uint64_t parent_incarnation;
 				uint64_t branch_seq = PS_SEQ_UNBOUNDED;
-				bool proven = ch->is_redo == PS_BRANCH_R2_PROVEN;
+				bool reuse = ch->is_redo == PS_BRANCH_REUSE_BASE;
+				bool proven = reuse || ch->is_redo == PS_BRANCH_R2_PROVEN;
 
 				ch->result = 0;
 
@@ -29602,10 +29603,35 @@ ps_handle_meta(PsChannel *ch)
 					ch->status = PS_STATUS_ERROR;
 					break;
 				}
+				/* CREATE holds all shards and the timeline map exclusively.
+				 * Copy the original parent edge, never the sibling's own
+				 * versions or the parent's current admission sequence. */
+				if (reuse)
+				{
+					uint32_t source = ch->blocknum;
+
+					if (source == 0 || source == tl || ch->incarnation == 0 ||
+						ch->req_seq != parent_incarnation || ch->req_floor_lsn == 0 ||
+						!branch_exists_with_metadata(source, (int) ch->parent_timeline,
+													 ch->req_lsn) ||
+						!branch_parent_token_ok(source, ch->req_floor_lsn) ||
+						timelines[source].parent_incarnation != parent_incarnation ||
+						(branch_seq = timeline_branch_seq(source)) == PS_SEQ_UNBOUNDED ||
+						branch_seq == 0)
+					{
+						ch->status = PS_STATUS_ERROR;
+						break;
+					}
+				}
 				if (timelines[ch->timeline].defined &&
 					__atomic_load_n(&timelines[ch->timeline].state,
 												__ATOMIC_ACQUIRE) == PS_TIMELINE_LIVE)
 				{
+					if (reuse && timeline_branch_seq(tl) != branch_seq)
+					{
+						ch->status = PS_STATUS_ERROR;
+						break;
+					}
 					if (timeline_branch_seq(ch->timeline) != PS_SEQ_UNBOUNDED)
 					{
 						if (!proven)
@@ -29619,7 +29645,7 @@ ps_handle_meta(PsChannel *ch)
 					ch->incarnation = new_incarnation;
 					break; /* exact retry preserves the original S */
 				}
-				if (proven)
+				if (proven && !reuse)
 				{
 					if (timeline_activate_branch_caps() != 0 ||
 						(branch_seq = admission_seq_alloc()) == 0)

@@ -136,9 +136,22 @@ For example, consider branch creation when the reply is lost.
 4. Apply the same retention and ancestry rules during GC on either topology.
    The vendor performs physical deletion only after the core authorizes it.
 
-This sequence defines the storage contract. The current local branch
-controller still coordinates a restricted writer and a materializer. Online
-branch creation needs a separate proof of a consistent historical cut.
+The [local controller](MATERIALIZATION.md#online-branch-preparation) can
+derive a consistent cut from a WAL-only writer and a paused recovery
+materializer. A later request can reuse that snapshot for another child.
+The owner validates both timeline incarnations and the common parent,
+then publishes a sibling with the original fork LSN and admission sequence.
+Sampling a new sequence could expose a same-LSN rewrite. Following the source
+child's current timeline could expose its private writes.
+
+The local daemon serializes this operation against timeline changes and
+reclamation. A distributed vendor must enforce the same checks at the
+metadata authority, protect the original history through publication and
+reject stale owners. A daemon can advertise `PS_FRONTEND_CAP_REUSE_BASE`
+only when its vendor provides those guarantees. The current implementation
+copies each child's WAL interval over existing local IPC. A future vendor
+could share immutable ranges if it preserves independent retention and
+exact end-of-WAL checks.
 
 ## Review checklist for a new feature
 

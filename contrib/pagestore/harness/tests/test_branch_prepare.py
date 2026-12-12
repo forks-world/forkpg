@@ -1453,6 +1453,68 @@ class BranchPrepareTests(unittest.TestCase):
         self.assertEqual(prep.execute("0/60"), receipt)
         prep.archive_checkpoint.assert_called_once()
 
+    def test_reuse_rejects_unrelated_or_incomplete_sources_and_occupied_targets(self):
+        source = MODULE.Config.load(self.write_config())
+        config = MODULE.Config.load(self.write_config(
+            prepared_dir=str(self.root / "other"), new_timeline=2))
+        child = MODULE.BranchPreparer(config, online=True)
+        child.writer_sql = mock.Mock(side_effect=AssertionError("unexpected writer command"))
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "distinct child"):
+            child.execute("0/60", config)
+        other_parent = MODULE.Config.load(self.write_config(parent_timeline=4))
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "different parent"):
+            child.execute("0/60", other_parent)
+        with MODULE.OwnerLock(source.prepared_lock_file, "concurrent preparation"):
+            with self.assertRaises(MODULE.OwnershipError):
+                child.execute("0/60", source)
+        base = MODULE.BranchPreparer(source, online=True)
+        base.write_journal()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "completed online"):
+            child.execute("0/60", source)
+        (config.prepared_dir / "pg_xact").mkdir()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "empty destination"):
+            child.execute("0/60", source)
+        self.assertFalse(config.receipt_file.exists())
+
+    def test_reuse_binds_the_original_snapshot_before_creating_a_sibling(self):
+        source = MODULE.Config.load(self.write_config())
+        base = MODULE.BranchPreparer(source, online=True)
+        base.write_journal(dict(base.new_journal(), state="complete", intent=None,
+                                checkpoint_redo_lsn="0/10", checkpoint_end_lsn="0/20",
+                                recovery_lsn="0/28", fork_lsn="0/30",
+                                target_record_lsn="0/70", target_lsn="0/00000080"))
+        before = source.receipt_file.read_bytes()
+        config = MODULE.Config.load(self.write_config(
+            prepared_dir=str(self.root / "other"), new_timeline=2))
+        child = MODULE.BranchPreparer(config, online=True)
+        child.require_fork_on_segment_boundary = mock.Mock()
+        child.require_fresh_timeline = mock.Mock()
+        child.validate_recovery_writer = mock.Mock()
+        child.extension_schema = mock.Mock(return_value='"store"')
+        child.check_online_source = mock.Mock()
+        child.writer_sql = mock.Mock(side_effect=[
+            "0/80", "0/80", "0/50", MODULE.BranchPrepareError("lost reply")])
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "lost reply"):
+            child.execute("0/60", source)
+        self.assertEqual(child.read_journal()["state"], "cloning_base")
+        self.assertIn("pagestore_clone_branch_base", child.writer_sql.call_args.args[0])
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "original --from-base"):
+            child.execute("0/60")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "another target"):
+            child.execute("0/70", source)
+        other = MODULE.Config.load(self.write_config(new_timeline=3))
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "another base"):
+            child.execute("0/60", other)
+        child.writer_sql = mock.Mock(side_effect=["0/80", "0/80", "0/50", "0/50"])
+        receipt = child.execute("0/60", source)
+        self.assertEqual(receipt["state"], "complete")
+        self.assertEqual(receipt["identity"], child.config_identity())
+        self.assertEqual(receipt["source_identity"], base.config_identity())
+        self.assertEqual(receipt["target_lsn"], "0/00000060")
+        self.assertIn("pagestore_stage_branch_wal", child.writer_sql.call_args.args[0])
+        self.assertEqual(before, source.receipt_file.read_bytes())
+        child.require_fresh_timeline.assert_called_once()
+
     def test_online_source_rejects_routed_writer_or_mismatched_store(self):
         config = MODULE.Config.load(self.write_config())
         prep = MODULE.BranchPreparer(config, online=True)
