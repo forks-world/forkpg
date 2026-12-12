@@ -1831,13 +1831,23 @@ pagestore_localsvc_create_branch_proven(uint32 new_tl, uint32 parent_tl,
 void
 pagestore_localsvc_wal_append(uint64 start_lsn, const void *data, uint32 len)
 {
-	uint64		incarnation = ls_expected_incarnation((uint32) localsvc_timeline);
+	pagestore_localsvc_wal_append_for(localsvc_timeline,
+									  ls_expected_incarnation(localsvc_timeline),
+									  start_lsn, data, len);
+}
+
+void
+pagestore_localsvc_wal_append_for(uint32 timeline, uint64 incarnation,
+								  uint64 start_lsn, const void *data, uint32 len)
+{
 	PsChannel  *ch = ls_chan();
 
 	if (localsvc_read_lsn != 0)
 		ls_reject_pinned_write("WAL append");
+	if (len > PS_IO_UNIT)
+		elog(ERROR, "oversized pagestore WAL append");
 
-	ch->timeline = (uint32) localsvc_timeline;
+	ch->timeline = timeline;
 	ch->opcode = PS_OP_WAL_APPEND;
 	ch->incarnation = incarnation;
 	ch->req_lsn = start_lsn;
@@ -1856,10 +1866,17 @@ pagestore_localsvc_wal_end(void)
 uint64
 pagestore_localsvc_wal_end_timeout(int timeout_ms)
 {
-	uint64		incarnation = ls_expected_incarnation((uint32) localsvc_timeline);
+	return pagestore_localsvc_wal_end_for(localsvc_timeline,
+										   ls_expected_incarnation(localsvc_timeline),
+										   timeout_ms);
+}
+
+uint64
+pagestore_localsvc_wal_end_for(uint32 timeline, uint64 incarnation, int timeout_ms)
+{
 	PsChannel  *ch = ls_chan();
 
-	ch->timeline = (uint32) localsvc_timeline;
+	ch->timeline = timeline;
 	ch->opcode = PS_OP_WAL_SIZE;
 	ch->incarnation = incarnation;
 	ls_exec_timeout(ch, timeout_ms);

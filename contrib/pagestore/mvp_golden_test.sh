@@ -12,7 +12,8 @@
 #
 # Pass the meson build dir as $1. With --online, hold a writer transaction
 # open across preparation, crash the controller, and boot through the switch
-# record while the original postmaster keeps serving clients.
+# record while the original postmaster keeps serving clients. With --at-lsn,
+# additionally stage mixed writes up to a later record inside a WAL segment.
 #
 set -uo pipefail
 
@@ -22,8 +23,13 @@ BUILD=$(CDPATH= cd -- "$BUILD" && pwd) || {
 	exit 1
 }
 ONLINE=${2:-}
+AT_LSN=
+if [ "$ONLINE" = --at-lsn ]; then
+	AT_LSN=yes
+	ONLINE=--online
+fi
 if [ -n "$ONLINE" ] && [ "$ONLINE" != --online ]; then
-	echo "usage: $0 BUILD [--online]" >&2
+	echo "usage: $0 BUILD [--online|--at-lsn]" >&2
 	exit 2
 fi
 PGCTL=$(find "$BUILD/tmp_install" -path '*/bin/pg_ctl' -type f 2>/dev/null | head -1)
@@ -307,7 +313,7 @@ assert_eq "$api_count" "9" "1.6 exposes the branch, retention and timeline lifec
 assert_eq "$("${WP[@]}" -c "SELECT extversion FROM pg_extension WHERE extname = 'pagestore';")" "1.6" \
 	"fresh extension install uses version 1.6"
 if [ "$ONLINE" = --online ]; then
-	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.7';
+	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.8';
 		CREATE TABLE online_stream(id int PRIMARY KEY, before_lsn pg_lsn);" >/dev/null ||
 		fail "could not upgrade to the online branch API"
 fi
@@ -755,6 +761,66 @@ assert_eq "$("${MP[@]}" -c "SELECT pg_is_in_recovery();")" "t" \
 
 fi
 
+if [ -n "$AT_LSN" ]; then
+	# Roll back a subtransaction and an entire transaction. Keep a second
+	# backend's uncommitted changes in the WAL prefix through the target.
+	"${WP[@]}" >/dev/null <<'SQL' || fail "mixed branch workload failed"
+CREATE TABLE bulk_cut(id int PRIMARY KEY, note text);
+INSERT INTO bulk_cut VALUES (3,'old');
+TRUNCATE bulk_cut;
+COPY bulk_cut FROM stdin;
+1	first
+2	second
+\.
+INSERT INTO bulk_cut VALUES (2,'replacement'), (3,'third')
+ON CONFLICT (id) DO UPDATE SET note = excluded.note;
+SELECT pg_switch_wal();
+CREATE TABLE cut_data(id int PRIMARY KEY, payload text);
+ALTER TABLE cut_data ALTER COLUMN payload SET STORAGE EXTERNAL;
+INSERT INTO cut_data SELECT i, 'v' || i FROM generate_series(1,1000) i;
+BEGIN;
+UPDATE cut_data SET payload = 'updated' WHERE id <= 100;
+SAVEPOINT s;
+DELETE FROM cut_data WHERE id <= 50;
+ROLLBACK TO s;
+DELETE FROM cut_data WHERE id > 900;
+COMMIT;
+BEGIN;
+UPDATE cut_data SET payload = 'aborted';
+ROLLBACK;
+CREATE INDEX cut_idx ON cut_data(payload) WHERE id < 1000;
+SQL
+	"${WP[@]}" <"$TMPROOT/session" >"$TMPROOT/across.log" &
+	session_pid=$!
+	exec 4>"$TMPROOT/session"
+	echo "BEGIN; UPDATE cut_data SET payload='late' WHERE id=2; SELECT 'ready';" >&4
+	for _ in $(seq 1 100); do
+		grep -q ready "$TMPROOT/across.log" && break
+		sleep 0.05
+	done
+	grep -q ready "$TMPROOT/across.log" || fail "cross-target transaction did not start"
+	"${WP[@]}" -c "INSERT INTO cut_data VALUES (1001, repeat('toast',12000));" >/dev/null ||
+		fail "last pre-target commit failed"
+	target_lsn=$("${WP[@]}" -c 'SELECT pg_current_wal_flush_lsn()')
+	echo "COMMIT;" >&4
+	exec 4>&-
+	wait "$session_pid" || fail "commit after target failed"
+	"${WP[@]}" -c "UPDATE cut_data SET payload='after' WHERE id=1; DELETE FROM cut_data WHERE id=1001" >/dev/null ||
+		fail "post-target writes failed"
+	# A mid-record target forces archiving but must not bind the child.
+	stage_target()
+	{
+		"$BRANCHPREP" --config "$BRANCH_CONFIG" --at-lsn "$1"
+	}
+	mid=$("${WP[@]}" -c "SELECT '$target_lsn'::pg_lsn - 1")
+	for bad in "$fork_lsn" FFFFFFFF/FFFFFFFF "$mid"; do
+		if stage_target "$bad" >"$TMPROOT/bad.log" 2>&1; then
+			fail "controller accepted invalid LSN $bad"
+		fi
+	done
+	grep -q "exact target record end" "$TMPROOT/bad.log" || { cat "$TMPROOT/bad.log"; fail "wrong target error"; }
+fi
+
 # Advance and materialize the parent after timeline 1 already exists.  The
 # child must still fall back to timeline 0 only at or before fork_lsn.
 "${WP[@]}" -c "INSERT INTO mvp_golden VALUES (2, 'after_fork');" >/dev/null ||
@@ -767,6 +833,39 @@ wait_materializer_note 2 after_fork || fail "post-fork parent page was not mater
 wait_materializer_note 2 after_fork ||
 	fail "post-fork parent page was not store-visible after restart"
 echo "ok   - parent advanced and was durably materialized beyond the child fork"
+
+restore_options=
+if [ -n "$AT_LSN" ]; then
+	mkdir -m 700 "$TMPROOT/stage-fault" || fail "staging fault setup"
+	printf 'arm\n' >"$TMPROOT/stage-fault/arm"
+	env -u PAGESTORE_TEST_FAULT_OPERATION_ID -u PAGESTORE_TEST_FAULT_WATCHDOG_MS \
+		PAGESTORE_TEST_FAULT_NAME=branch_prepare.before_prepared_receipt \
+		PAGESTORE_TEST_FAULT_ACTION=crash PAGESTORE_TEST_FAULT_HIT=1 \
+		PAGESTORE_TEST_FAULT_DIR="$TMPROOT/stage-fault" \
+		PAGESTORE_TEST_FAULT_SCENARIO=mvp-golden PAGESTORE_TEST_FAULT_SEED=1 \
+		PAGESTORE_TEST_FAULT_OPERATION=stage-wal-crash \
+		"$BRANCHPREP" --config "$BRANCH_CONFIG" --at-lsn "$target_lsn"
+	assert_eq "$?" 88 "controller crashed after staging and before receipt publication"
+	if stage_target "$mid" >"$TMPROOT/bad.log" 2>&1; then
+		fail "staging allowed retargeting after crash"
+	fi
+	stage_target "$target_lsn" >"$TMPROOT/staged.json" || fail "could not stage WAL"
+	stage_target "$target_lsn" >"$TMPROOT/retry.json" || fail "could not retry WAL staging"
+	cmp "$TMPROOT/staged.json" "$TMPROOT/retry.json" || fail "staging retry changed the receipt"
+	if stage_target "$mid" >"$TMPROOT/bad.log" 2>&1; then
+		fail "staging allowed retargeting the child"
+	fi
+	target_record=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target_record_lsn"])' <"$TMPROOT/staged.json")
+	beyond=$("${WP[@]}" -c "SELECT '$target_lsn'::pg_lsn + 1")
+	segment=$("${WP[@]}" -c "SELECT pg_walfile_name('$target_lsn')")
+	"$WALRESTORE" --shm "$SHM" --timeline 1 --incarnation 1 \
+		--segsize "$(wal_segment_size "$WRITER")" --end-lsn "$beyond" "$segment" \
+		"$TMPROOT/short-wal" >"$TMPROOT/short.log" 2>&1
+	assert_eq "$?" 126 "restore refuses to zero-fill a missing WAL byte before the bound"
+	[ ! -e "$TMPROOT/short-wal" ] || fail "restore left a short WAL file"
+	restore_options="--end-lsn $target_lsn"
+	echo "ok   - staged exact WAL end $target_lsn from $fork_lsn (last record $target_record)"
+fi
 
 # Portable boot path from a fresh same-build cluster skeleton.  Relation files
 # belong to pagestore; the CRC-bound bootstrap artifact installs the source
@@ -811,8 +910,8 @@ archive_mode = off
 listen_addresses = '127.0.0.1'
 port = $BPORT
 track_commit_timestamp = on
-restore_command = '$WALRESTORE --shm $SHM --timeline 1 --incarnation 1 --segsize $branch_wal_segment_size %f %p'
-recovery_target_lsn = '$checkpoint_lsn'
+restore_command = '$WALRESTORE --shm $SHM --timeline 1 --incarnation 1 --segsize $branch_wal_segment_size $restore_options %f %p'
+recovery_target_lsn = '${target_record:-$checkpoint_lsn}'
 recovery_target_inclusive = on
 recovery_target_action = 'promote'
 EOF
@@ -920,7 +1019,7 @@ assert_eq "$("${BP[@]}" -c "SELECT note FROM mvp_golden WHERE id=1;")" \
 assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id=2;")" \
 	"0" "branch excludes the materialized post-fork parent row"
 assert_eq "$("${BP[@]}" -c "SELECT pagestore_ext.pagestore_shipped_wal_lsn();")" \
-	"$fork_lsn" "branch inherits the durable WAL boundary at its fork"
+	"${target_lsn:-$fork_lsn}" "branch sees the exact durable WAL boundary"
 
 "${BP[@]}" -c "INSERT INTO mvp_golden VALUES (3, 'branch_local'); CHECKPOINT;" \
 	>/dev/null || fail "branch could not write on its own timeline"
@@ -934,6 +1033,16 @@ assert_eq "$("${BP[@]}" -c "SELECT note FROM mvp_golden WHERE id=3;")" \
 assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id=2;")" \
 	"0" "branch ancestry cutoff survives compute restart"
 
+if [ -n "$AT_LSN" ]; then
+	assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id IN (5,6)")" 2 "commits after online base included"
+	assert_eq "$("${BP[@]}" -c "SELECT string_agg(note, ',' ORDER BY id) FROM bulk_cut")" 'first,replacement,third' "truncate, COPY and UPSERT across a segment switch"
+	assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM online_stream")" "$parent_rows" "all commits before target included"
+	assert_eq "$("${BP[@]}" -c "SELECT count(*), count(*) FILTER (WHERE payload='updated'), count(*) FILTER (WHERE payload='v'||id AND id BETWEEN 101 AND 900) FROM cut_data")" '901|100|800' "updates, deletes, rollback and transaction spanning target"
+	assert_eq "$("${BP[@]}" -c "SELECT payload=repeat('toast',12000) FROM cut_data WHERE id=1001")" t "last transaction includes TOAST data"
+	assert_eq "$("${WP[@]}" -c "SELECT payload FROM cut_data WHERE id=2")" late "post-target commit stays on parent"
+	echo "pagestore exact LSN branch scenario: PASS"
+	exit 0
+fi
 if [ "$ONLINE" = --online ]; then
 	assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id IN (5,6)")" 0 "branch excludes in-flight and post-cut parent transactions"
 	assert_eq "$("${BP[@]}" -c "SELECT count(*) = max(id) AND count(*) BETWEEN $lower AND $upper AND count(*) < $parent_rows FROM online_stream")" t "child sees a strict committed prefix"

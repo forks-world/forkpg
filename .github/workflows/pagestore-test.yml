@@ -598,6 +598,9 @@ jobs:
       - name: Run online branch with concurrent commits and controller recovery
         run: contrib/pagestore/mvp_golden_test.sh "$(pwd)/build" --online
 
+      - name: Recover an online branch to a WAL record end with mixed writes
+        run: contrib/pagestore/mvp_golden_test.sh "$(pwd)/build" --at-lsn
+
       - name: Run H1 branch controller prepared-receipt crash slice
         run: meson test -C build pagestore_branch_prepare --print-errorlogs
 
