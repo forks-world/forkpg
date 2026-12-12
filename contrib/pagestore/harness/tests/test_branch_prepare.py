@@ -1399,6 +1399,60 @@ class BranchPrepareTests(unittest.TestCase):
                 with self.assertRaises(MODULE.BranchPrepareError):
                     prep.read_journal()
 
+    def test_exact_target_requires_an_unused_online_base_and_valid_bounds(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        prep.writer_sql = mock.Mock(side_effect=AssertionError("unexpected writer command"))
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "completed"):
+            prep.execute("0/60")
+        self.assertFalse(config.receipt_file.exists())
+        journal = dict(prep.new_journal(), state="complete", intent=None,
+                       checkpoint_redo_lsn="0/10", checkpoint_end_lsn="0/20",
+                       recovery_lsn="0/28", fork_lsn="0/30")
+        prep.write_journal(journal)
+        for bad in ("0/30", "0/1", "0/100000000", "0x0/40", "0/60 ", "0/60/1"):
+            with self.subTest(target=bad), self.assertRaises(MODULE.BranchPrepareError):
+                prep.execute(bad)
+        self.assertNotIn("target_lsn", prep.read_journal())
+        for change in (dict(state="staging_wal", target_lsn="0/60"),
+                       dict(target_lsn="0/60", target_record_lsn="0/60"),
+                       dict(target_lsn="0/60", target_record_lsn="0/29")):
+            prep.write_journal(dict(journal, **change))
+            with self.subTest(change=change), self.assertRaises(
+                    (MODULE.BranchPrepareError, ValueError)):
+                prep.read_journal()
+
+    def test_exact_target_archives_on_demand_and_resumes_only_the_same_record(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        prep.write_journal(dict(prep.new_journal(), state="complete", intent=None,
+                                checkpoint_redo_lsn="0/10", checkpoint_end_lsn="0/20",
+                                recovery_lsn="0/28", fork_lsn="0/30"))
+        prep.require_fork_on_segment_boundary = mock.Mock()
+        prep.validate_completed_materialization = mock.Mock()
+        prep.writer_extension_schema = '"store"'
+        prep.extension_schema = mock.Mock(return_value='"store"')
+        prep.check_online_source = mock.Mock()
+        prep.archive_checkpoint = mock.Mock()
+        prep.writer_sql = mock.Mock(side_effect=[
+            "0/80", "0/30", "0/50", MODULE.BranchPrepareError("interrupted")])
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "interrupted"):
+            prep.execute("0/60")
+        prep.archive_checkpoint.assert_called_once_with(private=False)
+        self.assertEqual(prep.read_journal()["state"], "staging_wal")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "another target"):
+            prep.execute("0/58")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "same --at-lsn"):
+            prep.execute()
+        prep.writer_sql = mock.Mock(side_effect=["0/80", "0/80", "0/50"])
+        receipt = prep.execute("0/00000060")
+        self.assertIn("'0/50'", prep.writer_sql.call_args.args[0])
+        self.assertEqual(receipt["state"], "complete")
+        self.assertEqual(receipt["target_record_lsn"], "0/50")
+        self.assertEqual(receipt["recovery_lsn"], "0/28")
+        self.assertEqual(prep.execute("0/60"), receipt)
+        prep.archive_checkpoint.assert_called_once()
+
     def test_online_source_rejects_routed_writer_or_mismatched_store(self):
         config = MODULE.Config.load(self.write_config())
         prep = MODULE.BranchPreparer(config, online=True)
