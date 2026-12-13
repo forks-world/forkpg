@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -124,6 +125,19 @@ class BranchPrepareError(RuntimeError):
 
 class CancelledError(BranchPrepareError):
     pass
+
+
+def canonical_time(value: str) -> str:
+    """Keep SQL input, receipt identity and chronological comparisons identical."""
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:\.[0-9]{1,6})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value):
+        raise BranchPrepareError("expected --at-time YYYY-MM-DDTHH:MM:SS[.ffffff]Z or an explicit UTC offset")
+    try:
+        instant = datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+        return instant.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    except (ValueError, OverflowError) as error:
+        raise BranchPrepareError("invalid branch timestamp") from error
 
 
 def parse_lsn(value: str) -> int:
@@ -524,8 +538,21 @@ class BranchPreparer:
                 or not isinstance(value["history_pending"], list)
                 or any(not isinstance(item, dict) for item in value["history_pending"])):
             raise BranchPrepareError("invalid pending history clones")
+        for pin in value.get("history_pending", []):
+            if "target_time" in pin or "target_lsn" in pin:
+                if (canonical_time(pin.get("target_time")) != pin["target_time"]
+                        or not isinstance(pin.get("target_lsn"), str)
+                        or not re.fullmatch(r"[0-9A-F]{1,8}/[0-9A-F]{8}", pin["target_lsn"])
+                        or parse_lsn(pin["target_lsn"]) < parse_lsn(value["fork_lsn"])):
+                    raise BranchPrepareError("invalid pending timestamp target")
         if "shared_wal" in value and (value["shared_wal"] is not True or "source_identity" not in value):
             raise BranchPrepareError("invalid shared WAL receipt")
+        if "history_writer_time" in value and ("history_ready_at" not in value
+                or canonical_time(value["history_writer_time"]) != value["history_writer_time"]):
+            raise BranchPrepareError("invalid history writer timestamp")
+        if "target_time" in value and (not value.get("shared_wal")
+                or canonical_time(value["target_time"]) != value["target_time"]):
+            raise BranchPrepareError("invalid branch target timestamp")
         if ("target_lsn" in value or "target_record_lsn" in value
                 or "source_identity" in value or value["state"] in {"cloning_base", "staging_wal"}):
             if (not self.online or value["state"] not in {"cloning_base", "staging_wal", "complete"}
@@ -1937,24 +1964,62 @@ class BranchPreparer:
             raise BranchPrepareError("history requires a completed online base")
         self.bind_shared_wal(receipt)
         self.journal = receipt
-        self.journal_update("complete", history_ready_at=math.ceil(time.time()))
+        # A writer-clock upper bound on the physical cut. Round only the
+        # scheduling clock, never a user's subsecond recovery target.
+        observed = last_output_line(self.writer_sql(
+            """SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"""))
+        self.journal_update("complete", history_ready_at=math.ceil(time.time()),
+                            history_writer_time=canonical_time(observed))
         return dict(self.journal)
+
+    def resolve_time(self, receipt: dict[str, Any], instant: str) -> str:
+        """Resolve an inclusive transaction-time cut using verified archive WAL."""
+        self.writer_extension_schema = self.extension_schema(self.writer_sql, "writer")
+        self.validate_recovery_writer(private=False)
+        self.require_fresh_timeline()
+        self.materializer_extension_schema = self.extension_schema(self.materializer_sql, "materializer")
+        self.check_online_source()
+        resolve = self.extension_function(self.writer_extension_schema, "pagestore_branch_lsn_at_time")
+        stamp = sql_literal(instant) + "::timestamptz"
+        query = (f"SELECT COALESCE({resolve}({sql_literal(receipt['recovery_lsn'])}, "
+                 f"{sql_literal(receipt['fork_lsn'])}, {stamp}), '0/0'::pg_lsn)")
+        result = last_output_line(self.writer_sql(query))
+        if parse_lsn(result) == 0:
+            # Assign an XID in its own autocommit transaction. Its COMMIT
+            # proves a stop even on a writer with no later application work.
+            if not self.writer_sql(f"SELECT pg_current_xact_id() WHERE clock_timestamp() > {stamp}"):
+                raise BranchPrepareError("writer clock has not passed the requested timestamp")
+            self.archive_checkpoint(private=False)
+            result = last_output_line(self.writer_sql(query))
+        if parse_lsn(result) < parse_lsn(receipt["fork_lsn"]):
+            raise BranchPrepareError("archived WAL does not prove a timestamp boundary")
+        return result
 
     @staticmethod
     def clone_key(child: Config) -> dict[str, Any]:
         return dict(timeline=child.new_timeline, incarnation=child.new_incarnation,
                     directory=str(child.prepared_dir))
 
-    def pending_clone(self, child: Config, add: bool) -> None:
+    @staticmethod
+    def find_clone(receipt: dict[str, Any], child: Config) -> dict[str, Any] | None:
+        key = BranchPreparer.clone_key(child)
+        return next((pin for pin in receipt.get("history_pending", [])
+                     if all(pin.get(k) == v for k, v in key.items())), None)
+
+    def pending_clone(self, child: Config, add: bool, *, target_time: str | None = None,
+                      target_lsn: str | None = None) -> None:
         """Caller holds the source directory lock and writer authority."""
         if self.journal is None or "history_ready_at" not in self.journal:
             return
         pending = list(self.journal.get("history_pending", []))
-        key = self.clone_key(child)
-        if add and key not in pending:
+        pin = self.find_clone(self.journal, child)
+        if add and pin is None:
+            key = self.clone_key(child)
+            if target_time:
+                key.update(target_time=target_time, target_lsn=target_lsn)
             pending.append(key)
-        elif not add and key in pending:
-            pending.remove(key)
+        elif not add and pin is not None:
+            pending.remove(pin)
         else:
             return
         if pending:
@@ -1965,7 +2030,8 @@ class BranchPreparer:
             self.write_journal(updated)
 
     def reuse_base(self, source: Config, existing: dict[str, Any] | None,
-                   requested: str, *, shared: bool = False) -> dict[str, Any]:
+                   requested: str | None, *, shared: bool = False,
+                   at_time: str | None = None) -> dict[str, Any]:
         """Prepare a sibling from the source's physical fork, even after it has booted."""
         base = BranchPreparer(source, online=True)
         identity = base.config_identity()
@@ -1978,6 +2044,10 @@ class BranchPreparer:
                 or src in dst.parents or dst in src.parents):
             raise BranchPrepareError("reusing a base requires a distinct child and disjoint directories")
         if existing:
+            if existing.get("target_time") != at_time:
+                raise BranchPrepareError("branch is bound to another timestamp or target mode")
+            if at_time:
+                requested = existing["target_lsn"]
             if shared != existing.get("shared_wal", False):
                 raise BranchPrepareError("cannot change the WAL mode on retry")
             if existing.get("source_identity") != identity:
@@ -2014,6 +2084,12 @@ class BranchPreparer:
                 existing["source_identity"] = identity
                 if shared:
                     existing["shared_wal"] = True
+                pin = self.find_clone(receipt, self.config)
+                if pin and pin.get("target_time") != at_time:
+                    raise BranchPrepareError("pending clone is bound to another timestamp or target mode")
+                if at_time:
+                    existing["target_time"] = at_time
+                    requested = pin["target_lsn"] if pin else self.resolve_time(receipt, at_time)
             result = self.stage_target(existing, requested, base)
             base.pending_clone(self.config, False)
             return result
@@ -2078,7 +2154,8 @@ class BranchPreparer:
             # A crash can strand a conservative pin. Retrying the same child
             # finishes the clone and removes it after durable publication.
             if base:
-                base.pending_clone(self.config, True)
+                base.pending_clone(self.config, True, target_time=existing.get("target_time"),
+                                   target_lsn=requested)
             self.journal_update("cloning_base" if source else "staging_wal",
                                 "clone_base" if source else "stage_wal",
                                 target_lsn=requested, target_record_lsn=record)
@@ -2104,6 +2181,8 @@ class BranchPreparer:
             if not self.online or not at_lsn or self.verify_seed_against_materializer:
                 raise BranchPrepareError("--from-base requires --at-lsn without seed verification")
             return self.reuse_base(source, existing, at_lsn)
+        if existing and "target_time" in existing:
+            raise BranchPrepareError("retry with the original --history and --at-time")
         if existing and existing["state"] == "cloning_base":
             raise BranchPrepareError("retry with the original --from-base and --at-lsn")
         if at_lsn is not None:
@@ -2288,7 +2367,7 @@ class History:
                 config = replace(config, new_incarnation=token + 1)
             yield config
 
-    def choose(self, child: BranchPreparer, target: str) -> Config:
+    def choose(self, child: BranchPreparer, target: str | None, at_time: str | None = None) -> Config:
         # Bind retries to the durable choice even if a newer base was captured.
         prior = child.read_journal()
         if child.config.new_timeline in self.timelines:
@@ -2297,7 +2376,7 @@ class History:
         dest = child.config.prepared_dir.resolve()
         if root == dest or root in dest.parents or dest in root.parents:
             raise BranchPrepareError("child directory must be disjoint from the history pool")
-        if not re.fullmatch(r"[a-fA-F0-9]{1,8}/[a-fA-F0-9]{1,8}", target):
+        if not at_time and not re.fullmatch(r"[a-fA-F0-9]{1,8}/[a-fA-F0-9]{1,8}", target or ""):
             raise BranchPrepareError("expected --at-lsn X/Y")
         candidates = []
         for config in self.bases():
@@ -2318,11 +2397,21 @@ class History:
                 continue
             # The source pin is published just before the destination
             # journal. A lost write between the two must not strand the pin.
-            if child.clone_key(child.config) in receipt.get("history_pending", []):
+            if child.find_clone(receipt, child.config):
                 return config
             fork = parse_lsn(receipt["fork_lsn"])
-            if fork <= parse_lsn(target):
-                candidates.append((fork, config.new_timeline, config))
+            if at_time:
+                # Legacy receipts have only the local completion second,
+                # rounded upward on the same host as the writer.
+                observed = receipt.get("history_writer_time")
+                if not observed:
+                    completed = datetime.fromtimestamp(receipt["history_ready_at"], timezone.utc)
+                    observed = completed.isoformat(timespec="microseconds").replace("+00:00", "Z")
+                if observed > at_time:
+                    continue
+            elif fork > parse_lsn(target):
+                continue
+            candidates.append((fork, config.new_timeline, config))
         if prior:
             raise BranchPrepareError("original snapshot is absent from the history pool")
         if candidates:
@@ -2333,7 +2422,8 @@ class History:
                         f"SELECT COALESCE(state = 'live' AND incarnation = {config.new_incarnation}, false) "
                         f"FROM {state}({config.new_timeline})")) == "t":
                     return config
-        raise BranchPrepareError("no live history snapshot at or before the requested LSN")
+        kind = "timestamp" if at_time else "LSN"
+        raise BranchPrepareError(f"no live history snapshot at or before the requested {kind}")
 
     @staticmethod
     def bundle_paths(config: Config) -> tuple[list[Path], list[Path]]:
@@ -2538,7 +2628,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--check-config", action="store_true")
     parser.add_argument("--from-base", type=Path, metavar="SOURCE_CONFIG",
                         help="reuse a completed online snapshot on a new timeline with --at-lsn")
-    parser.add_argument("--at-lsn",
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--at-time", help="inclusive timestamp with UTC offset, requires --history")
+    target.add_argument("--at-lsn",
                         help="stage WAL through a record end on an unused completed online branch")
     parser.add_argument("--online", action="store_true",
                         help="leave the WAL-only writer running and prepare on the paused materializer")
@@ -2559,8 +2651,11 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGINT, cancel)
         signal.signal(signal.SIGTERM, cancel)
         history = History.load(args.history) if args.history else None
+        instant = canonical_time(args.at_time) if args.at_time is not None else None
+        if instant and not history:
+            raise ConfigError("--at-time requires --history")
         if args.snapshot or args.watch or args.prune:
-            if (not history or args.config or args.at_lsn or args.from_base or args.online
+            if (not history or args.config or args.at_lsn or instant or args.from_base or args.online
                     or args.verify_seed_against_materializer):
                 raise ConfigError("use --history PATH with --snapshot, --watch or --prune alone")
             if args.prune and history.retention_seconds is None:
@@ -2572,9 +2667,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 history.run(args.watch)
             return 0
-        if not args.config or (history and (args.from_base or not args.at_lsn or args.online
+        if not args.config or (history and (args.from_base or not (args.at_lsn or instant) or args.online
                                              or args.verify_seed_against_materializer)):
-            raise ConfigError("provide --config and use --history only with --at-lsn")
+            raise ConfigError("provide --config and use --history with --at-lsn or --at-time")
         config = Config.load(args.config)
         source = Config.load(args.from_base) if args.from_base else None
         if source and not args.at_lsn:
@@ -2592,13 +2687,13 @@ def main(argv: list[str] | None = None) -> int:
                         ):
                             preparer = BranchPreparer(
                                 config, args.verify_seed_against_materializer,
-                                online=args.online or args.at_lsn is not None
+                                online=args.online or args.at_lsn is not None or instant is not None
                             )
 
                             if history:
-                                selected = history.choose(preparer, args.at_lsn)
+                                selected = history.choose(preparer, args.at_lsn, instant)
                                 receipt = preparer.reuse_base(selected, preparer.read_journal(),
-                                                              args.at_lsn, shared=True)
+                                                              args.at_lsn, shared=True, at_time=instant)
                             else:
                                 receipt = preparer.execute(args.at_lsn, source)
                             print(json.dumps(receipt, sort_keys=True))

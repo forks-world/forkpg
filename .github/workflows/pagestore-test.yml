@@ -601,7 +601,7 @@ jobs:
       - name: Recover an online branch to a WAL record end with mixed writes
         run: contrib/pagestore/mvp_golden_test.sh "$(pwd)/build" --at-lsn
 
-      - name: Capture periodic branch snapshots and recover through shared WAL
+      - name: Recover by timestamp and LSN across rolling snapshot retirement
         run: contrib/pagestore/mvp_golden_test.sh "$(pwd)/build" --history
 
       - name: Run H1 branch controller prepared-receipt crash slice

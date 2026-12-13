@@ -105,6 +105,7 @@
 #include "utils/xid8.h"
 #include "utils/relmapper.h"
 #include "utils/snapmgr.h"
+#include "utils/timestamp.h"
 #include "utils/wait_classes.h"
 #include "utils/wait_event.h"
 #include "walredo_client.h"
@@ -15224,8 +15225,15 @@ static int
 pagestore_online_wal_page_read(XLogReaderState *state, XLogRecPtr page,
 							   int reqLen, XLogRecPtr target, char *buf)
 {
-	int			n = pagestore_localsvc_wal_read(pagestore_localsvc_timeline(),
-											 page, XLOG_BLCKSZ, buf);
+	int			n;
+
+	/* A time scan can stop mid-record at the end of the last complete
+	 * archive segment. A short page inside that bound is a coverage gap. */
+	if (state->private_data && page >= *((XLogRecPtr *) state->private_data))
+		return -1;
+	n = pagestore_localsvc_wal_read(pagestore_localsvc_timeline(), page, XLOG_BLCKSZ, buf);
+	if (state->private_data && n != XLOG_BLCKSZ)
+		ereport(ERROR, (errmsg("missing archived WAL page during timestamp resolution")));
 
 	return n == XLOG_BLCKSZ ? n : -1;
 }
@@ -15234,23 +15242,26 @@ pagestore_online_wal_page_read(XLogReaderState *state, XLogRecPtr page,
  * recovery_target_lsn compares record START positions. A checkpoint end
  * would stop at the very next record and miss concurrent commits. Require
  * an intact chain through the switch at the physical fork and, for staged
- * recovery, up to the exact requested record end.
+ * recovery, up to the exact requested record end. In time mode target
+ * bounds the archive scan and the result is the preceding record END.
  */
 static XLogRecPtr
-pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
-								 XLogRecPtr target)
+pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
+						  XLogRecPtr target, const TimestampTz *stop_time)
 {
 	XLogReaderState *reader;
 	XLogRecPtr	result = InvalidXLogRecPtr;
 	char	   *errm = NULL;
 
 	reader = XLogReaderAllocate(wal_segment_size, NULL,
-								XL_ROUTINE(.page_read = &pagestore_online_wal_page_read), NULL);
+								XL_ROUTINE(.page_read = &pagestore_online_wal_page_read),
+								stop_time ? &target : NULL);
 	if (!reader)
 		ereport(ERROR, (errmsg("could not allocate online branch WAL reader")));
 	PG_TRY();
 	{
 		bool		saw_switch = false;
+		XLogRecPtr	previous_end = InvalidXLogRecPtr;
 
 		reader->system_identifier = GetSystemIdentifier();
 		XLogBeginRead(reader, checkpoint);
@@ -15266,7 +15277,7 @@ pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 			{
 				if (reader->EndRecPtr != fork_lsn || rmid != RM_XLOG_ID ||
 					info != XLOG_SWITCH)
-					break;
+					ereport(ERROR, (errmsg("online branch WAL lacks a verified switch at the fork")));
 				saw_switch = true;
 			}
 			else if (rmid == RM_DBASE_ID || rmid == RM_TBLSPC_ID ||
@@ -15274,21 +15285,98 @@ pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 												info == XLOG_END_OF_RECOVERY)) ||
 					 (rmid == RM_XACT_ID && (info & XLOG_XACT_OPMASK) == XLOG_XACT_PREPARE))
 				ereport(ERROR, (errmsg("unsupported database, tablespace, timeline, parameter or prepared transaction change in branch WAL")));
+			if (stop_time)
+			{
+				uint8		op = info & XLOG_XACT_OPMASK;
+
+				if (reader->EndRecPtr > target)
+					break;
+				/* Match inclusive recoveryStopsBefore(). WAL order matters:
+				 * concurrent transactions can record timestamps out of order.
+				 * Use local xact_time, never replication origin timestamps. */
+				if (rmid == RM_XACT_ID &&
+					(op == XLOG_XACT_COMMIT || op == XLOG_XACT_COMMIT_PREPARED ||
+					 op == XLOG_XACT_ABORT || op == XLOG_XACT_ABORT_PREPARED))
+				{
+					TimestampTz xtime;
+
+					if (XLogRecGetDataLen(reader) < sizeof(xtime))
+						ereport(ERROR, (errmsg("short transaction record in online branch WAL")));
+					if (op == XLOG_XACT_COMMIT || op == XLOG_XACT_COMMIT_PREPARED)
+						xtime = ((xl_xact_commit *) XLogRecGetData(reader))->xact_time;
+					else
+						xtime = ((xl_xact_abort *) XLogRecGetData(reader))->xact_time;
+					if (xtime > *stop_time)
+					{
+						result = previous_end;
+						break;
+					}
+				}
+				previous_end = reader->EndRecPtr;
+				if (previous_end == target)
+					break;
+				continue;
+			}
 			if (reader->EndRecPtr < target)
 				continue;
 			if (reader->EndRecPtr == target)
 				result = reader->ReadRecPtr;
 			break;
 		}
+		if (stop_time && (!saw_switch || errm))
+			ereport(ERROR, (errmsg("could not verify archived WAL for branch timestamp"),
+							errdetail_internal("%s", errm ? errm : "Missing snapshot switch.")));
 	}
 	PG_FINALLY();
 	{
 		XLogReaderFree(reader);
 	}
 	PG_END_TRY();
-	if (XLogRecPtrIsInvalid(result))
+	if (!stop_time && XLogRecPtrIsInvalid(result))
 		ereport(ERROR, (errmsg("online branch WAL lacks a verified switch or exact target record end")));
 	return result;
+}
+
+static XLogRecPtr
+pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
+								 XLogRecPtr target)
+{
+	return pagestore_scan_online_wal(checkpoint, fork_lsn, target, NULL);
+}
+
+/* A missing later transaction is not proof of an exact cut. The controller
+ * can archive a fresh commit and retry, including on an idle writer. */
+PG_FUNCTION_INFO_V1(pagestore_branch_lsn_at_time);
+Datum
+pagestore_branch_lsn_at_time(PG_FUNCTION_ARGS)
+{
+	XLogRecPtr	recovery = PG_GETARG_LSN(0);
+	XLogRecPtr	fork_lsn = PG_GETARG_LSN(1);
+	TimestampTz target = PG_GETARG_TIMESTAMPTZ(2);
+	XLogRecPtr	end;
+	XLogRecPtr	flushed;
+	XLogRecPtr	result;
+
+	if (!superuser())
+		ereport(ERROR, (errmsg("must be superuser to resolve a branch timestamp")));
+	pagestore_require_localsvc_monitoring();
+	if (RecoveryInProgress() || pagestore_localsvc_read_lsn() != 0 ||
+		pagestore_route_all || pagestore_route_user_tablespaces ||
+		max_prepared_xacts != 0 || !recovery || recovery >= fork_lsn ||
+		fork_lsn % wal_segment_size != 0)
+		ereport(ERROR, (errmsg("timestamp resolution requires a WAL-only writer and an online snapshot")));
+	if (TIMESTAMP_NOT_FINITE(target) || target > GetCurrentTimestamp())
+		ereport(ERROR, (errmsg("branch timestamp must be finite and cannot be in the future")));
+	end = pagestore_localsvc_wal_end();
+	flushed = GetFlushRecPtr(NULL);
+	end = Min(end, flushed);
+	if (end < fork_lsn)
+		ereport(ERROR, (errmsg("branch snapshot exceeds archived or flushed WAL")));
+	end -= end % wal_segment_size;
+	result = pagestore_scan_online_wal(recovery, fork_lsn, end, &target);
+	if (XLogRecPtrIsInvalid(result))
+		PG_RETURN_NULL();
+	PG_RETURN_LSN(result);
 }
 
 /* Keep the exact, CRC-checked snapshot horizons and relation maps. Only the

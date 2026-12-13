@@ -255,7 +255,7 @@ until a higher controller generation takes over.
 
 Use the installed controller with the same schema-2 configuration as the
 serialized flow below. Install the matching library and controller, upgrade
-the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.11'`, and
+the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.12'`, and
 let the materializer replay the upgrade before invoking the controller.
 
 ```sh
@@ -459,10 +459,50 @@ correct incarnation after outstanding preparations finish. Deleting a
 snapshot leaves completed siblings' retention in place. Automatic retirement
 and reuse require an explicit retention policy.
 
+### Branch at a timestamp
+
+Install the matching daemon, controller and 1.12 extension. On the original
+writer, update the extension and let the materializer replay the change.
+Use a managed history pool and an unused child configuration.
+
+```sh
+pagestore_branch_prepare --history history.json --config child.json \
+  --at-time '2026-12-12T14:30:00.123456+01:00'
+```
+
+Supply a calendar date, time with seconds and explicit `Z` or `±HH:MM`
+offset. Fractions can contain up to six digits. The receipt normalizes
+`target_time` to UTC. The controller rejects future targets and times
+before the first eligible snapshot. Use `--at-time` or `--at-lsn` per
+request. Boot the child with the same `target_record_lsn` and `target_lsn`
+settings used for exact LSN recovery above.
+
+The controller chooses the greatest live fork confirmed by the writer
+at or before the requested time. It records `history_writer_time` after
+the snapshot's WAL is protected. Older local receipts use their completion
+second rounded up. This conservative bound can leave a short interval
+between a physical fork and its eligibility. Keep the writer and controller
+clocks synchronized.
+
+The writer scans archived WAL in order from that fork. As in inclusive
+PostgreSQL time recovery, it stops immediately before the first transaction
+commit or abort with a local timestamp strictly later than the request.
+The preceding record end becomes the exact LSN target. Concurrent
+transactions can finish out of timestamp order, so this selects a WAL
+prefix. It requires no commit timestamp tracking. The scan cost grows
+with WAL volume since the selected snapshot.
+
+If the archive lacks a later transaction, the controller allocates one XID
+in an empty transaction on the writer, switches WAL and waits for archival.
+This can add archive traffic on an idle writer. Without a verified stop
+record the request fails. An interrupted clone retains the resolved LSN
+alongside the requested time. Retry with the same instant, including an
+equivalent offset if desired. A retry never moves to a later WAL end.
+
 ### Rolling retention for point-in-time recovery
 
 Upgrade the POSIX daemon, library and controller together, then update the
-writer extension to 1.11 and wait for materializer replay. Finish any
+writer extension to 1.11 or later and wait for materializer replay. Finish any
 interrupted clones created by older controllers before enabling retention.
 They have no durable registration in their source receipts. Keep snapshot
 slots exclusively for the controller. Never boot a compute on a pool slot.
@@ -489,7 +529,7 @@ The cutoff uses the controller's wall clock and completed snapshot times.
 Keep clocks synchronized. The controller retains all snapshots newer than
 the cutoff and the highest fork LSN completed at or before it. It verifies
 that boundary snapshot and its WAL before retiring older bases. The window
-is a retention policy. Requests still use exact LSNs and require a snapshot
+is a retention policy. Both timestamp and LSN requests require a snapshot
 and continuous WAL coverage. Enabling or extending the policy cannot
 recover history already removed.
 

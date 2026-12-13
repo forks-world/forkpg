@@ -173,6 +173,73 @@ class BranchPrepareTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.BranchPrepareError, "reserved"):
             history.choose(first, "0/90")
 
+    def test_timestamp_requires_explicit_zone_and_microsecond_precision(self):
+        self.assertEqual(MODULE.canonical_time("2026-03-01T01:00:00.000123+02:00"),
+                         "2026-02-28T23:00:00.000123Z")
+        self.assertEqual(MODULE.canonical_time("2026-02-28 18:00:00-05:00"),
+                         MODULE.canonical_time("2026-02-28T23:00:00Z"))
+        for value in ("now", "infinity", "2026-01-01", "2026-01-01T00:00:00",
+                      "2026-01-01T00:00:00.1234567Z", "2026-02-29T00:00:00Z",
+                      "2026-01-01T00:00:00+00:60", "0001-01-01T00:00:00+01:00"):
+            with self.subTest(value=value), self.assertRaises(MODULE.BranchPrepareError):
+                MODULE.canonical_time(value)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            MODULE.parse_args(["--at-lsn", "0/40", "--at-time", "2026-01-01T00:00:00Z"])
+
+    def test_timestamp_selection_uses_writer_time_and_legacy_ceiling(self):
+        history, (first, second, _), child = self.history_fixture()
+        self.history_receipt(first, history_ready_at=100)
+        instant = "1970-01-01T00:03:19.900001Z"
+        self.history_receipt(second, "0/60", history_ready_at=200, history_writer_time=instant)
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "no live"):
+            history.choose(child, None, "1970-01-01T00:01:39.999999Z")
+        self.assertEqual(history.choose(child, None, "1970-01-01T00:01:40.000000Z"), first.config)
+        self.assertEqual(history.choose(child, None, "1970-01-01T00:03:19.900000Z"), first.config)
+        self.assertEqual(history.choose(child, None, instant), second.config)
+
+    def test_timestamp_resolution_archives_only_when_stop_record_is_missing(self):
+        _, (base, _, _), child = self.history_fixture()
+        receipt = self.history_receipt(base, history_ready_at=100)
+        instant = "2026-03-01T00:00:00.000001Z"
+        child.validate_recovery_writer = mock.Mock()
+        child.require_fresh_timeline = mock.Mock()
+        child.check_online_source = mock.Mock()
+        child.archive_checkpoint = mock.Mock()
+        child.writer_sql.side_effect = ["0/30", "0/00000000", "123", "0/40", "0/0", "124", "0/0"]
+        self.assertEqual(child.resolve_time(receipt, instant), "0/30")
+        child.archive_checkpoint.assert_not_called()
+        self.assertEqual(child.resolve_time(receipt, instant), "0/40")
+        child.archive_checkpoint.assert_called_once_with(private=False)
+        self.assertIn("pg_current_xact_id", child.writer_sql.call_args_list[2].args[0])
+        self.assertIn(instant, child.writer_sql.call_args.args[0])
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "does not prove"):
+            child.resolve_time(receipt, instant)
+        self.assertIsNone(child.read_journal())
+
+    def test_timestamp_pin_and_receipt_retries_never_resolve_again(self):
+        history, (first, _, _), child = self.history_fixture()
+        instant = "2026-03-01T00:00:00.000001Z"
+        self.history_receipt(first, history_ready_at=100)
+        first.pending_clone(child.config, True, target_time=instant, target_lsn="0/00000090")
+        child.resolve_time = mock.Mock(side_effect=AssertionError("unexpected second scan"))
+        child.require_fork_on_segment_boundary = mock.Mock()
+        child.require_fresh_timeline = mock.Mock()
+        child.validate_recovery_writer = mock.Mock()
+        child.check_online_source = mock.Mock()
+        child.writer_sql.side_effect = ["0/99", "0/99", "0/88", MODULE.BranchPrepareError("lost reply")]
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "lost reply"):
+            child.reuse_base(first.config, None, None, shared=True, at_time=instant)
+        prior = child.read_journal()
+        self.assertEqual((prior["target_time"], prior["target_lsn"]), (instant, "0/00000090"))
+        for when in (None, "2026-03-01T00:00:00.000002Z"):
+            with self.assertRaisesRegex(MODULE.BranchPrepareError, "timestamp or target mode"):
+                child.reuse_base(first.config, prior, "0/90", shared=True, at_time=when)
+        child.writer_sql.side_effect = ["0/99", "0/99", "0/88", "0/88"]
+        result = child.reuse_base(first.config, prior, None, shared=True, at_time=instant)
+        self.assertEqual(result["state"], "complete")
+        self.assertNotIn("history_pending", first.read_journal())
+        self.assertEqual(history.choose(child, None, instant), first.config)
+
     def test_history_retry_keeps_chosen_source_and_mode(self):
         history, (first, second, _), child = self.history_fixture()
         self.history_receipt(first, history_ready_at=100)
@@ -199,6 +266,7 @@ class BranchPrepareTests(unittest.TestCase):
         self.assertNotIn("history_ready_at", interrupted.read_journal())
         self.assertEqual(history.next_capture(), (interrupted.config, 0))
         interrupted.bind_shared_wal.side_effect = None
+        interrupted.writer_sql = mock.Mock(return_value="1970-01-01T00:03:19.900000Z")
         with mock.patch.object(MODULE.time, "time", return_value=200):
             interrupted.capture_history()
         self.assertEqual(history.next_capture(), (unused.config, 260))

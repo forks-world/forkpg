@@ -185,6 +185,21 @@ only coordinates controllers sharing that lock. A vendor lacking these
 guarantees must leave the capability clear. The client never falls back
 to an unrestricted branch delete.
 
+[Time-based branching](MATERIALIZATION.md#branch-at-a-timestamp) uses the
+same local IPC operations for WAL reads and branch creation. PostgreSQL
+decodes transaction timestamps in WAL order. The controller saves the
+requested UTC time and resolved record end. Both preflight and creation
+must validate the original live snapshot and its finite admission sequence
+before relying on its preserved page versions after compaction.
+
+For a distributed vendor, the snapshot time must bound the cut on the
+writer's clock. Archive upload timestamps or a proxy's local clock cannot
+establish that bound. Read a continuous, durable prefix of the same parent
+incarnation. If the archive lacks the stopping transaction, the writer can
+produce a later commit and wait for the owner to acknowledge coverage.
+The owner must retain the selected snapshot until the exact child interval
+is protected, including through failover and lost replies.
+
 ## Review checklist for a new feature
 
 - What does forkpg request over local IPC, and what does success mean?
