@@ -907,6 +907,7 @@ request_is_write(PsOpcode opcode)
 		case PS_OP_WAL_TIME_TRACK:
 		case PS_OP_WAL_TIME_SOURCE:
 		case PS_OP_WAL_TIME_FLUSH:
+		case PS_OP_WAL_TIME_STATUS:
 		case PS_OP_WAL_INDEX_GET:
 		case PS_OP_WAL_RETAIN_FLOOR:
 		case PS_OP_RETENTION_PIN_GET:
@@ -1105,7 +1106,8 @@ run_request_admitted(PsChannel *ch)
 		if (op == PS_OP_WAL_APPEND || op == PS_OP_WAL_SIZE || op == PS_OP_WAL_READ ||
 			op == PS_OP_WAL_INDEX_PROGRESS || op == PS_OP_WAL_TIME_LOOKUP ||
 			op == PS_OP_WAL_TIME_ADD || op == PS_OP_WAL_TIME_TRACK ||
-			op == PS_OP_WAL_TIME_SOURCE || op == PS_OP_WAL_TIME_FLUSH)
+			op == PS_OP_WAL_TIME_SOURCE || op == PS_OP_WAL_TIME_FLUSH ||
+			op == PS_OP_WAL_TIME_STATUS)
 			shard = 0;
 		else if (op == PS_OP_WAL_RETAIN_FLOOR ||
 				 op == PS_OP_RETENTION_FLOOR)
@@ -1917,7 +1919,7 @@ main(int argc, char **argv)
 	if (ps_storage == &PsStoragePosix)
 		hdr->frontend_capabilities |= PS_FRONTEND_CAP_SHARED_WAL |
 			PS_FRONTEND_CAP_RETIRE_HISTORY | PS_FRONTEND_CAP_WAL_TIME_INDEX |
-			PS_FRONTEND_CAP_WAL_TIME_ARCHIVE;
+			PS_FRONTEND_CAP_WAL_TIME_ARCHIVE | PS_FRONTEND_CAP_WAL_TIME_STATUS;
 	if (archive_progress_registry_ready)
 		hdr->frontend_capabilities |= PS_FRONTEND_CAP_ARCHIVE_PROGRESS_SNAPSHOT |
 			PS_FRONTEND_CAP_ARCHIVE_PROGRESS_COORDINATION;

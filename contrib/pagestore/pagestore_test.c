@@ -6820,13 +6820,35 @@ op_archive_time(PsOpcode op, uint64_t fork, uint64_t end)
 	return p.system_id == 42 && p.switch_lsn == 1100 && p.fork_lsn == fork;
 }
 
+static int
+check_time_horizons(uint64_t system_id, uint64_t fork, uint64_t indexed, uint64_t saved)
+{
+	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+	PsWalTimePoint p = {0};
+
+	p.system_id = system_id;
+	ch->opcode = PS_OP_WAL_TIME_STATUS;
+	ch->timeline = 0;
+	ch->incarnation = 1;
+	ch->datalen = sizeof(p);
+	memcpy(ch->data, &p, sizeof(p));
+	cl_exec();
+	memcpy(&p, ch->data, sizeof(p));
+	return ch->status == PS_STATUS_OK && ch->req_lsn == 2000 &&
+		ch->req_seq == saved && ch->result == (fork != 0) &&
+		p.system_id == system_id && p.fork_lsn == fork && p.end_lsn == indexed;
+}
+
 static void
 check_wal_time_index(void)
 {
+	check(check_time_horizons(42, 0, 0, 0), "untracked owner reports only shipped WAL");
 	check(op_wal_time(1, 42, 0, 2000, 100) == 0, "cold time index misses");
 	check(op_archive_time(PS_OP_WAL_TIME_TRACK, 1200, 0) &&
 		  op_archive_time(PS_OP_WAL_TIME_SOURCE, 1200, 2000),
-		  "register a snapshot and expose its switch to the archiver");
+		  "register a snapshot and expose its switch to the time index worker");
+	check(check_time_horizons(42, 1200, 1200, 1200) &&
+		  check_time_horizons(43, 0, 0, 0), "time index status is scoped to the writer system");
 	check(op_wal_time(1, 42, 1220, 1250, INT64_MIN) == 1250 &&
 		  op_wal_time(1, 42, 1260, 1300, 100) == 1300 &&
 		  op_wal_time(1, 42, 1320, 1350, 100) == 1350,
@@ -6863,6 +6885,8 @@ check_wal_time_index(void)
 		  "checkpoint time index and skip already covered segments");
 	check(op_wal_time(1, 42, 1999, 2000, 2000) == 2000,
 		  "an uncheckpointed tail can be lost on restart");
+	check(check_time_horizons(42, 1200, 2000, 1999),
+		  "time index status distinguishes indexed and saved horizons");
 }
 
 static void
@@ -6925,11 +6949,13 @@ run_shared_wal_suite(const char *daemon_path, const char *tmpbase)
 	wait_ready(shm, 8192);
 	client_attach(shm, 8192);
 	check(op_wal_time(1, 42, 0, 2000, INT64_MAX) == 1999 &&
+		  check_time_horizons(42, 1200, 1999, 1999) &&
 		  op_archive_time(PS_OP_WAL_TIME_SOURCE, 1200, 2000),
 		  "restart restores the verified prefix and requests only missing work");
 	check(op_archive_time(PS_OP_WAL_TIME_TRACK, 1500, 0) &&
 		  !op_archive_time(PS_OP_WAL_TIME_TRACK, 1200, 0) &&
 		  op_wal_time(1, 42, 1999, 2000, 2000) == 2000 &&
+		  check_time_horizons(42, 1500, 1500, 1500) &&
 		  op_archive_time(PS_OP_WAL_TIME_SOURCE, 1500, 2000),
 		  "historical scans and delayed retries cannot redirect archive indexing");
 	check(op_wal_read(1, 1600, 400, buf) == 300 && buf[199] == 0x31 && buf[200] == 0x71,

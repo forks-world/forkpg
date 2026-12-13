@@ -975,11 +975,13 @@ test_explicit_wal_vacuum(void)
 		  "construct vacuum with a retained reader and durable index progress");
 	check(wal_time_point_status(PS_OP_WAL_TIME_ADD) == 1 &&
 		  wal_time_point_status(PS_OP_WAL_TIME_LOOKUP) == 1 &&
+		  wal_time_point_status(PS_OP_WAL_TIME_STATUS) == 1 &&
 		  wal_time_point_status(PS_OP_WAL_TIME_FLUSH) == 1,
 		  "persist a time point in the retained suffix before vacuum");
 	check(ps_core_wal_vacuum() >= 0 && segment_count(store, 0) == 2,
 		  "explicit vacuum removes only WAL preceding the reader pin");
 	check(wal_time_point_status(PS_OP_WAL_TIME_LOOKUP) == 0 &&
+		  wal_time_point_status(PS_OP_WAL_TIME_STATUS) == 0 &&
 		  wal_time_point_status(PS_OP_WAL_TIME_ADD) == 0,
 		  "a reclaimed snapshot switch invalidates even a surviving time point");
 	close_store();

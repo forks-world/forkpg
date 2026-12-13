@@ -6941,6 +6941,7 @@ typedef struct WalTimeIndex
 {
 	uint64_t	incarnation;
 	PsWalTimePoint base;
+	uint64_t	saved_end;		/* last successful atomic checkpoint */
 	uint64_t	spacing;
 	unsigned	count;
 	int			dirty;
@@ -29501,7 +29502,11 @@ wal_time_save(uint32_t tl, WalTimeIndex *idx)
 		rc = -1;
 	}
 	else
+	{
+		idx->saved_end = idx->count ? idx->points[idx->count - 1].end_lsn :
+			idx->base.fork_lsn;
 		idx->dirty = 0;
+	}
 done:
 	close(dir);
 	return rc;
@@ -29580,6 +29585,7 @@ wal_time_restore(uint32_t tl)
 	if (previous > wal_end_read(tl) ||
 		!wal_coverage_advance(tl, wal_log_start(tl), previous))
 		goto invalid;
+	idx->saved_end = previous;
 	wal_time_indexes[tl] = idx;
 	return;
 invalid:
@@ -29607,6 +29613,7 @@ wal_time_request(PsChannel *ch)
 	int			track = ch->opcode == PS_OP_WAL_TIME_TRACK;
 	int			source = ch->opcode == PS_OP_WAL_TIME_SOURCE;
 	int			flush = ch->opcode == PS_OP_WAL_TIME_FLUSH;
+	int			status = ch->opcode == PS_OP_WAL_TIME_STATUS;
 	pthread_rwlock_t *lock = wal_log_lock_for(tl);
 	PsWalTimePoint p;
 	WalTimeIndex *idx;
@@ -29620,8 +29627,8 @@ wal_time_request(PsChannel *ch)
 	memcpy(&p, ch->data, sizeof(p));
 	if (track || flush)
 		p.end_lsn = p.fork_lsn;
-	if (!p.system_id || (!source && (!p.switch_lsn || p.switch_lsn >= p.fork_lsn)) ||
-		(!track && !flush && !source && p.end_lsn <= p.fork_lsn) ||
+	if (!p.system_id || (!source && !status && (!p.switch_lsn || p.switch_lsn >= p.fork_lsn)) ||
+		(!track && !flush && !source && !status && p.end_lsn <= p.fork_lsn) ||
 		(publish && (p.start_lsn < p.fork_lsn || p.start_lsn >= p.end_lsn)))
 		return -1;
 
@@ -29631,6 +29638,24 @@ wal_time_request(PsChannel *ch)
 		pthread_rwlock_rdlock(lock);
 	slot = &wal_time_indexes[tl];
 	idx = *slot;
+	if (status)
+	{
+		ch->req_lsn = wal_end_read(tl);
+		ch->req_seq = 0;
+		if (!idx || idx->incarnation != ch->incarnation ||
+			idx->base.system_id != p.system_id ||
+			!wal_reclaim_frontier_ancestry_allows(tl, idx->base.switch_lsn) ||
+			wal_log_start(tl) > idx->base.switch_lsn)
+			goto done;
+		p = idx->base;
+		p.end_lsn = idx->count ? idx->points[idx->count - 1].end_lsn : p.fork_lsn;
+		if (p.end_lsn > ch->req_lsn)
+			goto done;
+		ch->req_seq = idx->saved_end;
+		memcpy(ch->data, &p, sizeof(p));
+		ch->result = 1;
+		goto done;
+	}
 	if (source)
 	{
 		if (!idx || idx->incarnation != ch->incarnation ||
@@ -29680,6 +29705,7 @@ wal_time_request(PsChannel *ch)
 		}
 		idx->incarnation = ch->incarnation;
 		idx->base = (PsWalTimePoint) {p.system_id, p.switch_lsn, p.fork_lsn, 0, 0, 0};
+		idx->saved_end = 0;
 		idx->count = 0;
 		idx->spacing = 0;
 		idx->dirty = 1;
@@ -30227,6 +30253,7 @@ ps_handle_meta(PsChannel *ch)
 		case PS_OP_WAL_TIME_TRACK:
 		case PS_OP_WAL_TIME_SOURCE:
 		case PS_OP_WAL_TIME_FLUSH:
+		case PS_OP_WAL_TIME_STATUS:
 			if (wal_time_request(ch) != 0)
 				ch->status = PS_STATUS_ERROR;
 			break;
