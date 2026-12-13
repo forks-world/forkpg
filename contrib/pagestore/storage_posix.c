@@ -2189,6 +2189,14 @@ posix_timeline_root_entry(uint32_t tl, const char *name,
 {
 	if (strcmp(name, wal_name) == 0 || strcmp(name, wal_rewrite_name) == 0)
 		return 1;
+	if (strncmp(name, "wal_time_", 9) == 0)
+	{
+		char		index[64], tmp[64];
+
+		snprintf(index, sizeof(index), "wal_time_%u", tl);
+		snprintf(tmp, sizeof(tmp), "wal_time_%u.tmp", tl);
+		return strcmp(name, index) == 0 || strcmp(name, tmp) == 0;
+	}
 	if (strncmp(name, wal_name, strlen(wal_name)) == 0 &&
 		name[strlen(wal_name)] == '.')
 		return -1;

@@ -817,6 +817,9 @@ ROLLBACK;
 CREATE INDEX cut_idx ON cut_data(payload) WHERE id < 1000;
 SQL
 	if [ -n "$HISTORY" ]; then
+		# End a segment before the requested cuts. The first lookup must
+		# already be able to resume from this archive-built prefix.
+		archive_current_wal || fail "time index prefix did not reach pagestore"
 		abort_time=$("${WP[@]}" -q -c "BEGIN; UPDATE cut_data SET payload='discard' WHERE id=1;
 			SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"');
 			ROLLBACK;") || fail "could not capture time before abort"
@@ -884,15 +887,28 @@ if [ -n "$HISTORY" ]; then
 		"time scan stops before a later abort even when the next commit is further ahead"
 	commit_cut=$(resolve_time off "$target_time" 2>"$TMPROOT/sequential.log") || fail "sequential commit scan"
 	[ -n "$commit_cut" ] || fail "missing sequential commit cut"
+	assert_eq "$(resolve_time on "$target_time" 2>"$TMPROOT/first-time.log")" "$commit_cut" "first indexed inclusive commit matches sequential scan"
+	grep -q 'WAL time index resume at' "$TMPROOT/first-time.log" || fail "archiver did not build the first time point"
 	assert_eq "$(resolve_time on "$abort_time")" "$abort_cut" "indexed abort cut matches sequential scan"
-	assert_eq "$(resolve_time on "$target_time")" "$commit_cut" "indexed inclusive commit matches sequential scan"
 	assert_eq "$(resolve_time on "$target_time" 2>"$TMPROOT/warm.log")" "$commit_cut" "repeat time lookup from a new backend"
 	grep -q 'WAL time index resume at' "$TMPROOT/warm.log" || fail "no shared WAL time index hit"
 	sequential_reads=$(awk '/pagestore branch WAL page reads/ {print $NF}' "$TMPROOT/sequential.log")
+	first_reads=$(awk '/pagestore branch WAL page reads/ {print $NF}' "$TMPROOT/first-time.log")
 	warm_reads=$(awk '/pagestore branch WAL page reads/ {print $NF}' "$TMPROOT/warm.log")
+	[ "$first_reads" -lt "$sequential_reads" ] || fail "archive indexing did not reduce first lookup reads"
 	[ "$warm_reads" -lt "$sequential_reads" ] || fail "time index did not reduce WAL page reads"
 	echo "ok   - time lookup read $warm_reads WAL pages with the index and $sequential_reads sequentially"
 	assert_eq "$(resolve_time on "$abort_time")" "$abort_cut" "earlier time ignores later indexed commits"
+	"$BIN/pg_ctl" -D "$MATERIALIZER" -m fast -w stop >/dev/null 2>&1 || fail "stop materializer for index restart"
+	"$BIN/pg_ctl" -D "$WRITER" -m fast -w stop >/dev/null 2>&1 || fail "stop writer for index restart"
+	stop_daemon && start_daemon || fail "restart daemon with saved time index"
+	"$BIN/pg_ctl" -D "$WRITER" -l "$WRITER/writer.log" -w start >/dev/null 2>&1 || fail "restart indexed writer"
+	"$BIN/pg_ctl" -D "$MATERIALIZER" -l "$MATERIALIZER/materializer.log" -w start >/dev/null 2>&1 || fail "restart indexed materializer"
+	assert_eq "$(resolve_time on "$target_time" 2>"$TMPROOT/reopen.log")" "$commit_cut" "reopened index preserves exact cut"
+	grep -q 'WAL time index resume at' "$TMPROOT/reopen.log" || fail "restart lost the archive time index"
+	reopen_reads=$(awk '/pagestore branch WAL page reads/ {print $NF}' "$TMPROOT/reopen.log")
+	[ "$reopen_reads" -lt "$sequential_reads" ] || fail "reopened index did not reduce reads"
+	echo "ok   - first lookup read $first_reads WAL pages, after restart $reopen_reads, sequentially $sequential_reads"
 fi
 wait_materializer_note 2 after_fork || fail "post-fork parent page was not materialized"
 "$BIN/pg_ctl" -D "$MATERIALIZER" -m fast -w restart >/dev/null 2>&1 ||

@@ -194,18 +194,37 @@ before relying on its preserved page versions after compaction.
 
 The optional `PS_FRONTEND_CAP_WAL_TIME_INDEX` lets the PostgreSQL decoder
 publish verified prefixes with `WAL_TIME_ADD` and request a resume point
-with `WAL_TIME_LOOKUP`. The POSIX daemon keeps this index in memory.
+with `WAL_TIME_LOOKUP`. These operations also work with a memory-only owner.
 The key includes the system identifier, parent timeline and incarnation,
 switch record start and physical fork. Each point covers a continuous
 prefix that passed the online branch record checks. Its time bound is the
 running maximum of local transaction end times in WAL order. Both time
 and LSN bounds are inclusive. The index grants no access to reclaimed WAL.
 
+`PS_FRONTEND_CAP_WAL_TIME_ARCHIVE` adds three operations for owners that
+also support incremental indexing and checkpoint recovery.
+
+| Request | Owner responsibility |
+|---|---|
+| `WAL_TIME_TRACK` | Register the verified physical fork and switch. A retry of an older snapshot cannot rewind the active fork. |
+| `WAL_TIME_SOURCE` | Return the active switch only for the matching system and live incarnation with a newer completed segment to index. |
+| `WAL_TIME_FLUSH` | Checkpoint the matching active index. Ignore stale publications for a different snapshot. |
+
+Online snapshot preparation registers the switch. The PostgreSQL archiver
+requests the source and checkpoints progress after shipping a complete
+segment, independently of the optional per-page WAL index worker.
+The POSIX owner publishes a checksummed file by atomic replacement.
+On restart it validates the surviving WAL prefix before serving a hit.
+An older owner can continue to serve the original lookup and add operations.
+The SQL and controller interfaces remain unchanged.
+
 A distributed owner advertising this capability must accept summaries
 only from a trusted decoder of its immutable WAL. Fence publication and
 lookup against the live parent incarnation, coverage and retained range.
-On ownership change the new owner can start cold. A proxy that cannot
-establish these guarantees leaves the capability off and forwards WAL
+On ownership change the new owner can start cold. Before reusing a
+checkpoint it must validate the source generation and durable WAL coverage
+against the current authority. A proxy that cannot establish these
+guarantees leaves the capability off and forwards WAL
 reads for sequential verification. The local POSIX path is the only
 implementation currently advertising the capability.
 
