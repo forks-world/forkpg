@@ -187,7 +187,8 @@ extern int pagestore_localsvc_wal_base_read(const PageStoreRelKey *key,
 extern void pagestore_localsvc_check_branch(uint32 new_tl, uint32 parent_tl,
 										   uint64 branch_lsn,
 										   uint64 target_incarnation,
-										   uint64 parent_incarnation);
+										   uint64 parent_incarnation,
+										   uint32 source, uint64 source_incarnation);
 extern void pagestore_localsvc_require_branch(uint32 new_tl, uint32 parent_tl,
 											 uint64 branch_lsn,
 											 uint64 target_incarnation,
@@ -211,7 +212,18 @@ extern bool pagestore_localsvc_create_branch_proven(uint32 new_tl, uint32 parent
 												   uint64 branch_lsn, uint64 target_incarnation,
 												   uint64 parent_incarnation);
 extern bool pagestore_localsvc_branch_is_finite(uint32 timeline, uint64 incarnation);
+extern void pagestore_localsvc_require_reusable_base(void);
+extern void pagestore_localsvc_share_wal(uint32 child, uint32 parent, uint64 fork,
+										 uint64 incarnation, uint64 parent_incarnation,
+										 uint64 floor, uint64 end);
+extern void pagestore_localsvc_reuse_base(uint32 child, uint32 parent, uint64 fork,
+										 uint64 incarnation, uint64 parent_incarnation,
+										 uint32 source, uint64 source_incarnation);
 extern void pagestore_localsvc_detach(void);
+extern void pagestore_localsvc_wal_append_for(uint32 timeline, uint64 incarnation,
+											  uint64 start_lsn, const void *data, uint32 len);
+extern uint64 pagestore_localsvc_wal_end_for(uint32 timeline, uint64 incarnation,
+											 int timeout_ms);
 extern void pagestore_localsvc_wal_append(uint64 start_lsn, const void *data,
 										  uint32 len);
 extern void pagestore_localsvc_walidx_add(const PageStoreRelKey *key,
@@ -227,6 +239,9 @@ extern int	pagestore_localsvc_walidx_get(const PageStoreRelKey *key,
 										  PsWalRec **out);
 extern uint64 pagestore_localsvc_walidx_progress(void);
 extern void pagestore_localsvc_walidx_commit(uint64 start_lsn, uint64 end_lsn);
+extern bool pagestore_localsvc_wal_time_point(PsWalTimePoint *point, PsOpcode op);
+extern bool pagestore_localsvc_wal_time_status(PsWalTimePoint *point, uint64 *shipped,
+											   uint64 *saved);
 extern bool pagestore_localsvc_timeline_parent(uint32 timeline,
 											 uint32 *parent_timeline,
 											 uint64 *branch_lsn);
@@ -240,6 +255,8 @@ extern bool pagestore_localsvc_timeline_info(uint32 timeline,
 	uint64 *parent_incarnation, int timeout_ms);
 extern uint8 pagestore_localsvc_begin_delete(uint32 timeline,
 	uint64 expected_incarnation);
+extern bool pagestore_localsvc_retire_history(uint32 timeline, uint64 incarnation,
+											 uint64 parent_incarnation, uint64 fork);
 extern uint8 pagestore_localsvc_begin_delete_reason(uint32 timeline,
 													uint64 expected_incarnation,
 													uint32 *reason);

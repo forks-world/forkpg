@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import signal
@@ -19,6 +18,7 @@ from typing import Any
 
 import pagestore_artifact_schema as artifact_schema
 from pagestore_artifact_schema import ArtifactError
+from pagestore_materializer_lock import MaintenanceBusy, OwnerLock, OwnershipError, maintenance, supervisor_ownership
 
 
 EX_TEMPFAIL = 75
@@ -96,10 +96,6 @@ def validate_authority_path(authority_dir: Path) -> os.stat_result:
         if component.parent != component:
             pending.append((component.parent, False))
     return authority_stat
-
-
-class OwnershipError(RuntimeError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -257,6 +253,7 @@ class Progress:
     shipped: str
     materialized: str
     lag_bytes: int
+    paused: bool = False
 
     @property
     def replay_int(self) -> int:
@@ -321,42 +318,6 @@ def atomic_write_json(path: Path, value: dict[str, Any]) -> None:
             os.unlink(temporary)
         except FileNotFoundError:
             pass
-
-
-class OwnerLock:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.fd = -1
-
-    def acquire(self) -> None:
-        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            os.close(self.fd)
-            self.fd = -1
-            raise OwnershipError(
-                f"another materializer supervisor owns {self.path}"
-            ) from error
-
-    def publish_owner(self, pid: int, epoch: int) -> None:
-        payload = f"pid={pid}\nepoch={epoch}\n".encode()
-        os.ftruncate(self.fd, 0)
-        os.lseek(self.fd, 0, os.SEEK_SET)
-        os.write(self.fd, payload)
-        os.fsync(self.fd)
-
-    def close(self) -> None:
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
-
-    def __enter__(self) -> OwnerLock:
-        self.acquire()
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
 
 
 def previous_artifact(kind: str, path: Path, what: str) -> dict[str, Any] | None:
@@ -608,10 +569,10 @@ class Supervisor:
                 "SELECT COALESCE(pg_last_wal_replay_lsn(), '0/0'::pg_lsn), " +
                 self.progress_schema + ".pagestore_shipped_wal_lsn(), " +
                 self.progress_schema + ".pagestore_materialized_wal_lsn(), " +
-                self.progress_schema + ".pagestore_materializer_lag_bytes()"
+                self.progress_schema + ".pagestore_materializer_lag_bytes(), pg_is_wal_replay_paused()"
             )
-            replay, shipped, materialized, lag = output.split("|")
-            progress = Progress(replay, shipped, materialized, int(lag))
+            replay, shipped, materialized, lag, paused = output.split("|")
+            progress = Progress(replay, shipped, materialized, int(lag), paused == "t")
             if progress.lag_bytes < 0:
                 raise ValueError("materializer lag is negative")
             _ = (
@@ -773,6 +734,13 @@ class Supervisor:
             self.failures = 0
             self.last_error = None
 
+        if progress.paused:
+            # A crashed controller may still own this pause. Only its journal
+            # can prove whether recovery should resume at this boundary.
+            self.defer_progress_checks(now)
+            self.publish("replay_paused")
+            return True
+
         if self.restart_baseline is not None:
             if progress.materialized_int > self.restart_baseline:
                 self.restart_baseline = None
@@ -830,6 +798,64 @@ class Supervisor:
             self.publish("replay_settling")
         return True
 
+    def defer_progress_checks(self, now: float) -> None:
+        self.progress_api_wait_started = self.replay_changed_at = now
+        self.lag_started_at = None
+        self.last_online_restartpoint = None
+        if self.restart_baseline is not None:
+            self.restart_deadline = now + self.config.progress_timeout_ms / 1000
+
+    def poll_worker(self) -> bool:
+        now = time.monotonic()
+        try:
+            running = self.worker_running()
+        except (subprocess.SubprocessError, OSError) as error:
+            if now >= self.retry_not_before and not self.record_failure(error):
+                return False
+            return True
+
+        if not running:
+            if now >= self.retry_not_before:
+                try:
+                    reason = (
+                        "supervisor startup"
+                        if self.generation == 0
+                        else "replace stopped worker"
+                    )
+                    self.start_worker(reason)
+                    self.worker_observed = True
+                except (subprocess.SubprocessError, OSError, RuntimeError) as error:
+                    if not self.record_failure(error):
+                        return False
+            else:
+                self.publish("degraded")
+        elif not self.authority_published:
+            # A running legacy/direct worker may already own generation 1.
+            # Without durable prior authority there is no safe generation
+            # to advance from, even after pg_ctl reports it stopped.
+            raise OwnershipError(
+                "running materializer has no durable retention generation authority"
+            )
+        elif not self.worker_healthy():
+            if now >= self.retry_not_before:
+                try:
+                    self.stop_worker("immediate", "failed health check")
+                except (subprocess.SubprocessError, OSError):
+                    pass
+                if not self.record_failure("materializer health check failed"):
+                    return False
+            else:
+                self.publish("degraded")
+        else:
+            if not self.worker_observed:
+                if self.generation == 0:
+                    self.generation = 1
+                self.publish("running", reason="adopted")
+                self.worker_observed = True
+            if not self.observe_progress(now):
+                return False
+        return True
+
     def run(self, owner: OwnerLock) -> int:
         if (
             self.previous_consumer_instance_id is not None
@@ -840,57 +866,14 @@ class Supervisor:
                 "cannot supervise a materializer owned by another controller instance"
             )
         owner.publish_owner(os.getpid(), self.owner_epoch)
-        worker_observed = False
+        self.worker_observed = False
         while not self.stop_requested:
-            now = time.monotonic()
             try:
-                running = self.worker_running()
-            except (subprocess.SubprocessError, OSError) as error:
-                if now >= self.retry_not_before and not self.record_failure(error):
-                    return 1
-                self.interruptible_wait(self.config.poll_interval_ms / 1000)
-                continue
-
-            if not running:
-                if now >= self.retry_not_before:
-                    try:
-                        reason = (
-                            "supervisor startup"
-                            if self.generation == 0
-                            else "replace stopped worker"
-                        )
-                        self.start_worker(reason)
-                        worker_observed = True
-                    except (subprocess.SubprocessError, OSError, RuntimeError) as error:
-                        if not self.record_failure(error):
-                            return 1
-                else:
-                    self.publish("degraded")
-            elif not self.authority_published:
-                # A running legacy/direct worker may already own generation 1.
-                # Without durable prior authority there is no safe generation
-                # to advance from, even after pg_ctl reports it stopped.
-                raise OwnershipError(
-                    "running materializer has no durable retention generation authority"
-                )
-            elif not self.worker_healthy():
-                if now >= self.retry_not_before:
-                    try:
-                        self.stop_worker("immediate", "failed health check")
-                    except (subprocess.SubprocessError, OSError):
-                        pass
-                    if not self.record_failure("materializer health check failed"):
+                with maintenance(self.config.retention_authority_lock_file, self.config.lock_file):
+                    if not self.poll_worker():
                         return 1
-                else:
-                    self.publish("degraded")
-            else:
-                if not worker_observed:
-                    if self.generation == 0:
-                        self.generation = 1
-                    self.publish("running", reason="adopted")
-                    worker_observed = True
-                if not self.observe_progress(now):
-                    return 1
+            except MaintenanceBusy:
+                self.defer_progress_checks(time.monotonic())
             self.interruptible_wait(self.config.poll_interval_ms / 1000)
         self.publish("stopped", reason="supervisor signal")
         return 0
@@ -918,16 +901,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.check_config:
             print("ok")
             return 0
-        with OwnerLock(config.retention_authority_lock_file):
-            with OwnerLock(config.lock_file) as owner:
-                supervisor = Supervisor(config)
+        with supervisor_ownership(config.retention_authority_lock_file, config.lock_file) as owner:
+            supervisor = Supervisor(config)
 
-                def request_stop(_signum: int, _frame: object) -> None:
-                    supervisor.stop_requested = True
+            def request_stop(_signum: int, _frame: object) -> None:
+                supervisor.stop_requested = True
 
-                signal.signal(signal.SIGINT, request_stop)
-                signal.signal(signal.SIGTERM, request_stop)
-                return supervisor.run(owner)
+            signal.signal(signal.SIGINT, request_stop)
+            signal.signal(signal.SIGTERM, request_stop)
+            return supervisor.run(owner)
     except OwnershipError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return EX_TEMPFAIL

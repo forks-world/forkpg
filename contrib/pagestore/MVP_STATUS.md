@@ -314,7 +314,14 @@ separate materialized LSN (avoiding exact-R admission-sequence ties), and reuses
 the prepared-manifest/store-branch idempotency protocol.  The legacy expert ABI
 remains available for compatibility.
 
-`pagestore_branch_prepare` now owns that control-plane window.  It takes the
+The [online controller](MATERIALIZATION.md#online-branch-preparation) supports
+a WAL-only writer and one recovery publisher. The parent stays online while
+the controller pauses replay for the snapshot. With matching 1.13 tools,
+[`--start-branch`](MATERIALIZATION.md#start-a-writable-online-child) can
+promote a child at the switch boundary or at a selected LSN or timestamp,
+return its private connection endpoint and restart it from the same directory.
+
+By default, `pagestore_branch_prepare` owns the serialized window. It takes the
 materializer supervisor's PGDATA lock, rejects a pre-existing replay pause,
 captures the proven base `C`, drains and cleanly stops the public writer, and
 restarts it on an owner-only Unix socket with autonomous writers disabled.  The

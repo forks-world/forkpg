@@ -9,6 +9,8 @@
  * Given a segment file name (e.g. 000000010000000000000005) it computes the
  * segment's start LSN, reads wal_segment_size bytes from the store via
  * PS_OP_WAL_READ (in io_unit chunks), and writes them to the output path.
+ * With --end-lsn only, require every byte up to that exclusive bound and
+ * zero-fill the rest of the final segment for a staged branch recovery.
  * Exit 0 if the whole segment was available, non-zero otherwise (which tells
  * recovery there is no more WAL) -- standard restore_command semantics.
  *
@@ -312,8 +314,8 @@ wal_read(uint32_t tl, uint64_t incarnation, uint64_t start_lsn,
 		;
 	request_in_flight = 0;
 	got_status = ch->status;
-	if (ch->status != PS_STATUS_OK)
-		return -1;				/* the store refused; result carries nothing */
+	if (ch->status != PS_STATUS_OK || ch->result > len)
+		return -1;				/* the store refused or returned an invalid size */
 	memcpy(out, ch->data, len);
 	return ch->result;
 }
@@ -412,6 +414,7 @@ main(int argc, char **argv)
 	uint32_t	timeline = 0;
 	uint64_t	incarnation = 0;
 	int			have_incarnation = 0;
+	uint64_t	end_lsn = 0, required;
 	uint64_t	segsize = 16 * 1024 * 1024;
 	unsigned long xlog_magic = XLOG_PAGE_MAGIC;
 	uint64_t	system_identifier = 0;
@@ -453,6 +456,22 @@ main(int argc, char **argv)
 			incarnation = (uint64_t) value;
 			have_incarnation = 1;
 		}
+		else if (strcmp(argv[i], "--end-lsn") == 0)
+		{
+			unsigned int high, low;
+			char		extra;
+			const char *arg = argv[++i];
+
+			if (!arg || end_lsn ||
+				strspn(arg, "0123456789abcdefABCDEF/") != strlen(arg) ||
+				sscanf(arg, "%8x/%8x%c", &high, &low, &extra) != 2 ||
+				(high == 0 && low == 0))
+			{
+				fprintf(stderr, "invalid --end-lsn\n");
+				return PS_WALRESTORE_EXIT_FATAL;
+			}
+			end_lsn = ((uint64_t) high << 32) | low;
+		}
 		else if (strcmp(argv[i], "--segsize") == 0 && i + 1 < argc)
 			segsize = strtoull(argv[++i], NULL, 10);
 		else if (strcmp(argv[i], "--xlog-magic") == 0 && i + 1 < argc)
@@ -474,7 +493,7 @@ main(int argc, char **argv)
 	}
 	if (!shm_name || !segname || !outpath || !have_incarnation)
 	{
-		fprintf(stderr, "usage: %s --shm NAME [--timeline N] --incarnation N [--segsize B] [--xlog-magic M] <segfile> <outpath>\n",
+		fprintf(stderr, "usage: %s --shm NAME [--timeline N] --incarnation N [--segsize B] [--end-lsn X/Y] [--xlog-magic M] <segfile> <outpath>\n",
 				argv[0]);
 		return 2;
 	}
@@ -541,6 +560,10 @@ main(int argc, char **argv)
 	segs_per_id = 0x100000000ULL / segsize;
 	segno = (uint64_t) hi * segs_per_id + lo;
 	start_lsn = segno * segsize;
+	if (end_lsn && start_lsn >= end_lsn)
+		return 1;
+	required = end_lsn && end_lsn - start_lsn < segsize ?
+		end_lsn - start_lsn : segsize;
 
 	buf = malloc(PS_IO_UNIT);
 	if (buf == NULL)
@@ -555,10 +578,10 @@ main(int argc, char **argv)
 		return 2;
 	}
 
-	while (off < segsize)
+	while (off < required)
 	{
-		uint32_t	want = (uint32_t) ((segsize - off) < PS_IO_UNIT ?
-									   (segsize - off) : PS_IO_UNIT);
+		uint32_t	want = (uint32_t) ((required - off) < PS_IO_UNIT ?
+									   (required - off) : PS_IO_UNIT);
 		int64_t		got = wal_read(timeline, incarnation, start_lsn + off,
 							 want, buf);
 
@@ -580,6 +603,9 @@ main(int argc, char **argv)
 			unlink(outpath);
 			return PS_WALRESTORE_EXIT_FATAL;
 		}
+		/* The result counts covered bytes, which may include holes. */
+		if (end_lsn && (uint32_t) got != want)
+			break;
 		if (got == 0)
 			break;				/* not in the store: segment unavailable */
 		if (off == 0)
@@ -605,10 +631,22 @@ main(int argc, char **argv)
 		if ((uint32_t) got < want)
 			break;
 	}
-	close(outfd);
 	free(buf);
+	if (end_lsn && (off != required ||
+					(required < segsize && ftruncate(outfd, segsize) != 0)))
+	{
+		fprintf(stderr, "could not restore complete staged WAL prefix for %s\n", segname);
+		close(outfd);
+		unlink(outpath);
+		return PS_WALRESTORE_EXIT_FATAL;
+	}
+	if (close(outfd) != 0)
+	{
+		unlink(outpath);
+		return PS_WALRESTORE_EXIT_FATAL;
+	}
 
-	if (off < segsize)
+	if (off < required)
 	{
 		/* segment not (fully) available -> tell recovery there is no more WAL */
 		unlink(outpath);

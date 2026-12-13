@@ -336,7 +336,7 @@ static void inspection_metrics_changed(void);
 static void inspection_timeline_cache_changed(void);
 static void publish_inspection_metrics(int force);
 static uint64_t inspection_now_ns(void);
-static int branch_frontiers_allow(int parent, uint64_t branch_lsn);
+static int branch_frontiers_allow(int parent, uint64_t branch_lsn, uint32_t reader);
 static uint64_t fork_meta_snapshot_cutoff_lsn;
 static uint64_t fork_meta_snapshot_cutoff_seq;
 static int page_prune_fences(uint32_t timeline, PsHistoryFence **fences_out,
@@ -759,7 +759,7 @@ ps_test_wal_reclaim_watch_count(uint32_t tl)
  * merge or prune" early return).  Used to prove idle maintenance performs no
  * compaction when nothing requested one. */
 static uint64_t ps_test_compaction_pass_count;
-static unsigned segment_gc_compaction_turn;
+static unsigned segment_gc_compaction_turns;
 static void (*compaction_unlocked_test_hook)(void *);
 static void *compaction_unlocked_test_hook_arg;
 static void (*control_prefetch_test_hook)(void *);
@@ -6692,10 +6692,26 @@ typedef struct TimelineMeta
 	uint64_t	incarnation;		/* nonzero fencing generation */
 	uint64_t	parent_incarnation;	/* immutable generation of parent, or 1 for root */
 	uint64_t	branch_seq;		/* durable edge cap; unbounded until activation */
+	uint64_t	shared_wal_floor; /* first required parent archive segment */
+	uint64_t	shared_wal_end; /* exclusive, published last; zero for ordinary edges */
 } TimelineMeta;
 
 static TimelineMeta timelines[MAX_TIMELINES];
 static int branch_caps_active;
+
+static inline uint64_t
+timeline_shared_end(uint32_t tl)
+{
+	return __atomic_load_n(&timelines[tl].shared_wal_end, __ATOMIC_ACQUIRE);
+}
+
+static inline uint64_t
+timeline_wal_cap(uint32_t tl)
+{
+	uint64_t	end = timeline_shared_end(tl);
+
+	return end ? end : timelines[tl].branch_lsn;
+}
 
 /* Legacy edges stay unbounded; checked creates persist a finite edge cap. */
 static inline uint64_t
@@ -6915,6 +6931,26 @@ static int		wal_start_valid[MAX_TIMELINES];
 static uint64_t wal_covered[MAX_TIMELINES];
 static uint64_t wal_covered_off[MAX_TIMELINES];
 static int		wal_covered_valid[MAX_TIMELINES];
+
+/* The archive follows the latest snapshot. Keep historical scans separate
+ * so a query on an older snapshot cannot redirect the archiver. Both
+ * indexes are protected by the timeline WAL lock.
+ * Points are immutable summaries of complete, append-only WAL prefixes. */
+#define WAL_TIME_CAPACITY 512
+typedef struct WalTimeIndex
+{
+	uint64_t	incarnation;
+	PsWalTimePoint base;
+	uint64_t	saved_end;		/* last successful atomic checkpoint */
+	uint64_t	spacing;
+	unsigned	count;
+	int			dirty;
+	PsWalTimePoint points[WAL_TIME_CAPACITY];
+} WalTimeIndex;
+
+static WalTimeIndex *wal_time_indexes[MAX_TIMELINES];
+static WalTimeIndex *wal_time_history[MAX_TIMELINES];
+
 /* Flat-log offsets are replaced independently per timeline.  Readers retain
  * that timeline's matching offset map until their physical reads complete. */
 static pthread_rwlock_t wal_log_locks[MAX_TIMELINES];
@@ -11208,6 +11244,8 @@ timeline_define_incarnation(uint32_t id, int parent, uint64_t branch_lsn,
 		return;
 	timelines[id].parent = parent;
 	timelines[id].branch_lsn = branch_lsn;
+	timelines[id].shared_wal_floor = 0;
+	__atomic_store_n(&timelines[id].shared_wal_end, 0, __ATOMIC_RELEASE);
 	timelines[id].branch_seq = PS_SEQ_UNBOUNDED;
 	timelines[id].parent_incarnation = parent_incarnation;
 	__atomic_store_n(&timelines[id].incarnation, incarnation, __ATOMIC_RELEASE);
@@ -11260,7 +11298,7 @@ wal_reclaim_frontier_level_allows(uint32_t timeline, uint64_t lsn)
 		return 1;
 	return timeline < MAX_TIMELINES && timelines[timeline].defined &&
 		timelines[timeline].parent >= 0 &&
-		lsn <= timelines[timeline].branch_lsn;
+		lsn <= timeline_wal_cap(timeline);
 }
 
 /* Check every local history level, applying the same branch cap used by
@@ -11289,8 +11327,8 @@ wal_reclaim_frontier_ancestry_allows(uint32_t timeline, uint64_t lsn)
 		if (timelines[current].parent >= MAX_TIMELINES ||
 			!timelines[timelines[current].parent].defined)
 			return 0;
-		if (timelines[current].branch_lsn < cap)
-			cap = timelines[current].branch_lsn;
+		if (timeline_wal_cap(current) < cap)
+			cap = timeline_wal_cap(current);
 		current = (uint32_t) timelines[current].parent;
 	}
 	return 0;
@@ -11678,11 +11716,16 @@ branch_parent_token_ok(int parent, uint64_t expected_incarnation)
  * separate from req_seq: req_seq is already the parent token for this op,
  * while all other requests use it for admission/read fencing. */
 static int
-branch_create_request_ok(uint32_t new_tl, int parent, uint64_t branch_lsn,
-						 uint64_t target_incarnation,
-						 uint64_t parent_incarnation,
-						 uint64_t *new_incarnation)
+branch_create_request_ok(const PsChannel *ch, uint64_t *new_incarnation,
+						 uint64_t *source_seq)
 {
+	uint32_t new_tl = ch->timeline;
+	int parent = (int) ch->parent_timeline;
+	uint64_t branch_lsn = ch->req_lsn;
+	uint64_t target_incarnation = ch->incarnation;
+	uint64_t parent_incarnation = ch->req_seq;
+	uint32_t reader = ch->parent_timeline;
+	uint64_t seq = PS_SEQ_UNBOUNDED;
 	uint64_t current;
 	uint64_t parent_current;
 
@@ -11696,12 +11739,33 @@ branch_create_request_ok(uint32_t new_tl, int parent, uint64_t branch_lsn,
 		return 0;
 	if (!branch_parent_chain_ok(new_tl, parent))
 		return 0;
+	/* Both CHECK and CREATE must prove the same live finite source. Only
+	 * a sibling inheriting its exact (LSN, sequence) may use the structural
+	 * page fence that kept this view through parent compaction. */
+	if (ch->is_redo == PS_BRANCH_REUSE_BASE)
+	{
+		uint32_t source = ch->blocknum;
+
+		if (!source || source >= MAX_TIMELINES || source == new_tl ||
+			!target_incarnation || parent_incarnation != parent_current ||
+			!ch->req_floor_lsn || !branch_parent_token_ok(source, ch->req_floor_lsn) ||
+			timelines[source].parent != parent ||
+			timelines[source].branch_lsn != branch_lsn ||
+			timelines[source].parent_incarnation != parent_current)
+			return 0;
+		seq = timeline_branch_seq(source);
+		if (!seq || seq == PS_SEQ_UNBOUNDED)
+			return 0;
+		reader = source;
+		if (source_seq)
+			*source_seq = seq;
+	}
 	if (!timelines[new_tl].defined)
 	{
 		if (target_incarnation != 0 && target_incarnation != 1)
 			return 0;
 		if (!branch_request_ok(new_tl, parent, branch_lsn) ||
-			!branch_frontiers_allow(parent, branch_lsn))
+			!branch_frontiers_allow(parent, branch_lsn, reader))
 			return 0;
 		if (new_incarnation)
 			*new_incarnation = 1;
@@ -11716,8 +11780,9 @@ branch_create_request_ok(uint32_t new_tl, int parent, uint64_t branch_lsn,
 		/* Exact metadata retries are the explicitly idempotent case. */
 		if (timelines[new_tl].parent != parent ||
 			timelines[new_tl].branch_lsn != branch_lsn ||
+			(seq != PS_SEQ_UNBOUNDED && timeline_branch_seq(new_tl) != seq) ||
 			timelines[new_tl].parent_incarnation != parent_current ||
-			timeline_is_used(new_tl) || wal_end_read(new_tl) != 0 ||
+			timeline_shared_end(new_tl) || timeline_is_used(new_tl) || wal_end_read(new_tl) != 0 ||
 			((current > 1 && target_incarnation != current) ||
 			 (current == 1 && target_incarnation != 0 &&
 			  target_incarnation != current)))
@@ -11729,7 +11794,7 @@ branch_create_request_ok(uint32_t new_tl, int parent, uint64_t branch_lsn,
 	if (__atomic_load_n(&timelines[new_tl].state, __ATOMIC_ACQUIRE) !=
 		PS_TIMELINE_DELETED || current == UINT64_MAX ||
 		target_incarnation == 0 || target_incarnation != current + 1 ||
-		!branch_frontiers_allow(parent, branch_lsn))
+		!branch_frontiers_allow(parent, branch_lsn, reader))
 		return 0;
 	if (new_incarnation)
 		*new_incarnation = target_incarnation;
@@ -11739,7 +11804,7 @@ branch_create_request_ok(uint32_t new_tl, int parent, uint64_t branch_lsn,
 /* Project a requested branch horizon through every ancestor cap and reject
  * any ancestor whose durable reclamation frontier has already passed it. */
 static int
-branch_frontiers_allow(int parent, uint64_t branch_lsn)
+branch_frontiers_allow(int parent, uint64_t branch_lsn, uint32_t reader)
 {
 	uint64_t cap = branch_lsn;
 
@@ -11749,7 +11814,7 @@ branch_frontiers_allow(int parent, uint64_t branch_lsn)
 			!wal_reclaim_frontier_ancestry_allows((uint32_t) t, cap) ||
 			walidx_frontier_publication_pending((uint32_t) t) ||
 			(cap < page_frontier_current((uint32_t) t).lsn &&
-			 !page_frontier_structural_fence_active((uint32_t) parent, (uint32_t) t, cap)) ||
+			 !page_frontier_structural_fence_active(reader, (uint32_t) t, cap)) ||
 			(cap < walidx_frontier_current((uint32_t) t) &&
 			 !walidx_frontier_exception_active((uint32_t) t, cap)))
 			return 0;
@@ -12343,6 +12408,9 @@ typedef struct TimelineRecEventV2
 #define TIMELINE_META_EVENT_CAP_ACTIVATION 3U
 /* Durable semantic upgrade: finite index views may replace FPI chains. */
 #define TIMELINE_META_EVENT_INDEX_BASES 4U
+/* A V3 shared-WAL event follows CREATE. Its branch_lsn and branch_seq
+ * slots hold the WAL end and floor. Older daemons reject this event. */
+#define TIMELINE_META_EVENT_SHARED_WAL 5U
 typedef struct TimelineRecEventV3
 {
 	uint32_t magic;
@@ -15462,6 +15530,21 @@ load_timelines(void)
 					if (rec.branch_seq != PS_SEQ_UNBOUNDED)
 						admission_seq_observe(rec.branch_seq);
 				}
+				else if (rec.kind == TIMELINE_META_EVENT_SHARED_WAL)
+				{
+					TimelineMeta *edge = &timelines[rec.id];
+
+					if (rec_len != sizeof(rec) || rec.state != PS_TIMELINE_LIVE ||
+						!timeline_has_parent(rec.id) || edge->state != PS_TIMELINE_LIVE ||
+						edge->parent != rec.parent || edge->incarnation != rec.incarnation ||
+						edge->parent_incarnation != rec.parent_incarnation ||
+						edge->branch_seq == PS_SEQ_UNBOUNDED || edge->shared_wal_end ||
+						rec.branch_seq > edge->branch_lsn || rec.branch_lsn < edge->branch_lsn ||
+						rec.branch_lsn == UINT64_MAX)
+						return -1;
+					edge->shared_wal_floor = rec.branch_seq;
+					edge->shared_wal_end = rec.branch_lsn;
+				}
 				else if (rec.kind == TIMELINE_META_EVENT_STATE)
 				{
 					uint32_t old_state;
@@ -15881,6 +15964,8 @@ wal_append_locked(uint32_t tl, uint64_t start_lsn,
 	return wal_segment_sync(tl);
 }
 
+static int64_t wal_read(uint32_t tl, uint64_t start, uint32_t len, unsigned char *out);
+
 static int
 wal_append(uint32_t tl, uint64_t start_lsn, const unsigned char *data,
 		   uint32_t len)
@@ -15888,8 +15973,25 @@ wal_append(uint32_t tl, uint64_t start_lsn, const unsigned char *data,
 	pthread_rwlock_t *lock = wal_log_lock_for(tl);
 	int rc;
 
-	if (lock == NULL)
+	if (lock == NULL || start_lsn + len < start_lsn)
 		return -1;
+	/* On promotion the first archived segment can overlap the inherited
+	 * prefix. Compare it before accepting a child-local suffix. Do not hold
+	 * a child WAL lock while reading the parent. */
+	if (len && start_lsn < timeline_shared_end(tl))
+	{
+		uint64_t	overlap = timeline_shared_end(tl) - start_lsn;
+		uint32_t	n = overlap < len ? (uint32_t) overlap : len;
+		unsigned char *buf = malloc(n);
+
+		if (!buf)
+			return -1;
+		rc = wal_read(timelines[tl].parent, start_lsn, n, buf) == n &&
+			memcmp(buf, data, n) == 0;
+		free(buf);
+		if (!rc)
+			return -1;
+	}
 	pthread_rwlock_wrlock(lock);
 	rc = wal_append_locked(tl, start_lsn, data, len);
 	pthread_rwlock_unlock(lock);
@@ -16360,7 +16462,8 @@ wal_segment_sync(uint32_t tl)
  * the parent may not have shipped yet.  Each hop therefore serves from its
  * own contiguous log coverage [log_start, ...) up to 'cap', and the next
  * (ancestor) hop's cap becomes min(cap, fork LSN, this hop's log_start):
- * the fork bound keeps ancestor-future records out of the branch's history,
+ * the fork bound (the sealed WAL end for a shared edge) keeps ancestor-future
+ * records out of the branch's history,
  * and the log_start bound keeps the byte count exact -- whatever the child
  * already served below the fork, the parent must not serve again.  Timeline
  * metadata is write-once after definition (see timeline_define), so the
@@ -16404,6 +16507,10 @@ wal_read_locked(uint32_t tl, uint64_t start, uint32_t len,
 		}
 		ls = wal_log_start(tl);
 
+		/* Even a partially re-archived first child segment cannot hide
+		 * shared bytes which are still authoritative on the parent. */
+		if (ls < timeline_shared_end(tl))
+			ls = timeline_shared_end(tl);
 		if (ls != UINT64_MAX && start + len > ls && start < cap)
 		{
 			uint64_t	ws = start > ls ? start : ls;
@@ -16423,8 +16530,8 @@ wal_read_locked(uint32_t tl, uint64_t start, uint32_t len,
 		/* everything below min(cap, fork, own coverage) is the parent's */
 		if (!timeline_has_parent(tl))
 			break;
-		if (timelines[tl].branch_lsn < cap)
-			cap = timelines[tl].branch_lsn;
+		if (timeline_wal_cap(tl) < cap)
+			cap = timeline_wal_cap(tl);
 		if (ls < cap)
 			cap = ls;
 		if (start >= cap)
@@ -18767,6 +18874,10 @@ walidx_purge_timeline(uint32_t tl)
 static void
 wal_runtime_purge(uint32_t tl)
 {
+	free(wal_time_history[tl]);
+	wal_time_history[tl] = NULL;
+	free(wal_time_indexes[tl]);
+	wal_time_indexes[tl] = NULL;
 	if (wal_segment_store_opened[tl])
 	{
 		ps_wal_store_close(&wal_segment_stores[tl]);
@@ -27363,6 +27474,10 @@ retention_effective_floor_internal(uint32_t timeline, uint32_t resource,
 			retention_floor_add(cap, &floor);
 		if (resource == PS_RETENTION_RESOURCE_WAL)
 		{
+			/* The segment containing checkpoint redo can precede the
+			 * physical fork. Keep it through the DELETING transition. */
+			if (candidate != timeline && timeline_shared_end(candidate))
+				retention_floor_add(timelines[candidate].shared_wal_floor, &floor);
 			controls[ncontrols].timeline = candidate;
 			controls[ncontrols].cap = cap;
 			ncontrols++;
@@ -29118,6 +29233,19 @@ timeline_begin_delete(uint32_t timeline, PsChannel *ch)
 	ch->result = PS_DELETE_REFUSE_INCARNATION;
 	if (ch->req_seq != incarnation || state == PS_TIMELINE_DELETED)
 		return -1;
+	/* Retirement runs under the lifecycle and admission write locks. Check
+	 * the sealed edge and absence of private writes at the deletion point. */
+	if (ch->is_redo == PS_RETIRE_HISTORY &&
+		(ps_storage != &PsStoragePosix || !ch->req_lsn ||
+		 timeline_shared_end(timeline) != ch->req_lsn ||
+		 timelines[timeline].branch_lsn != ch->req_lsn ||
+		 timelines[timeline].parent != (int) ch->parent_timeline ||
+		 timelines[timeline].parent_incarnation != ch->req_floor_lsn ||
+		 timeline_is_used(timeline) || wal_end_read(timeline)))
+	{
+		ch->result = PS_DELETE_REFUSE_INVALID;
+		return -1;
+	}
 	if (state == PS_TIMELINE_DELETING)
 	{
 		ch->result = PS_DELETE_REFUSE_STORAGE;
@@ -29259,6 +29387,391 @@ ps_request_payload_fits(const PsChannel *ch)
 		default:
 			return 1;
 	}
+}
+
+/* CREATE admission excludes reclamation and concurrent writers. The
+ * shared interval is immutable for one child incarnation. Never move the
+ * page edge or extend the interval on a retry. */
+static int
+timeline_share_wal(PsChannel *ch)
+{
+	uint32_t	tl = ch->timeline;
+	uint32_t	parent = ch->parent_timeline;
+	uint64_t	floor = ch->req_floor_lsn;
+	uint64_t	end;
+	TimelineRecEventV3 rec = {0};
+
+	if (ps_storage != &PsStoragePosix ||
+		ch->datalen != sizeof(end) || tl == 0 || tl >= MAX_TIMELINES ||
+		parent >= MAX_TIMELINES || !ch->incarnation || !ch->req_seq ||
+		!branch_parent_token_ok(tl, ch->incarnation) ||
+		!branch_parent_token_ok(parent, ch->req_seq) ||
+		!branch_exists_with_metadata(tl, (int) parent, ch->req_lsn) ||
+		timelines[tl].parent_incarnation != ch->req_seq ||
+		timeline_branch_seq(tl) == PS_SEQ_UNBOUNDED)
+		return -1;
+	memcpy(&end, ch->data, sizeof(end));
+	if (!floor || floor > ch->req_lsn || end < ch->req_lsn || end == UINT64_MAX)
+		return -1;
+	if (timeline_shared_end(tl))
+		return timelines[tl].shared_wal_floor == floor &&
+			timeline_shared_end(tl) == end ? 0 : -1;
+	/* A cold flat-log coverage cursor starts at the first chunk, which can
+	 * precede the requested floor. Advance it from that known boundary. */
+	if (timeline_is_used(tl) || wal_end_read(tl) ||
+		!wal_reclaim_frontier_ancestry_allows(parent, floor) ||
+		wal_log_start(parent) > floor || wal_end_read(parent) < end ||
+		!wal_coverage_advance(parent, wal_log_start(parent), end))
+		return -1;
+
+	rec.magic = TIMELINE_META_V2_MAGIC;
+	rec.rec_len = sizeof(rec);
+	rec.kind = TIMELINE_META_EVENT_SHARED_WAL;
+	rec.id = tl;
+	rec.parent = parent;
+	rec.state = PS_TIMELINE_LIVE;
+	rec.incarnation = ch->incarnation;
+	rec.parent_incarnation = ch->req_seq;
+	rec.branch_lsn = end;
+	rec.branch_seq = floor;
+	rec.crc = timeline_event_v3_crc(&rec);
+	if (timeline_meta_append(&rec, sizeof(rec)) != 0)
+		return -1;
+	timelines[tl].shared_wal_floor = floor;
+	__atomic_store_n(&timelines[tl].shared_wal_end, end, __ATOMIC_RELEASE);
+	wal_reclaim_proof_changed();
+	return 0;
+}
+
+/* Optional, rebuildable POSIX checkpoint. Little-endian header followed
+ * by (record start, record end, running maximum) triples. Never interpret
+ * a partial checkpoint or let an unavailable index block WAL recovery. */
+#define WAL_TIME_MAGIC UINT32_C(0x49545750)
+#define WAL_TIME_VERSION 1
+#define WAL_TIME_HEADER 64
+#define WAL_TIME_ENTRY 24
+#define WAL_TIME_BYTES(n) (WAL_TIME_HEADER + WAL_TIME_ENTRY * (n))
+
+static int
+wal_time_save(uint32_t tl, WalTimeIndex *idx)
+{
+	unsigned char buf[WAL_TIME_BYTES(WAL_TIME_CAPACITY)];
+	size_t		len = WAL_TIME_BYTES(idx->count);
+	char		name[64], tmp[64];
+	int			dir, fd;
+	int			rc = -1;
+
+	if (!idx->dirty)
+		return 0;
+	memset(buf, 0, WAL_TIME_HEADER);
+	walidx_put_le32(buf, WAL_TIME_MAGIC);
+	walidx_put_le32(buf + 4, WAL_TIME_VERSION);
+	walidx_put_le32(buf + 8, tl);
+	walidx_put_le32(buf + 12, idx->count);
+	walidx_put_le64(buf + 16, idx->incarnation);
+	walidx_put_le64(buf + 24, idx->base.system_id);
+	walidx_put_le64(buf + 32, idx->base.switch_lsn);
+	walidx_put_le64(buf + 40, idx->base.fork_lsn);
+	walidx_put_le64(buf + 48, idx->spacing);
+	for (unsigned i = 0; i < idx->count; i++)
+	{
+		unsigned char *p = buf + WAL_TIME_BYTES(i);
+
+		walidx_put_le64(p, idx->points[i].start_lsn);
+		walidx_put_le64(p + 8, idx->points[i].end_lsn);
+		walidx_put_le64(p + 16, (uint64_t) idx->points[i].max_time);
+	}
+	walidx_put_le32(buf + 56, ~ps_crc32c_update(UINT32_MAX, buf, len));
+	snprintf(name, sizeof(name), "wal_time_%u", tl);
+	snprintf(tmp, sizeof(tmp), "wal_time_%u.tmp", tl);
+	dir = open(wal_segment_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (dir < 0)
+		return -1;
+	/* A crash may have left an unpublished temporary file. */
+	if (unlinkat(dir, tmp, 0) != 0 && errno != ENOENT)
+		goto done;
+	fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		goto done;
+	if (write(fd, buf, len) == (ssize_t) len && fsync(fd) == 0)
+		rc = 0;
+	if (close(fd) != 0 || rc != 0 || renameat(dir, tmp, dir, name) != 0 ||
+		fsync(dir) != 0)
+	{
+		unlinkat(dir, tmp, 0);
+		rc = -1;
+	}
+	else
+	{
+		idx->saved_end = idx->count ? idx->points[idx->count - 1].end_lsn :
+			idx->base.fork_lsn;
+		idx->dirty = 0;
+	}
+done:
+	close(dir);
+	return rc;
+}
+
+static void
+wal_time_restore(uint32_t tl)
+{
+	unsigned char buf[WAL_TIME_BYTES(WAL_TIME_CAPACITY)];
+	char		name[64];
+	struct stat st;
+	int			dir, fd;
+	uint32_t	crc, count;
+	uint64_t	token, previous;
+	int64_t		max_time = INT64_MIN;
+	WalTimeIndex *idx;
+
+	if (ps_storage != &PsStoragePosix || !ps_timeline_live(tl))
+		return;
+	snprintf(name, sizeof(name), "wal_time_%u", tl);
+	dir = open(wal_segment_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (dir < 0)
+		return;
+	fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	close(dir);
+	if (fd < 0)
+		return;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+		st.st_size < WAL_TIME_HEADER || st.st_size > (off_t) sizeof(buf) ||
+		read(fd, buf, st.st_size) != st.st_size)
+	{
+		close(fd);
+		return;
+	}
+	close(fd);
+	crc = walidx_get_le32(buf + 56);
+	walidx_put_le32(buf + 56, 0);
+	count = walidx_get_le32(buf + 12);
+	token = walidx_get_le64(buf + 16);
+	if (crc != ~ps_crc32c_update(UINT32_MAX, buf, st.st_size) ||
+		walidx_get_le32(buf) != WAL_TIME_MAGIC ||
+		walidx_get_le32(buf + 4) != WAL_TIME_VERSION ||
+		walidx_get_le32(buf + 8) != tl || count > WAL_TIME_CAPACITY ||
+		st.st_size != WAL_TIME_BYTES(count) || walidx_get_le32(buf + 60) ||
+		!token || !branch_parent_token_ok(tl, token))
+		return;
+	idx = calloc(1, sizeof(*idx));
+	if (!idx)
+		return;
+	idx->count = count;
+	idx->incarnation = token;
+	idx->base.system_id = walidx_get_le64(buf + 24);
+	idx->base.switch_lsn = walidx_get_le64(buf + 32);
+	idx->base.fork_lsn = previous = walidx_get_le64(buf + 40);
+	idx->spacing = walidx_get_le64(buf + 48);
+	if (!idx->base.system_id || !idx->base.switch_lsn ||
+		idx->base.switch_lsn >= previous ||
+		!wal_reclaim_frontier_ancestry_allows(tl, idx->base.switch_lsn) ||
+		wal_log_start(tl) > idx->base.switch_lsn)
+		goto invalid;
+	for (unsigned i = 0; i < count; i++)
+	{
+		const unsigned char *p = buf + WAL_TIME_BYTES(i);
+		PsWalTimePoint *point = &idx->points[i];
+
+		*point = idx->base;
+		point->start_lsn = walidx_get_le64(p);
+		point->end_lsn = walidx_get_le64(p + 8);
+		point->max_time = (int64_t) walidx_get_le64(p + 16);
+		if (point->start_lsn < previous || point->end_lsn <= point->start_lsn ||
+			point->max_time < max_time)
+			goto invalid;
+		previous = point->end_lsn;
+		max_time = point->max_time;
+	}
+	if (previous > wal_end_read(tl) ||
+		!wal_coverage_advance(tl, wal_log_start(tl), previous))
+		goto invalid;
+	idx->saved_end = previous;
+	wal_time_indexes[tl] = idx;
+	return;
+invalid:
+	free(idx);
+}
+
+static int
+wal_time_matches(WalTimeIndex *idx, uint64_t token, const PsWalTimePoint *p)
+{
+	return idx && idx->incarnation == token &&
+		idx->base.system_id == p->system_id &&
+		idx->base.switch_lsn == p->switch_lsn && idx->base.fork_lsn == p->fork_lsn;
+}
+
+/*
+ * The compute decodes records and checks branch restrictions. The owner
+ * fences their identity, retention and byte coverage. A cache miss or
+ * eviction never changes a WAL horizon or grants a retention pin.
+ */
+static int
+wal_time_request(PsChannel *ch)
+{
+	uint32_t	tl = ch->timeline;
+	int			publish = ch->opcode == PS_OP_WAL_TIME_ADD;
+	int			track = ch->opcode == PS_OP_WAL_TIME_TRACK;
+	int			source = ch->opcode == PS_OP_WAL_TIME_SOURCE;
+	int			flush = ch->opcode == PS_OP_WAL_TIME_FLUSH;
+	int			status = ch->opcode == PS_OP_WAL_TIME_STATUS;
+	pthread_rwlock_t *lock = wal_log_lock_for(tl);
+	PsWalTimePoint p;
+	WalTimeIndex *idx;
+	WalTimeIndex **slot;
+	int			rc = 0;
+
+	ch->result = 0;
+	if (!lock || ps_storage != &PsStoragePosix || ch->datalen != sizeof(p) ||
+		!ch->incarnation || !branch_parent_token_ok(tl, ch->incarnation))
+		return -1;
+	memcpy(&p, ch->data, sizeof(p));
+	if (track || flush)
+		p.end_lsn = p.fork_lsn;
+	if (!p.system_id || (!source && !status && (!p.switch_lsn || p.switch_lsn >= p.fork_lsn)) ||
+		(!track && !flush && !source && !status && p.end_lsn <= p.fork_lsn) ||
+		(publish && (p.start_lsn < p.fork_lsn || p.start_lsn >= p.end_lsn)))
+		return -1;
+
+	if (publish || track || flush)
+		pthread_rwlock_wrlock(lock);
+	else
+		pthread_rwlock_rdlock(lock);
+	slot = &wal_time_indexes[tl];
+	idx = *slot;
+	if (status)
+	{
+		ch->req_lsn = wal_end_read(tl);
+		ch->req_seq = 0;
+		if (!idx || idx->incarnation != ch->incarnation ||
+			idx->base.system_id != p.system_id ||
+			!wal_reclaim_frontier_ancestry_allows(tl, idx->base.switch_lsn) ||
+			wal_log_start(tl) > idx->base.switch_lsn)
+			goto done;
+		p = idx->base;
+		p.end_lsn = idx->count ? idx->points[idx->count - 1].end_lsn : p.fork_lsn;
+		if (p.end_lsn > ch->req_lsn)
+			goto done;
+		ch->req_seq = idx->saved_end;
+		memcpy(ch->data, &p, sizeof(p));
+		ch->result = 1;
+		goto done;
+	}
+	if (source)
+	{
+		if (!idx || idx->incarnation != ch->incarnation ||
+			idx->base.system_id != p.system_id || idx->base.fork_lsn >= p.end_lsn ||
+			(idx->count && idx->points[idx->count - 1].end_lsn >= p.end_lsn))
+			goto done;
+		p.switch_lsn = idx->base.switch_lsn;
+	}
+	if (!wal_reclaim_frontier_ancestry_allows(tl, p.switch_lsn) ||
+		wal_log_start(tl) > p.switch_lsn || wal_end_read(tl) < p.end_lsn)
+		goto done;
+	if (source)
+	{
+		memcpy(ch->data, &idx->base, sizeof(p));
+		ch->result = 1;
+		goto done;
+	}
+	if ((publish || track) && !wal_coverage_advance(tl, wal_log_start(tl), p.end_lsn))
+		goto done;
+	if (!wal_time_matches(idx, ch->incarnation, &p) && idx)
+	{
+		if (track)
+		{
+			/* A delayed retry of an older snapshot cannot rewind tracking. */
+			if (idx->base.fork_lsn >= p.fork_lsn)
+				goto done;
+			free(wal_time_history[tl]);
+			wal_time_history[tl] = idx;
+			*slot = idx = NULL;
+		}
+		else
+		{
+			slot = &wal_time_history[tl];
+			idx = *slot;
+		}
+	}
+	if (!wal_time_matches(idx, ch->incarnation, &p))
+	{
+		if (!publish && !track)
+			goto done;
+		if (!idx)
+		{
+			idx = malloc(sizeof(*idx));
+			if (!idx)
+				goto done;
+			*slot = idx;
+		}
+		idx->incarnation = ch->incarnation;
+		idx->base = (PsWalTimePoint) {p.system_id, p.switch_lsn, p.fork_lsn, 0, 0, 0};
+		idx->saved_end = 0;
+		idx->count = 0;
+		idx->spacing = 0;
+		idx->dirty = 1;
+	}
+	if (flush || track)
+	{
+		if (slot == &wal_time_indexes[tl] && wal_time_save(tl, idx) == 0)
+			ch->result = 1;
+		goto done;
+	}
+	if (publish)
+	{
+		if (idx->count)
+		{
+			PsWalTimePoint *last = &idx->points[idx->count - 1];
+
+			/* A concurrently running scan may already be farther ahead. */
+			if (p.end_lsn <= last->end_lsn)
+				goto done;
+			if (p.start_lsn < last->end_lsn || p.max_time < last->max_time)
+			{
+				rc = -1;
+				goto done;
+			}
+		}
+		/* Thin long histories uniformly and always keep a moving tail. */
+		if (idx->count == WAL_TIME_CAPACITY)
+		{
+			idx->count /= 2;
+			for (unsigned i = 0; i < idx->count; i++)
+				idx->points[i] = idx->points[2 * i + 1];
+			idx->spacing = (p.end_lsn - p.fork_lsn) / idx->count;
+		}
+		if (idx->count >= 2 &&
+			idx->points[idx->count - 1].end_lsn -
+			idx->points[idx->count - 2].end_lsn < idx->spacing)
+			idx->count--;
+		idx->points[idx->count++] = p;
+		idx->dirty = 1;
+		ch->result = 1;
+	}
+	else
+	{
+		unsigned	lo = 0;
+		unsigned	hi = idx->count;
+
+		/* Both bounds are monotone, even with out-of-order commit times. */
+		while (lo < hi)
+		{
+			unsigned	mid = lo + (hi - lo) / 2;
+
+			if (idx->points[mid].end_lsn <= p.end_lsn &&
+				idx->points[mid].max_time <= p.max_time)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		if (lo)
+		{
+			memcpy(ch->data, &idx->points[lo - 1], sizeof(p));
+			ch->result = 1;
+		}
+	}
+done:
+	pthread_rwlock_unlock(lock);
+	return rc;
 }
 
 int
@@ -29582,14 +30095,20 @@ ps_handle_meta(PsChannel *ch)
 				uint64_t new_incarnation;
 				uint64_t parent_incarnation;
 				uint64_t branch_seq = PS_SEQ_UNBOUNDED;
-				bool proven = ch->is_redo == PS_BRANCH_R2_PROVEN;
+				bool reuse = ch->is_redo == PS_BRANCH_REUSE_BASE;
+				bool proven = reuse || ch->is_redo == PS_BRANCH_R2_PROVEN;
 
 				ch->result = 0;
+				if (ch->is_redo == PS_BRANCH_SHARE_WAL)
+				{
+					if (timeline_share_wal(ch) != 0)
+						ch->status = PS_STATUS_ERROR;
+					else
+						ch->result = PS_BRANCH_RESULT_FINITE;
+					break;
+				}
 
-				if (!branch_create_request_ok(ch->timeline,
-										(int) ch->parent_timeline, ch->req_lsn,
-										ch->incarnation, ch->req_seq,
-										&new_incarnation))
+				if (!branch_create_request_ok(ch, &new_incarnation, &branch_seq))
 				{
 					ch->status = PS_STATUS_ERROR;
 					break;
@@ -29619,7 +30138,7 @@ ps_handle_meta(PsChannel *ch)
 					ch->incarnation = new_incarnation;
 					break; /* exact retry preserves the original S */
 				}
-				if (proven)
+				if (proven && !reuse)
 				{
 					if (timeline_activate_branch_caps() != 0 ||
 						(branch_seq = admission_seq_alloc()) == 0)
@@ -29653,13 +30172,7 @@ ps_handle_meta(PsChannel *ch)
 			 * This keeps prepare/retry paths deterministic: invalid requests are
 			 * rejected in-place before any SLRU directory mutation.
 			 */
-			if (branch_create_request_ok(ch->timeline,
-										(int) ch->parent_timeline, ch->req_lsn,
-										ch->incarnation, ch->req_seq, NULL))
-			{
-				/* valid */
-			}
-			else
+			if (!branch_create_request_ok(ch, NULL, NULL))
 				ch->status = PS_STATUS_ERROR;
 			break;
 		case PS_OP_REQUIRE_BRANCH:
@@ -29719,7 +30232,9 @@ ps_handle_meta(PsChannel *ch)
 			break;
 
 		case PS_OP_WAL_SIZE:
-			ch->req_lsn = wal_end_read(tl);	/* output: end LSN of this timeline's WAL */
+			ch->req_lsn = wal_end_read(tl);
+			if (ch->req_lsn < timeline_shared_end(tl))
+				ch->req_lsn = timeline_shared_end(tl);
 			break;
 
 		case PS_OP_WAL_READ:
@@ -29731,6 +30246,16 @@ ps_handle_meta(PsChannel *ch)
 				else
 					ch->result = (uint32_t) n;
 			}
+			break;
+
+		case PS_OP_WAL_TIME_LOOKUP:
+		case PS_OP_WAL_TIME_ADD:
+		case PS_OP_WAL_TIME_TRACK:
+		case PS_OP_WAL_TIME_SOURCE:
+		case PS_OP_WAL_TIME_FLUSH:
+		case PS_OP_WAL_TIME_STATUS:
+			if (wal_time_request(ch) != 0)
+				ch->status = PS_STATUS_ERROR;
 			break;
 
 		case PS_OP_WAL_INDEX_ADD:
@@ -30235,7 +30760,7 @@ ps_core_close_impl(void)
 	int		join_rc;
 
 	__atomic_store_n(&core_opened, 0, __ATOMIC_RELEASE);
-	__atomic_store_n(&segment_gc_compaction_turn, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&segment_gc_compaction_turns, 0, __ATOMIC_RELEASE);
 
 	if (__atomic_load_n(&gc_remote_state, __ATOMIC_ACQUIRE) != 0)
 	{
@@ -30378,6 +30903,10 @@ typedef struct GcVerifiedLayer
 /* covers_mask is a uint32_t: one verification pass can safely cover 32
  * segments, while each unlink still yields and revalidates independently. */
 #define PS_GC_BATCH_SEGMENTS 32
+
+/* Bound the delay before ordinary segment GC gets another opportunity,
+ * even when layer merges lose races with writers or cannot make progress. */
+#define PS_GC_MAX_COMPACTION_TURNS 4
 
 typedef struct GcLayerIndex
 {
@@ -31517,7 +32046,7 @@ ps_core_maintenance_impl(void)
 	uint32_t selection_slot, selection_slots;
 	int			found = 0;
 	int			did = 0;
-	int			skip_segment_gc;
+	unsigned	compaction_turns;
 	bool		skipped_missing_segments = false;
 	int			defer_layer_gc = 0;
 	int			forkmeta_gc_scan_incomplete = 0;
@@ -31772,14 +32301,15 @@ ps_core_maintenance_impl(void)
 	 * the watermark stays present because its suffix may not be in a layer.
 	 * Shared segments can contain records from several timelines, so retain all
 	 * of them while any deletion awaits its filtered-rewrite phase. */
-	skip_segment_gc = !defer_layer_gc &&
-		__atomic_exchange_n(&segment_gc_compaction_turn, 0, __ATOMIC_ACQ_REL);
-	if (segment_gc_enabled && !skip_segment_gc && !timeline_delete_active() && ps_storage->seg_remove)
+	compaction_turns = defer_layer_gc ? 0 :
+		__atomic_exchange_n(&segment_gc_compaction_turns, 0, __ATOMIC_ACQ_REL);
+	if (segment_gc_enabled && !compaction_turns && !timeline_delete_active() && ps_storage->seg_remove)
 	{
 		uint32_t prepared_victim[MAX_SHARDS];
 		bool layers_prepared[MAX_SHARDS] = {false};
 		GcVerifiedSet verified[MAX_SHARDS] = {{0}};
 		uint32_t reclaimed_shard = UINT32_MAX;
+		unsigned reclaimed = 0;
 		bool batch_allowed = false;
 
 		for (uint32_t sh = 0; sh < ns; sh++)
@@ -31845,6 +32375,7 @@ ps_core_maintenance_impl(void)
 			if (found)
 			{
 				reclaimed_shard = sh;
+				reclaimed++;
 				batch_allowed = stable_debt;
 			}
 		}
@@ -31879,11 +32410,14 @@ ps_core_maintenance_impl(void)
 					ps_unlock_shard(sh - 1);
 				if (!next_done)
 					break;
+				reclaimed++;
 			}
 		}
 		for (uint32_t sh = 0; sh < ns; sh++)
 			gc_release_verified_set(&verified[sh]);
-		/* Give compaction a turn before another ordinary segment GC. */
+		/* A batch frees room for writers to produce several new layers.
+		 * Reserve one compaction opportunity per reclaimed segment, up to
+		 * a small bound. Count only successful steps of a partial batch. */
 		if (found)
 		{
 			int compact_due = 0;
@@ -31899,7 +32433,11 @@ ps_core_maintenance_impl(void)
 					}
 			ps_unlock_map();
 			if (compact_due)
-				__atomic_store_n(&segment_gc_compaction_turn, 1, __ATOMIC_RELEASE);
+			{
+				if (reclaimed > PS_GC_MAX_COMPACTION_TURNS)
+					reclaimed = PS_GC_MAX_COMPACTION_TURNS;
+				__atomic_store_n(&segment_gc_compaction_turns, reclaimed, __ATOMIC_RELEASE);
+			}
 			return 1;
 		}
 		/* Walking an already removed prefix needs no layer reads and does
@@ -31994,6 +32532,12 @@ ps_core_maintenance_impl(void)
 		int retry_budget = __atomic_load_n(&legacy_budget_retry_at[ftl][fsh], __ATOMIC_RELAXED) != 0;
 		int materialized;
 		uint64_t materialized_records = 0;
+
+		/* Keep one selection per tick and the existing round-robin cursor.
+		 * An empty scan forfeits the rest of the batch immediately. */
+		if (compaction_turns > 1)
+			__atomic_store_n(&segment_gc_compaction_turns, compaction_turns - 1,
+							 __ATOMIC_RELEASE);
 
 		/* Large local timelines and budget-deferred retries can select and
 		 * verify bounded inputs before legacy all-layer materialization. */
@@ -32142,7 +32686,7 @@ ps_core_maintenance_impl(void)
 			did = 1;
 	}
 
-	return did || skip_segment_gc;
+	return did || compaction_turns;
 }
 
 int
@@ -32380,6 +32924,10 @@ ps_core_open_impl(const char *store_dir, int *storage_opened)
 			ps_wal_store_close(&wal_segment_stores[tl]);
 			wal_segment_store_opened[tl] = 0;
 		}
+		free(wal_time_history[tl]);
+		wal_time_history[tl] = NULL;
+		free(wal_time_indexes[tl]);
+		wal_time_indexes[tl] = NULL;
 		free(wal_chunks[tl]);
 		wal_chunks[tl] = NULL;
 		wal_chunks_n[tl] = 0;
@@ -32945,6 +33493,7 @@ ps_core_open_impl(const char *store_dir, int *storage_opened)
 				if (walidx_recover_one(tl, shard) != 0)
 					return OPEN_STEP("recover WAL-index shard");
 			}
+			wal_time_restore(tl);
 		}
 
 	errno = 0;

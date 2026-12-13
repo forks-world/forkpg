@@ -6741,6 +6741,306 @@ op_create_branch_proven(uint32_t child, uint32_t parent, uint64_t lsn)
 	return result;
 }
 
+static int
+op_share_wal(uint32_t child, uint64_t incarnation, uint64_t floor, uint64_t end)
+{
+	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+
+	ch->opcode = PS_OP_CREATE_BRANCH;
+	ch->is_redo = PS_BRANCH_SHARE_WAL;
+	ch->timeline = child;
+	ch->parent_timeline = 0;
+	ch->req_seq = 1;
+	ch->incarnation = incarnation;
+	ch->req_lsn = 1500;
+	ch->req_floor_lsn = floor;
+	ch->datalen = sizeof(end);
+	memcpy(ch->data, &end, sizeof(end));
+	cl_exec();
+	ch->is_redo = 0;
+	ch->req_floor_lsn = 0;
+	return ch->status;
+}
+
+static int
+op_retire_history(uint32_t child, uint64_t token, uint64_t parent_token, uint64_t fork)
+{
+	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+
+	ch->opcode = PS_OP_BEGIN_DELETE;
+	ch->is_redo = PS_RETIRE_HISTORY;
+	ch->timeline = child;
+	ch->parent_timeline = 0;
+	ch->req_seq = token;
+	ch->req_floor_lsn = parent_token;
+	ch->req_lsn = fork;
+	cl_exec();
+	ch->is_redo = 0;
+	ch->req_floor_lsn = 0;
+	return ch->status;
+}
+
+/* Return the selected end, zero for a miss and UINT64_MAX for a refusal. */
+static uint64_t
+op_wal_time(uint64_t incarnation, uint64_t system_id, uint64_t start,
+			uint64_t end, int64_t max_time)
+{
+	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+	PsWalTimePoint p = {system_id, 1100, 1200, start, end, max_time};
+
+	ch->opcode = start ? PS_OP_WAL_TIME_ADD : PS_OP_WAL_TIME_LOOKUP;
+	ch->timeline = 0;
+	ch->incarnation = incarnation;
+	ch->datalen = sizeof(p);
+	memcpy(ch->data, &p, sizeof(p));
+	cl_exec();
+	if (ch->status != PS_STATUS_OK)
+		return UINT64_MAX;
+	if (!ch->result)
+		return 0;
+	memcpy(&p, ch->data, sizeof(p));
+	return p.end_lsn;
+}
+
+static int
+op_archive_time(PsOpcode op, uint64_t fork, uint64_t end)
+{
+	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+	PsWalTimePoint p = {42, 1100, fork, 0, end, 0};
+
+	ch->opcode = op;
+	ch->timeline = 0;
+	ch->incarnation = 1;
+	ch->datalen = sizeof(p);
+	memcpy(ch->data, &p, sizeof(p));
+	cl_exec();
+	if (ch->status != PS_STATUS_OK || !ch->result)
+		return 0;
+	memcpy(&p, ch->data, sizeof(p));
+	return p.system_id == 42 && p.switch_lsn == 1100 && p.fork_lsn == fork;
+}
+
+static int
+check_time_horizons(uint64_t system_id, uint64_t fork, uint64_t indexed, uint64_t saved)
+{
+	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+	PsWalTimePoint p = {0};
+
+	p.system_id = system_id;
+	ch->opcode = PS_OP_WAL_TIME_STATUS;
+	ch->timeline = 0;
+	ch->incarnation = 1;
+	ch->datalen = sizeof(p);
+	memcpy(ch->data, &p, sizeof(p));
+	cl_exec();
+	memcpy(&p, ch->data, sizeof(p));
+	return ch->status == PS_STATUS_OK && ch->req_lsn == 2000 &&
+		ch->req_seq == saved && ch->result == (fork != 0) &&
+		p.system_id == system_id && p.fork_lsn == fork && p.end_lsn == indexed;
+}
+
+static void
+check_wal_time_index(void)
+{
+	check(check_time_horizons(42, 0, 0, 0), "untracked owner reports only shipped WAL");
+	check(op_wal_time(1, 42, 0, 2000, 100) == 0, "cold time index misses");
+	check(op_archive_time(PS_OP_WAL_TIME_TRACK, 1200, 0) &&
+		  op_archive_time(PS_OP_WAL_TIME_SOURCE, 1200, 2000),
+		  "register a snapshot and expose its switch to the time index worker");
+	check(check_time_horizons(42, 1200, 1200, 1200) &&
+		  check_time_horizons(43, 0, 0, 0), "time index status is scoped to the writer system");
+	check(op_wal_time(1, 42, 1220, 1250, INT64_MIN) == 1250 &&
+		  op_wal_time(1, 42, 1260, 1300, 100) == 1300 &&
+		  op_wal_time(1, 42, 1320, 1350, 100) == 1350,
+		  "index prefix with no xact and two equal running maxima");
+	check(op_wal_time(1, 42, 0, 2000, 99) == 1250 &&
+		  op_wal_time(1, 42, 0, 2000, 100) == 1350,
+		  "inclusive lookup respects running maximum with out-of-order xacts");
+	check(op_wal_time(1, 42, 0, 1349, INT64_MAX) == 1300,
+		  "exact LSN bound excludes a later point");
+	check(op_wal_time(1, 42, 1360, 1400, 99) == UINT64_MAX &&
+		  op_wal_time(1, 42, 1340, 1400, 101) == UINT64_MAX,
+		  "reject a regressing maximum or overlapping record");
+	check(op_wal_time(1, 42, 1260, 1300, 100) == 0 &&
+		  op_wal_time(1, 42, 0, 2000, 100) == 1350,
+		  "a shorter concurrent scan cannot replace a longer prefix");
+	check(op_wal_time(2, 42, 0, 2000, 100) == UINT64_MAX &&
+		  op_wal_time(0, 42, 0, 2000, 100) == UINT64_MAX &&
+		  op_wal_time(1, 43, 0, 2000, 100) == 0,
+		  "time points are scoped to a live incarnation and database system");
+	check(op_wal_time(1, 42, 1400, 2001, 120) == 0,
+		  "do not index beyond shipped WAL");
+	for (uint64_t end = 1351; end <= 1999; end++)
+		if (op_wal_time(1, 42, end - 1, end, end) != end)
+		{
+			check(0, "publish enough time points to thin the index");
+			break;
+		}
+	check(op_wal_time(1, 42, 0, 2000, INT64_MAX) == 1999 &&
+		  op_wal_time(1, 42, 0, 2000, 1600) <= 1600 &&
+		  op_wal_time(1, 42, 0, 2000, 1600) >= 1598,
+		  "bounded time index retains the tail and safe earlier anchors");
+	check(op_archive_time(PS_OP_WAL_TIME_FLUSH, 1200, 0) &&
+		  !op_archive_time(PS_OP_WAL_TIME_SOURCE, 1200, 1999),
+		  "checkpoint time index and skip already covered segments");
+	check(op_wal_time(1, 42, 1999, 2000, 2000) == 2000,
+		  "an uncheckpointed tail can be lost on restart");
+	check(check_time_horizons(42, 1200, 2000, 1999),
+		  "time index status distinguishes indexed and saved horizons");
+}
+
+static void
+run_shared_wal_suite(const char *daemon_path, const char *tmpbase)
+{
+	char		shm[64], store[256];
+	unsigned char wal[1000], buf[1000];
+	uint64_t	floor = 0, fork;
+	uint32_t	parent;
+	pid_t		pid;
+
+	snprintf(shm, sizeof(shm), "/pstest_%d_shared", (int) getpid());
+	snprintf(store, sizeof(store), "%s/store_shared", tmpbase);
+	memset(wal, 0x31, sizeof(wal));
+	pid = spawn_daemon(daemon_path, shm, store, 8192, test_nshards);
+	check(wait_ready(shm, 8192) & PS_FRONTEND_CAP_SHARED_WAL, "daemon supports shared WAL");
+	client_attach(shm, 8192);
+	op_wal_append(0, 1000, wal, sizeof(wal));
+	op_create_branch_proven(1, 0, 1500);
+	op_create_branch_proven(2, 0, 1500);
+	op_create_branch(3, 0, 1500);
+	check(op_share_wal(3, 1, 1000, 1800) != PS_STATUS_OK, "reject unbounded edge");
+	check(op_share_wal(1, 2, 1000, 1800) != PS_STATUS_OK, "reject stale child");
+	check(op_share_wal(1, 1, 999, 1800) != PS_STATUS_OK, "reject missing checkpoint prefix");
+	check(op_share_wal(1, 1, 1000, 2001) != PS_STATUS_OK, "reject missing tail");
+	check(op_share_wal(2, 1, 1100, 1700) == PS_STATUS_OK, "seal inside a cold parent log");
+	check(op_share_wal(1, 1, 1000, 1800) == PS_STATUS_OK, "seal overlapping interval");
+	check(op_share_wal(1, 1, 1000, 1800) == PS_STATUS_OK, "repeat exact seal");
+	check(op_share_wal(1, 1, 1000, 1801) != PS_STATUS_OK, "reject retarget");
+	check(op_retire_history(1, 1, 1, 1500) != PS_STATUS_OK, "keep sibling with later WAL");
+	check(op_retire_history(3, 1, 1, 1500) != PS_STATUS_OK, "keep ordinary branch");
+	op_create_branch_proven(4, 0, 1500);
+	check(op_share_wal(4, 1, 1200, 1500) == PS_STATUS_OK, "seal unused base");
+	check(op_retire_history(4, 2, 1, 1500) != PS_STATUS_OK, "fence stale snapshot generation");
+	check(op_retire_history(4, 1, 2, 1500) != PS_STATUS_OK, "fence stale parent generation");
+	check(op_retire_history(4, 1, 1, 1501) != PS_STATUS_OK, "fence wrong snapshot cut");
+	check(op_retention_set(4, PS_RETENTION_OWNER_READER, 4100, 1,
+						   PS_RETENTION_RESOURCE_PAGE_HISTORY, 1500) == PS_STATUS_OK, "pin snapshot");
+	check(op_retire_history(4, 1, 1, 1500) != PS_STATUS_OK, "retain pinned snapshot");
+	check(op_retention_drop(4, PS_RETENTION_OWNER_READER, 4100, 1) == PS_STATUS_OK, "unpin snapshot");
+	check(op_retire_history(4, 1, 1, 1500) == PS_STATUS_OK, "retire unpinned snapshot");
+	op_create_branch_proven(5, 0, 1500);
+	check(op_share_wal(5, 1, 1200, 1500) == PS_STATUS_OK, "seal exact-cut child");
+	op_wal_append(5, 1500, wal, 10);
+	check(op_retire_history(5, 1, 1, 1500) != PS_STATUS_OK, "retain child with private WAL");
+	check(op_wal_size(1) == 1800 && op_wal_size(2) == 1700, "independent WAL ends");
+	check(op_timeline_info(1, &parent, &fork) && parent == 0 && fork == 1500,
+		  "shared WAL keeps original page edge");
+	check(op_wal_read(1, 1400, 600, buf) == 400 && memcmp(buf, wal, 400) == 0,
+		  "parent read-through stops at exact target");
+	memset(buf, 0x71, 200);
+	check(op_wal_append_status(1, 1700, buf, 200) != PS_STATUS_OK, "reject divergent overlap");
+	memcpy(buf, wal, 100);
+	check(op_wal_append_status(1, 1700, buf, 200) == PS_STATUS_OK, "first child segment spans the target");
+	check_wal_time_index();
+	client_detach();
+	stop_daemon(pid);
+	ps_shm_unlink(shm);
+	pid = spawn_daemon(daemon_path, shm, store, 8192, test_nshards);
+	wait_ready(shm, 8192);
+	client_attach(shm, 8192);
+	check(op_wal_time(1, 42, 0, 2000, INT64_MAX) == 1999 &&
+		  check_time_horizons(42, 1200, 1999, 1999) &&
+		  op_archive_time(PS_OP_WAL_TIME_SOURCE, 1200, 2000),
+		  "restart restores the verified prefix and requests only missing work");
+	check(op_archive_time(PS_OP_WAL_TIME_TRACK, 1500, 0) &&
+		  !op_archive_time(PS_OP_WAL_TIME_TRACK, 1200, 0) &&
+		  op_wal_time(1, 42, 1999, 2000, 2000) == 2000 &&
+		  check_time_horizons(42, 1500, 1500, 1500) &&
+		  op_archive_time(PS_OP_WAL_TIME_SOURCE, 1500, 2000),
+		  "historical scans and delayed retries cannot redirect archive indexing");
+	check(op_wal_read(1, 1600, 400, buf) == 300 && buf[199] == 0x31 && buf[200] == 0x71,
+		  "restart restores shared parent prefix followed by private suffix");
+	check(op_wal_read(2, 1600, 400, buf) == 100 && op_wal_size(2) == 1700,
+		  "restart restores sibling cutoff");
+	check(op_retention_floor(0, PS_RETENTION_RESOURCE_WAL, &floor) == PS_STATUS_OK &&
+		  floor == 1000, "GC protects earliest shared segment after restart");
+	{
+		PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+
+		ch->opcode = PS_OP_BEGIN_DELETE;
+		ch->timeline = 1;
+		ch->incarnation = 1;
+		ch->req_seq = 1;
+		check(cl_exec()->status == PS_STATUS_OK, "retire one shared WAL reader");
+		for (int retry = 0; retry < 500; retry++)
+		{
+			ch->opcode = PS_OP_TIMELINE_STATE;
+			ch->timeline = 1;
+			if (cl_exec()->status == PS_STATUS_OK && ch->result == PS_TIMELINE_DELETED)
+				break;
+			usleep(10000);
+		}
+		check(ch->result == PS_TIMELINE_DELETED, "shared child deletion completes");
+		check(op_retention_floor(0, PS_RETENTION_RESOURCE_WAL, &floor) == PS_STATUS_OK &&
+			  floor == 1100, "GC releases only the deleted child's dependency");
+		check(op_wal_read(2, 1600, 400, buf) == 100, "surviving sibling retains its prefix");
+	}
+	client_detach();
+	stop_daemon(pid);
+	ps_shm_unlink(shm);
+	{
+		char		path[320];
+		int			fd;
+		unsigned char byte;
+
+		snprintf(path, sizeof(path), "%s/wal_time_0", store);
+		fd = open(path, O_RDWR);
+		/* Flip only the spacing field. Identity and bounds still match. */
+		check(fd >= 0 && pread(fd, &byte, 1, 48) == 1 &&
+			  (byte ^= 1, pwrite(fd, &byte, 1, 48) == 1),
+			  "damage a time checkpoint without changing its size");
+		if (fd >= 0)
+			close(fd);
+	}
+	pid = spawn_daemon(daemon_path, shm, store, 8192, test_nshards);
+	wait_ready(shm, 8192);
+	client_attach(shm, 8192);
+	check(!op_archive_time(PS_OP_WAL_TIME_SOURCE, 1500, 2000) &&
+		  op_wal_read(0, 1600, 400, buf) == 400 &&
+		  op_archive_time(PS_OP_WAL_TIME_TRACK, 1500, 0),
+		  "corrupt index is disposable and can be rebuilt from intact WAL");
+	client_detach();
+	stop_daemon(pid);
+	ps_shm_unlink(shm);
+	rm_rf(store);
+}
+
+static int
+op_reuse_request(uint32_t child, uint32_t source, uint64_t token, uint64_t fork, int check_only)
+{
+	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+
+	ch->opcode = check_only ? PS_OP_CHECK_BRANCH : PS_OP_CREATE_BRANCH;
+	ch->timeline = child;
+	ch->parent_timeline = 0;
+	ch->req_lsn = fork;
+	ch->req_seq = 1;
+	ch->incarnation = 1;
+	ch->is_redo = PS_BRANCH_REUSE_BASE;
+	ch->blocknum = source;
+	ch->req_floor_lsn = token;
+	cl_exec();
+	ch->is_redo = 0;
+	ch->req_floor_lsn = 0;
+	return ch->status;
+}
+
+static int
+op_reuse_base(uint32_t child, uint32_t source, uint64_t token, uint64_t fork)
+{
+	return op_reuse_request(child, source, token, fork, 0);
+}
+
 static void
 check_bugb_control_image(uint32_t timeline, const char *label)
 {
@@ -6826,6 +7126,10 @@ check_bugb_state(uint32_t ps, unsigned char *rb)
 	 * resets every request field of its own rather than relying on a fresh
 	 * channel. */
 	check_bugb_control_image(1, "branch");
+	check_bugb_control_image(5, "reused base");
+	op_read_tl(5, 103, 0, 0, rb);
+	check(page_has_tag(rb, ps, 0x10), "sibling inherits the original cut after a same-LSN rewrite");
+	check(op_nblocks_tl(5, 108, 0) == 0, "sibling cannot see the source's private writes");
 }
 
 
@@ -6917,6 +7221,14 @@ run_bugb_suite(const char *daemon_path, const char *tmpbase)
 	memset(p, 0x77, ps);
 	op_write_control(0, p, 1500);			/* post-fork rewrite at the SAME version -- must not leak */
 
+	check(op_reuse_base(5, 1, 2, 1500) == PS_STATUS_ERROR, "reject a stale source incarnation");
+	check(op_reuse_base(5, 1, 1, 1501) == PS_STATUS_ERROR, "reject a different source fork");
+	check(op_reuse_base(5, 2, 1, 1800) == PS_STATUS_ERROR, "reject a different parent");
+	check(op_reuse_base(5, 1, 1, 1500) == PS_STATUS_OK, "reuse the frozen edge of an active branch");
+	check(op_reuse_base(5, 1, 1, 1500) == PS_STATUS_OK, "exact sibling retry");
+	check(op_reuse_base(5, 3, 1, 1500) == PS_STATUS_ERROR, "reject a different admission cap");
+	check(op_reuse_base(5, 5, 1, 1500) == PS_STATUS_ERROR, "reject self reference");
+
 	op_read_tl(0, 103, 0, 0, rb);
 	check(page_has_tag(rb, ps, 0x30), "parent newest retains the rewrite bytes and ordering");
 	check_bugb_state(ps, rb);
@@ -6976,6 +7288,16 @@ run_bugb_suite(const char *daemon_path, const char *tmpbase)
 	check(page_has_tag(rb, ps, 0x30), "parent newest retains the rewrite bytes and ordering");
 	check_bugb_state(ps, rb);
 	fprintf(stderr, "  (reverified after forced page compaction)\n");
+	check(op_check_branch_status(6, 0, 1500) == PS_STATUS_ERROR,
+		  "ordinary branch cannot borrow a snapshot's page fence");
+	check(op_reuse_request(6, 1, 2, 1500, 1) == PS_STATUS_ERROR,
+		  "snapshot preflight rejects a stale source after compaction");
+	check(op_reuse_request(6, 1, 1, 1500, 1) == PS_STATUS_OK,
+		  "snapshot preflight uses the retained source after compaction");
+	check(op_reuse_base(6, 1, 1, 1500) == PS_STATUS_OK,
+		  "can still fork from a retained snapshot below the page frontier");
+	op_read_tl(6, 103, 0, 0, rb);
+	check(page_has_tag(rb, ps, 0x10), "late sibling retains the frozen pre-rewrite page");
 
 
 	client_detach();
@@ -7200,6 +7522,7 @@ main(int argc, char **argv)
 	}
 	if (getenv("PAGESTORE_TEST_BUGB_ONLY"))
 	{
+		run_shared_wal_suite(daemon_path, tmpbase);
 		run_bugb_suite(daemon_path, tmpbase);
 		rm_rf(tmpbase);
 		fprintf(stderr, "%d checks, %d failed\n", tests_run, tests_failed);
@@ -7245,6 +7568,7 @@ main(int argc, char **argv)
 	/* branch / snapshot isolation (page-size independent, run once) */
 	run_wal_base_suite(daemon_path, tmpbase);
 	run_branch_suite(daemon_path, tmpbase);
+	run_shared_wal_suite(daemon_path, tmpbase);
 	run_bugb_suite(daemon_path, tmpbase);
 
 	/* shipped-WAL durability */

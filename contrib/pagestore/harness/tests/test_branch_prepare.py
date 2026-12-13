@@ -118,6 +118,303 @@ class BranchPrepareTests(unittest.TestCase):
         )
         return path
 
+    def history_fixture(self):
+        template = MODULE.Config.load(self.write_config())
+        history = MODULE.History(template, 60, (10, 11, 12))
+        bases = []
+        for config in history.bases():
+            config.prepared_dir.mkdir(mode=0o700)
+            bases.append(MODULE.BranchPreparer(config, online=True))
+        child = MODULE.BranchPreparer(MODULE.Config.load(self.write_config(
+            prepared_dir=str(self.root / "child"), new_timeline=2)), online=True)
+        child.extension_schema = mock.Mock(return_value='"store"')
+        child.writer_sql = mock.Mock(return_value="t")
+        return history, bases, child
+
+    def history_receipt(self, base, fork="0/30", **updates):
+        receipt = dict(base.new_journal(), state="complete", intent=None,
+                       checkpoint_redo_lsn="0/10", checkpoint_end_lsn="0/20",
+                       recovery_lsn="0/28", fork_lsn=fork)
+        base.write_journal(dict(receipt, **updates))
+        return base.read_journal()
+
+    def test_history_config_resolves_template_and_checks_pool(self):
+        path = self.root / "history.json"
+        value = dict(schema=1, template=self.write_config().name,
+                     interval_seconds=60, timelines=[10, 11])
+        path.write_text(json.dumps(value))
+        history = MODULE.History.load(path)
+        self.assertEqual([c.new_timeline for c in history.bases()], [10, 11])
+        self.assertIsNone(history.retention_seconds)
+        path.write_text(json.dumps(dict(value, retention_seconds=86400, wal_interval_bytes=4096)))
+        self.assertEqual(MODULE.History.load(path).retention_seconds, 86400)
+        self.assertEqual(MODULE.History.load(path).wal_interval_bytes, 4096)
+        for override in (dict(schema=True), dict(timelines=[]), dict(timelines=[1, 1]),
+                         dict(wal_interval_bytes=True), dict(wal_interval_bytes=None),
+                         dict(wal_interval_bytes=0), dict(wal_interval_bytes=1 << 64),
+                         dict(retention_seconds=True), dict(retention_seconds=None),
+                         dict(retention_seconds=0), dict(retention_seconds=-5),
+                         dict(retention_seconds=60, timelines=[1]),
+                         dict(timelines=[True]), dict(timelines=[1024]), dict(timelines=[0]),
+                         dict(interval_seconds=False), dict(interval_seconds=0), dict(extra=1)):
+            with self.subTest(override=override), self.assertRaises(MODULE.ConfigError):
+                path.write_text(json.dumps(dict(value, **override)))
+                MODULE.History.load(path)
+
+    def test_history_selects_latest_live_snapshot_inclusively(self):
+        history, (first, second, unfinished), child = self.history_fixture()
+        self.history_receipt(first, history_ready_at=100)
+        self.history_receipt(second, "0/60", history_ready_at=200)
+        self.history_receipt(unfinished, "0/80")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "no live"):
+            history.choose(child, "0/2F")
+        child.writer_sql.assert_not_called()
+        self.assertEqual(history.choose(child, "0/30"), first.config)
+        self.assertEqual(history.choose(child, "0/90"), second.config)
+        child.writer_sql.side_effect = ["f", "t"]
+        self.assertEqual(history.choose(child, "0/90"), first.config)
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "reserved"):
+            history.choose(first, "0/90")
+
+    def test_timestamp_requires_explicit_zone_and_microsecond_precision(self):
+        self.assertEqual(MODULE.canonical_time("2026-03-01T01:00:00.000123+02:00"),
+                         "2026-02-28T23:00:00.000123Z")
+        self.assertEqual(MODULE.canonical_time("2026-02-28 18:00:00-05:00"),
+                         MODULE.canonical_time("2026-02-28T23:00:00Z"))
+        for value in ("now", "infinity", "2026-01-01", "2026-01-01T00:00:00",
+                      "2026-01-01T00:00:00.1234567Z", "2026-02-29T00:00:00Z",
+                      "2026-01-01T00:00:00+00:60", "0001-01-01T00:00:00+01:00"):
+            with self.subTest(value=value), self.assertRaises(MODULE.BranchPrepareError):
+                MODULE.canonical_time(value)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            MODULE.parse_args(["--at-lsn", "0/40", "--at-time", "2026-01-01T00:00:00Z"])
+
+    def test_timestamp_selection_uses_writer_time_and_legacy_ceiling(self):
+        history, (first, second, _), child = self.history_fixture()
+        self.history_receipt(first, history_ready_at=100)
+        instant = "1970-01-01T00:03:19.900001Z"
+        self.history_receipt(second, "0/60", history_ready_at=200, history_writer_time=instant)
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "no live"):
+            history.choose(child, None, "1970-01-01T00:01:39.999999Z")
+        self.assertEqual(history.choose(child, None, "1970-01-01T00:01:40.000000Z"), first.config)
+        self.assertEqual(history.choose(child, None, "1970-01-01T00:03:19.900000Z"), first.config)
+        self.assertEqual(history.choose(child, None, instant), second.config)
+
+    def test_timestamp_resolution_archives_only_when_stop_record_is_missing(self):
+        _, (base, _, _), child = self.history_fixture()
+        receipt = self.history_receipt(base, history_ready_at=100)
+        instant = "2026-03-01T00:00:00.000001Z"
+        child.validate_recovery_writer = mock.Mock()
+        child.require_fresh_timeline = mock.Mock()
+        child.check_online_source = mock.Mock()
+        child.archive_checkpoint = mock.Mock()
+        child.writer_sql.side_effect = ["0/30", "0/00000000", "123", "0/40", "0/0", "124", "0/0"]
+        self.assertEqual(child.resolve_time(receipt, instant), "0/30")
+        child.archive_checkpoint.assert_not_called()
+        self.assertEqual(child.resolve_time(receipt, instant), "0/40")
+        child.archive_checkpoint.assert_called_once_with(private=False)
+        self.assertIn("pg_current_xact_id", child.writer_sql.call_args_list[2].args[0])
+        self.assertIn(instant, child.writer_sql.call_args.args[0])
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "does not prove"):
+            child.resolve_time(receipt, instant)
+        self.assertIsNone(child.read_journal())
+
+    def test_timestamp_pin_and_receipt_retries_never_resolve_again(self):
+        history, (first, _, _), child = self.history_fixture()
+        instant = "2026-03-01T00:00:00.000001Z"
+        self.history_receipt(first, history_ready_at=100)
+        first.pending_clone(child.config, True, target_time=instant, target_lsn="0/00000090")
+        child.resolve_time = mock.Mock(side_effect=AssertionError("unexpected second scan"))
+        child.require_fork_on_segment_boundary = mock.Mock()
+        child.require_fresh_timeline = mock.Mock()
+        child.validate_recovery_writer = mock.Mock()
+        child.check_online_source = mock.Mock()
+        child.writer_sql.side_effect = ["0/99", "0/99", "0/88", MODULE.BranchPrepareError("lost reply")]
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "lost reply"):
+            child.reuse_base(first.config, None, None, shared=True, at_time=instant)
+        prior = child.read_journal()
+        self.assertEqual((prior["target_time"], prior["target_lsn"]), (instant, "0/00000090"))
+        for when in (None, "2026-03-01T00:00:00.000002Z"):
+            with self.assertRaisesRegex(MODULE.BranchPrepareError, "timestamp or target mode"):
+                child.reuse_base(first.config, prior, "0/90", shared=True, at_time=when)
+        child.writer_sql.side_effect = ["0/99", "0/99", "0/88", "0/88"]
+        result = child.reuse_base(first.config, prior, None, shared=True, at_time=instant)
+        self.assertEqual(result["state"], "complete")
+        self.assertNotIn("history_pending", first.read_journal())
+        self.assertEqual(history.choose(child, None, instant), first.config)
+
+    def test_history_retry_keeps_chosen_source_and_mode(self):
+        history, (first, second, _), child = self.history_fixture()
+        self.history_receipt(first, history_ready_at=100)
+        prior = self.history_receipt(child, state="cloning_base", shared_wal=True,
+                                     source_identity=first.config_identity(),
+                                     target_record_lsn="0/88", target_lsn="0/00000090")
+        self.history_receipt(second, "0/60", history_ready_at=200)
+        self.assertEqual(history.choose(child, "0/90"), first.config)
+        child.writer_sql.assert_not_called()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "original snapshot"):
+            MODULE.History(history.template, 60, (11,)).choose(child, "0/90")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "WAL mode"):
+            child.reuse_base(first.config, prior, "0/90")
+
+    def test_history_wal_interval_uses_latest_fork_and_keeps_timer(self):
+        history, (first, second, unused), _ = self.history_fixture()
+        history = MODULE.replace(history, wal_interval_bytes=32)
+        self.history_receipt(first, "1/FFFFFFF0", history_ready_at=100)
+        self.history_receipt(second, "0/60", history_ready_at=110)
+        fork = MODULE.parse_lsn("1/FFFFFFF0")
+        self.assertEqual(history.next_capture(), (unused.config, 170, fork))
+        with mock.patch.object(MODULE.time, "time", return_value=125), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["2/F", "2/10", "bad"]) as sql:
+            self.assertEqual(history.capture_delay(170, fork), 1)
+            self.assertEqual(history.capture_delay(170, fork), 0)
+            with self.assertRaisesRegex(MODULE.BranchPrepareError, "WAL position"):
+                history.capture_delay(170, fork)
+            self.assertEqual(history.capture_delay(125, fork), 0)
+            self.assertEqual(sql.call_count, 3)
+
+    def test_history_resume_unpublished_snapshot_before_empty_slot(self):
+        history, (first, unused, interrupted), _ = self.history_fixture()
+        self.history_receipt(first, history_ready_at=100)
+        with mock.patch.object(MODULE.time, "time", return_value=125):
+            self.assertEqual(history.capture_due(True), 35)
+        interrupted.execute = mock.Mock(return_value=self.history_receipt(interrupted, "0/60"))
+        interrupted.bind_shared_wal = mock.Mock(side_effect=MODULE.BranchPrepareError("lost reply"))
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "lost reply"):
+            interrupted.capture_history()
+        self.assertNotIn("history_ready_at", interrupted.read_journal())
+        self.assertEqual(history.next_capture(), (interrupted.config, 0, 0))
+        interrupted.bind_shared_wal.side_effect = None
+        interrupted.writer_sql = mock.Mock(return_value="1970-01-01T00:03:19.900000Z")
+        with mock.patch.object(MODULE.time, "time", return_value=200):
+            interrupted.capture_history()
+        self.assertEqual(history.next_capture(), (unused.config, 260, 0x60))
+
+    def test_history_watch_defers_busy_capture_and_exits_on_exhaustion(self):
+        history, (first, _, _), _ = self.history_fixture()
+        (first.config.prepared_dir / "existing").touch()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "must be empty"):
+            first.capture_history()
+        busy = MODULE.OwnershipError("busy")
+        with mock.patch.object(MODULE.History, "capture_due", side_effect=[busy, 5, None, busy]), \
+                mock.patch.object(MODULE.time, "sleep") as sleep, contextlib.redirect_stderr(io.StringIO()):
+            history.run(True)
+            self.assertEqual(sleep.call_args_list, [mock.call(30), mock.call(5)])
+            with self.assertRaises(MODULE.OwnershipError):
+                history.run(False)
+
+    def retention_fixture(self):
+        history, bases, child = self.history_fixture()
+        for i, base in enumerate(bases):
+            self.history_receipt(base, f"0/{30 + i * 10}", history_ready_at=100 + i * 60)
+        return MODULE.replace(history, retention_seconds=60), bases, child
+
+    def test_history_retention_keeps_boundary_and_newer(self):
+        history, (first, boundary, recent), _ = self.retention_fixture()
+        with mock.patch.object(MODULE.time, "time", return_value=219), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql") as sql:
+            self.assertEqual(history.prune(), [])
+            self.assertEqual(history.capture_due(True), 60)
+            sql.assert_not_called()
+        with mock.patch.object(MODULE.time, "time", return_value=220), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["t", str(self.writer), "store", "live", "0/28",
+                                               "live", "t", "deleted"]):
+            self.assertEqual(history.prune(), [10])
+            self.assertEqual(history.prune(), [])
+        self.assertTrue(first.config.retired_file.exists())
+        self.assertIsNone(first.read_journal())
+        self.assertTrue(boundary.read_journal())
+        self.assertTrue(recent.read_journal())
+        recycled, due, latest = history.next_capture()
+        self.assertEqual(latest, 0x50)
+        self.assertEqual((recycled.new_timeline, recycled.new_incarnation, due), (10, 2, 280))
+        first.config.retired_file.write_text("{}")
+        with self.assertRaises(MODULE.BranchPrepareError):
+            history.next_capture()
+
+    def test_history_retention_rejects_broken_boundary(self):
+        history, (first, _, _), _ = self.retention_fixture()
+        with mock.patch.object(MODULE.time, "time", return_value=220), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["t", str(self.writer), "store", "deleted"]):
+            with self.assertRaisesRegex(MODULE.BranchPrepareError, "retention boundary"):
+                history.prune()
+        self.assertIsNone(first.read_journal()["intent"])
+
+    def test_history_pin_precedes_destination_journal_and_protects_retry(self):
+        history, (first, _, _), child = self.retention_fixture()
+        first.pending_clone(child.config, True)
+        first.pending_clone(child.config, True)
+        self.assertEqual(len(first.read_journal()["history_pending"]), 1)
+        self.assertEqual(history.choose(child, "0/90"), first.config)
+        with mock.patch.object(MODULE.time, "time", return_value=220), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["t", str(self.writer), "store", "live", "0/28"]):
+            self.assertEqual(history.prune(), [])
+        first.pending_clone(child.config, False)
+        self.assertNotIn("history_pending", first.read_journal())
+
+    def test_history_retirement_defers_owner_and_recovers_lost_reply(self):
+        history, (first, _, _), _ = self.retention_fixture()
+        first.writer_extension_schema = '"store"'
+        first.writer_sql = mock.Mock(side_effect=["live", "f", "live",
+                                                 MODULE.BranchPrepareError("lost reply")])
+        self.assertFalse(history.retire(first))
+        self.assertIsNone(first.read_journal()["intent"])
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "lost reply"):
+            history.retire(first)
+        self.assertEqual(first.read_journal()["intent"], "retire_history")
+        with mock.patch.object(MODULE.time, "time", return_value=120), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["t", str(self.writer), "store", "deleting", "deleting", "deleted"]):
+            self.assertEqual(history.prune(), [10])
+        self.assertEqual(next(history.bases()).new_incarnation, 2)
+
+    def test_interrupted_live_retirement_reconsidered_after_policy_change(self):
+        history, (first, _, _), child = self.retention_fixture()
+        for seconds in (180, 120, None):
+            with self.subTest(retention_seconds=seconds):
+                first.journal_update(intent="retire_history")
+                policy = MODULE.replace(history, retention_seconds=seconds)
+                with self.assertRaisesRegex(MODULE.BranchPrepareError, "no live history snapshot"):
+                    policy.choose(child, "0/35")
+                with mock.patch.object(MODULE.time, "time", return_value=220), \
+                        mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                          side_effect=["t", str(self.writer), "store", "live"]):
+                    self.assertEqual(policy.prune(), [])
+                self.assertIsNone(first.read_journal()["intent"])
+                self.assertEqual(policy.choose(child, "0/35"), first.config)
+                self.assertFalse(first.config.retired_file.exists())
+
+    def test_interrupted_retirement_still_retires_eligible_live_snapshot(self):
+        history, (first, _, _), _ = self.retention_fixture()
+        first.journal_update(intent="retire_history")
+        with mock.patch.object(MODULE.time, "time", return_value=220), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["t", str(self.writer), "store", "live",
+                                               "live", "0/28", "live", "t", "deleted"]):
+            self.assertEqual(history.prune(), [10])
+        self.assertEqual(next(history.bases()).new_incarnation, 2)
+
+    def test_history_refuses_unrelated_files_and_symlinks_before_retirement(self):
+        history, (first, _, _), _ = self.retention_fixture()
+        first.writer_extension_schema = '"store"'
+        first.writer_sql = mock.Mock(return_value="live")
+        root = first.config.prepared_dir
+        marker = root / "PG_VERSION"
+        marker.touch()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "unexpected history artifact"):
+            history.retire(first)
+        self.assertTrue(marker.exists())
+        marker.unlink()
+        (root / "pg_xact").symlink_to(self.writer, target_is_directory=True)
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "unsafe history artifact"):
+            history.retire(first)
+        self.assertIsNone(first.read_journal()["intent"])
+        self.assertTrue((self.writer / "PG_VERSION").exists())
+
     def test_config_is_strict_and_prepares_private_paths(self):
         config = MODULE.Config.load(self.write_config())
         self.assertEqual(config.new_timeline, 1)
@@ -453,6 +750,29 @@ class BranchPrepareTests(unittest.TestCase):
             )["generation"],
             2,
         )
+
+    def test_online_window_serializes_worker_and_authority_with_supervisor(self):
+        from pagestore_materializer_lock import maintenance, supervisor_ownership
+
+        config = MODULE.Config.load(self.write_config())
+        authority = config.retention_authority_lock_file
+        worker = config.materializer_lock_file
+        with supervisor_ownership(authority, worker) as owner:
+            owner.publish_owner(123, 4)
+            with self.assertRaises(MODULE.OwnershipError), config.materializer_window(False):
+                self.fail("serialized controller entered")
+            with config.materializer_window(True):
+                for pair in ((authority, self.root / "clone.lock"), (self.root / "other.lock", worker)):
+                    with self.assertRaises(MODULE.OwnershipError), maintenance(*pair):
+                        self.fail("supervisor entered during the cut")
+            self.assertEqual(worker.read_text(), "pid=123\nepoch=4\n")
+            with maintenance(authority, worker):
+                with self.assertRaises(MODULE.OwnershipError), config.materializer_window(True):
+                    self.fail("controller entered during a poll")
+        for path in (authority, worker):
+            with MODULE.OwnerLock(path, "legacy"), self.assertRaises(MODULE.OwnershipError), \
+                    config.materializer_window(True):
+                self.fail("online controller bypassed a legacy owner")
 
     def test_retention_set_lost_response_keeps_exact_drop_candidate(self):
         config = MODULE.Config.load(self.write_config())
@@ -1364,6 +1684,232 @@ class BranchPrepareTests(unittest.TestCase):
                 preparer.writer_sql.return_value = result
                 with self.assertRaises(MODULE.BranchPrepareError):
                     preparer.open_branch_window()
+
+    def test_online_cut_retries_with_new_checkpoint_without_writer_ownership(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        prep.pg_ctl = mock.Mock(side_effect=AssertionError("writer lifecycle"))
+        prep.writer_sql = mock.Mock()
+        prep.select_checkpoint = mock.Mock(side_effect=[
+            ("0/10", "0/20"), ("0/30", "0/40"), ("0/50", "0/60")])
+        prep.capture_branch_cut = mock.Mock(side_effect=[
+            MODULE.BranchPrepareError(MODULE.STALE_RESTARTPOINT),
+            ("0/41", "0/42"), ("0/61", "0/80")])
+        prep.wal_segment_size = mock.Mock(return_value=64)
+        prep.resume_materializer = mock.Mock()
+        self.assertEqual(prep.select_branch_cut("0/8"), ("0/50", "0/60", "0/61", "0/80"))
+        self.assertEqual(prep.resume_materializer.call_count, 2)
+        self.assertEqual(prep.writer_sql.call_args_list, [mock.call("CHECKPOINT")] * 3)
+        self.assertFalse(prep.journal_owns_writer())
+
+    def test_online_receipt_is_mode_bound_and_requires_valid_recovery_target(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        journal = dict(prep.new_journal(), state="prepared", intent=None,
+                       checkpoint_end_lsn="0/20", recovery_lsn="0/28", fork_lsn="0/30")
+        prep.write_journal(journal)
+        self.assertEqual(prep.read_journal()["recovery_lsn"], "0/28")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "operation"):
+            MODULE.BranchPreparer(config).read_journal()
+        for change in (dict(writer_owned=True), dict(restricted_writer_running=True),
+                       dict(state="writer_stopped"), dict(window_snapshot={}),
+                       dict(recovery_lsn="0/19"), dict(recovery_lsn="0/30")):
+            with self.subTest(change=change):
+                prep.write_journal(dict(journal, **change))
+                with self.assertRaises(MODULE.BranchPrepareError):
+                    prep.read_journal()
+
+    def test_compute_refuses_incomplete_receipts_history_and_existing_data(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        root = self.root / "compute"
+        compute = MODULE.OnlineCompute(prep, root)
+        for update in (dict(state="prepared"), dict(history_ready_at=100)):
+            self.history_receipt(prep, **update)
+            with self.assertRaisesRegex(MODULE.BranchPrepareError, "complete online child"):
+                compute.start()
+        self.assertFalse(root.exists())
+        for bad in (Path("relative"), config.writer_data_dir / "compute",
+                    config.prepared_dir / "compute", self.root / "unsafe dir"):
+            with self.assertRaises(MODULE.ConfigError):
+                MODULE.OnlineCompute(prep, bad)
+        root.mkdir()
+        with self.assertRaisesRegex(MODULE.ConfigError, "unused destination"):
+            MODULE.OnlineCompute(prep, root)
+
+    def test_compute_retries_publication_without_reinstalling_or_retargeting(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        self.history_receipt(prep)
+        root = self.root / "compute"
+        compute = MODULE.OnlineCompute(prep, root)
+        compute.writer_settings = mock.Mock(return_value={"system_id": "42"})
+
+        def install(staging, *_):
+            for name in ("data", "socket", "scratch"):
+                (staging / name).mkdir(mode=0o700)
+
+        compute.install = mock.Mock(side_effect=install)
+        prep.server_running = mock.Mock(return_value=True)
+        prep.psql = mock.Mock(return_value="t")
+        original = compute.bind
+
+        def lost_reply(path, identity, state):
+            if path == config.compute_file and state == "published":
+                raise OSError("lost reply")
+            original(path, identity, state)
+
+        with mock.patch.object(compute, "bind", side_effect=lost_reply), \
+                self.assertRaisesRegex(OSError, "lost reply"):
+            compute.start()
+        self.assertTrue(root.is_dir())
+        endpoint = compute.start()
+        self.assertEqual(endpoint["data_dir"], str(root / "data"))
+        self.assertEqual(compute.start(), endpoint)
+        compute.install.assert_called_once()
+        compute.writer_settings.assert_called_once()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "another compute"):
+            MODULE.OnlineCompute(prep, self.root / "duplicate").start()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "cannot restage"):
+            prep.execute("0/60")
+        root.rename(self.root / "moved")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "missing"):
+            compute.start()
+        original(config.compute_file, {}, "published")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "system identifier"):
+            compute.start()
+        config.compute_file.write_text("{}")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "checksum"):
+            compute.start()
+
+    def test_exact_target_requires_an_unused_online_base_and_valid_bounds(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        prep.writer_sql = mock.Mock(side_effect=AssertionError("unexpected writer command"))
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "completed"):
+            prep.execute("0/60")
+        self.assertFalse(config.receipt_file.exists())
+        journal = dict(prep.new_journal(), state="complete", intent=None,
+                       checkpoint_redo_lsn="0/10", checkpoint_end_lsn="0/20",
+                       recovery_lsn="0/28", fork_lsn="0/30")
+        prep.write_journal(journal)
+        for bad in ("0/30", "0/1", "0/100000000", "0x0/40", "0/60 ", "0/60/1"):
+            with self.subTest(target=bad), self.assertRaises(MODULE.BranchPrepareError):
+                prep.execute(bad)
+        self.assertNotIn("target_lsn", prep.read_journal())
+        for change in (dict(state="staging_wal", target_lsn="0/60"),
+                       dict(target_lsn="0/60", target_record_lsn="0/60"),
+                       dict(target_lsn="0/60", target_record_lsn="0/29")):
+            prep.write_journal(dict(journal, **change))
+            with self.subTest(change=change), self.assertRaises(
+                    (MODULE.BranchPrepareError, ValueError)):
+                prep.read_journal()
+
+    def test_exact_target_archives_on_demand_and_resumes_only_the_same_record(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        prep.write_journal(dict(prep.new_journal(), state="complete", intent=None,
+                                checkpoint_redo_lsn="0/10", checkpoint_end_lsn="0/20",
+                                recovery_lsn="0/28", fork_lsn="0/30"))
+        prep.require_fork_on_segment_boundary = mock.Mock()
+        prep.validate_completed_materialization = mock.Mock()
+        prep.writer_extension_schema = '"store"'
+        prep.extension_schema = mock.Mock(return_value='"store"')
+        prep.check_online_source = mock.Mock()
+        prep.archive_checkpoint = mock.Mock()
+        prep.writer_sql = mock.Mock(side_effect=[
+            "0/80", "0/30", "0/50", MODULE.BranchPrepareError("interrupted")])
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "interrupted"):
+            prep.execute("0/60")
+        prep.archive_checkpoint.assert_called_once_with(private=False)
+        self.assertEqual(prep.read_journal()["state"], "staging_wal")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "another target"):
+            prep.execute("0/58")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "same --at-lsn"):
+            prep.execute()
+        prep.writer_sql = mock.Mock(side_effect=["0/80", "0/80", "0/50"])
+        receipt = prep.execute("0/00000060")
+        self.assertIn("'0/50'", prep.writer_sql.call_args.args[0])
+        self.assertEqual(receipt["state"], "complete")
+        self.assertEqual(receipt["target_record_lsn"], "0/50")
+        self.assertEqual(receipt["recovery_lsn"], "0/28")
+        self.assertEqual(prep.execute("0/60"), receipt)
+        prep.archive_checkpoint.assert_called_once()
+
+    def test_reuse_rejects_unrelated_or_incomplete_sources_and_occupied_targets(self):
+        source = MODULE.Config.load(self.write_config())
+        config = MODULE.Config.load(self.write_config(
+            prepared_dir=str(self.root / "other"), new_timeline=2))
+        child = MODULE.BranchPreparer(config, online=True)
+        child.writer_sql = mock.Mock(side_effect=AssertionError("unexpected writer command"))
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "distinct child"):
+            child.execute("0/60", config)
+        other_parent = MODULE.Config.load(self.write_config(parent_timeline=4))
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "different parent"):
+            child.execute("0/60", other_parent)
+        with MODULE.OwnerLock(source.prepared_lock_file, "concurrent preparation"):
+            with self.assertRaises(MODULE.OwnershipError):
+                child.execute("0/60", source)
+        base = MODULE.BranchPreparer(source, online=True)
+        base.write_journal()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "completed online"):
+            child.execute("0/60", source)
+        (config.prepared_dir / "pg_xact").mkdir()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "empty destination"):
+            child.execute("0/60", source)
+        self.assertFalse(config.receipt_file.exists())
+
+    def test_reuse_binds_the_original_snapshot_before_creating_a_sibling(self):
+        source = MODULE.Config.load(self.write_config())
+        base = MODULE.BranchPreparer(source, online=True)
+        base.write_journal(dict(base.new_journal(), state="complete", intent=None,
+                                checkpoint_redo_lsn="0/10", checkpoint_end_lsn="0/20",
+                                recovery_lsn="0/28", fork_lsn="0/30",
+                                target_record_lsn="0/70", target_lsn="0/00000080"))
+        before = source.receipt_file.read_bytes()
+        config = MODULE.Config.load(self.write_config(
+            prepared_dir=str(self.root / "other"), new_timeline=2))
+        child = MODULE.BranchPreparer(config, online=True)
+        child.require_fork_on_segment_boundary = mock.Mock()
+        child.require_fresh_timeline = mock.Mock()
+        child.validate_recovery_writer = mock.Mock()
+        child.extension_schema = mock.Mock(return_value='"store"')
+        child.check_online_source = mock.Mock()
+        child.writer_sql = mock.Mock(side_effect=[
+            "0/80", "0/80", "0/50", MODULE.BranchPrepareError("lost reply")])
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "lost reply"):
+            child.execute("0/60", source)
+        self.assertEqual(child.read_journal()["state"], "cloning_base")
+        self.assertIn("pagestore_clone_branch_base", child.writer_sql.call_args.args[0])
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "original --from-base"):
+            child.execute("0/60")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "another target"):
+            child.execute("0/70", source)
+        other = MODULE.Config.load(self.write_config(new_timeline=3))
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "another base"):
+            child.execute("0/60", other)
+        child.writer_sql = mock.Mock(side_effect=["0/80", "0/80", "0/50", "0/50"])
+        receipt = child.execute("0/60", source)
+        self.assertEqual(receipt["state"], "complete")
+        self.assertEqual(receipt["identity"], child.config_identity())
+        self.assertEqual(receipt["source_identity"], base.config_identity())
+        self.assertEqual(receipt["target_lsn"], "0/00000060")
+        self.assertIn("pagestore_stage_branch_wal", child.writer_sql.call_args.args[0])
+        self.assertEqual(before, source.receipt_file.read_bytes())
+        child.require_fresh_timeline.assert_called_once()
+
+    def test_online_source_rejects_routed_writer_or_mismatched_store(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        prep.materializer_extension_schema = '"store"'
+        prep.materializer_sql = mock.Mock(return_value="/shm|123")
+        for writer in ("", "/other|123", "/shm|555"):
+            prep.writer_sql = mock.Mock(return_value=writer)
+            with self.assertRaisesRegex(MODULE.BranchPrepareError, "WAL-only"):
+                prep.check_online_source()
+            self.assertIn("NOT current_setting('pagestore.route_all')", prep.writer_sql.call_args.args[0])
+        prep.writer_sql = mock.Mock(return_value="/shm|123")
+        prep.check_online_source()
 
     def test_window_snapshot_is_required_and_bound_to_checkpoint(self):
         config = MODULE.Config.load(self.write_config())

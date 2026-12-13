@@ -1,5 +1,32 @@
 # Branch snapshot seq cap: a read-side same-position freeze for Bug B
 
+**Online controller amendment.** The shutdown-checkpoint requirement below
+still applies when the live writer can publish relation pages. The separate
+[online path](MATERIALIZATION.md#online-branch-preparation) requires a WAL-only
+writer. The sole relation publisher is a materializer paused exactly at the
+durable fork L. This establishes G3-i even with active primary transactions.
+Its restartpoint flush provides G3-ii and CREATE samples the same finite S.
+The writer-side shutdown and post-fork WAL checks remain in force for the
+serialized path.
+
+**Reusable online base amendment.** For a sibling, CREATE takes the existing
+finite `(L, S)` from the source branch's edge to the same parent. The source
+must be live at the supplied incarnation. The daemon checks the original
+parent incarnation and L under the same locks used to persist the new edge.
+It refuses an unbounded source and a retry with a different S. A later
+admission sequence could expose a rewrite at an unchanged page LSN.
+The sibling persists its own edge in the existing timeline event format.
+Parent WAL after L is replayed only up to the requested target. The source
+branch's local versions never participate in that replay.
+
+**Managed history amendment.** A V3 `TIMELINE_META_EVENT_SHARED_WAL`
+record on a finite edge stores the exclusive WAL end T in the LSN slot
+and the first required segment F in the sequence slot, with F ≤ L ≤ T.
+F is a WAL position and never advances the admission sequence. Replay
+checks the original incarnations and restores the WAL dependency before
+GC. Only raw WAL read-through uses T. Page and indexed ancestor lookups
+continue to use the original (L, S). Each child holds its own dependency.
+
 **Status:** **Design frozen for implementation (2026-09-25), revision 9.** Changes made during implementation are recorded as amendments in the phase PRs. Items that code review must confirm are listed in §10.
 - Rev 9 (final) addresses round 7 (4101392015/4101392022/4101392030/4101392035/4101392043/4101392050); adds §10 and the detailed P1 scope (§9.3).
 - Rev 2 addressed PR #297 Codex round 1 and PR #296 comment 4100769750.

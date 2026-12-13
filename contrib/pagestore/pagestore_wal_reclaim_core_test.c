@@ -946,6 +946,24 @@ test_no_floor_or_progress(void)
 	remove_tree(store);
 }
 
+static int
+wal_time_point_status(PsOpcode op)
+{
+	PsChannel	ch;
+	PsWalTimePoint p = {42, WAL_SEGMENT - 64, WAL_SEGMENT,
+							WAL_SEGMENT + 40, WAL_SEGMENT + 80, 100};
+
+	memset(&ch, 0, sizeof(ch));
+	ch.opcode = op;
+	ch.incarnation = 1;
+	ch.datalen = sizeof(p);
+	memcpy(ch.data, &p, sizeof(p));
+	ps_lifecycle_read_lock();
+	(void) ps_handle_meta(&ch);
+	ps_lifecycle_read_unlock();
+	return ch.status == PS_STATUS_OK ? (int) ch.result : -1;
+}
+
 static void
 test_explicit_wal_vacuum(void)
 {
@@ -955,8 +973,21 @@ test_explicit_wal_vacuum(void)
 	configure_core();
 	check(prepare_store(store, WAL_TOTAL, WAL_SEGMENT, 0, 1),
 		  "construct vacuum with a retained reader and durable index progress");
+	check(wal_time_point_status(PS_OP_WAL_TIME_ADD) == 1 &&
+		  wal_time_point_status(PS_OP_WAL_TIME_LOOKUP) == 1 &&
+		  wal_time_point_status(PS_OP_WAL_TIME_STATUS) == 1 &&
+		  wal_time_point_status(PS_OP_WAL_TIME_FLUSH) == 1,
+		  "persist a time point in the retained suffix before vacuum");
 	check(ps_core_wal_vacuum() >= 0 && segment_count(store, 0) == 2,
 		  "explicit vacuum removes only WAL preceding the reader pin");
+	check(wal_time_point_status(PS_OP_WAL_TIME_LOOKUP) == 0 &&
+		  wal_time_point_status(PS_OP_WAL_TIME_STATUS) == 0 &&
+		  wal_time_point_status(PS_OP_WAL_TIME_ADD) == 0,
+		  "a reclaimed snapshot switch invalidates even a surviving time point");
+	close_store();
+	check(ps_core_open(store) == 0 &&
+		  wal_time_point_status(PS_OP_WAL_TIME_LOOKUP) == 0,
+		  "reopening the store cannot resurrect the reclaimed prefix");
 	check(ps_core_wal_vacuum() >= 0 && segment_count(store, 0) == 2,
 		  "repeated explicit vacuum preserves the pinned prefix boundary");
 	check(drop_wal_pin(0, 100, 1), "release the vacuum reader pin");

@@ -595,8 +595,17 @@ jobs:
       - name: Run composed pagestore MVP golden scenario
         run: contrib/pagestore/mvp_golden_test.sh "$(pwd)/build"
 
-      - name: Run H1 branch controller prepared-receipt crash slice
-        run: meson test -C build pagestore_branch_prepare --print-errorlogs
+      - name: Run online branch with concurrent commits and controller recovery
+        run: contrib/pagestore/mvp_golden_test.sh "$(pwd)/build" --online
+
+      - name: Recover an online branch to a WAL record end with mixed writes
+        run: contrib/pagestore/mvp_golden_test.sh "$(pwd)/build" --at-lsn
+
+      - name: Recover by timestamp and LSN across rolling snapshot retirement
+        run: contrib/pagestore/mvp_golden_test.sh "$(pwd)/build" --history
+
+      - name: Test branch recovery and materializer supervision
+        run: meson test -C build pagestore_branch_prepare pagestore_materializer_supervisor --print-errorlogs
 
       - name: Run end-to-end branch boot test
         run: contrib/pagestore/branch_boot_test.sh "$(pwd)/build"

@@ -7,7 +7,9 @@ DATA = pagestore--1.0.sql pagestore--1.0--1.1.sql pagestore--1.1.sql \
 	pagestore--1.2--1.3.sql pagestore--1.3.sql \
 	pagestore--1.3--1.4.sql pagestore--1.4.sql \
 	pagestore--1.4--1.5.sql pagestore--1.5.sql \
-	pagestore--1.5--1.6.sql pagestore--1.6.sql
+	pagestore--1.5--1.6.sql pagestore--1.6.sql \
+	pagestore--1.6--1.7.sql pagestore--1.7--1.8.sql pagestore--1.8--1.9.sql pagestore--1.9--1.10.sql \
+	pagestore--1.10--1.11.sql pagestore--1.11--1.12.sql pagestore--1.12--1.13.sql
 OBJS = \
 	$(WIN32RES) \
 	backend_localsvc.o \

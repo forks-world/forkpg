@@ -202,6 +202,12 @@ typedef enum PsOpcode
 	PS_OP_ARCHIVE_PROGRESS_AUTHORIZED_SNAPSHOT, /* marker-checked current state */
 	PS_OP_ARCHIVE_PROGRESS_FREEZE, /* writer-frozen original bound and cap */
 	PS_OP_ARCHIVE_PROGRESS_ACTIVATE, /* activate only after segment flush proof */
+	PS_OP_WAL_TIME_LOOKUP,		/* optional, verified branch WAL prefix */
+	PS_OP_WAL_TIME_ADD,
+	PS_OP_WAL_TIME_TRACK,		/* register a verified online snapshot */
+	PS_OP_WAL_TIME_SOURCE,		/* active switch for the segment archiver */
+	PS_OP_WAL_TIME_FLUSH,		/* checkpoint the sparse index after a scan */
+	PS_OP_WAL_TIME_STATUS,		/* active prefix and checkpoint horizons */
 } PsOpcode;
 
 typedef enum PsTimelineState
@@ -373,6 +379,22 @@ typedef struct PsWalIndexEntry
 #define PS_BRANCH_REFUSE_UNPROVEN_RETRY (1u << 2)
 /* Exact magic, never a reused boolean is_redo value. */
 #define PS_BRANCH_R2_PROVEN UINT32_C(0x52325042)
+/* CHECK_BRANCH or CREATE_BRANCH with a live sibling edge. blocknum names
+ * the sibling and req_floor_lsn supplies its exact incarnation. */
+#define PS_BRANCH_REUSE_BASE UINT32_C(0x52425553)
+/* Seal an existing finite branch to an immutable parent WAL interval.
+ * req_lsn is the physical fork, req_floor_lsn the retained segment start,
+ * and data contains the exclusive uint64_t end. */
+#define PS_BRANCH_SHARE_WAL UINT32_C(0x5348574c)
+#define PS_FRONTEND_CAP_SHARED_WAL (UINT32_C(1) << 11)
+/* BEGIN_DELETE for an unused history snapshot only. req_seq fences the
+ * child, req_floor_lsn the parent, req_lsn the sealed page and WAL cut. */
+#define PS_RETIRE_HISTORY UINT32_C(0x48524554)
+#define PS_FRONTEND_CAP_RETIRE_HISTORY (UINT32_C(1) << 12)
+#define PS_FRONTEND_CAP_WAL_TIME_INDEX (UINT32_C(1) << 13)
+#define PS_FRONTEND_CAP_WAL_TIME_ARCHIVE (UINT32_C(1) << 14)
+#define PS_FRONTEND_CAP_WAL_TIME_STATUS (UINT32_C(1) << 15)
+#define PS_FRONTEND_CAP_REUSE_BASE (UINT32_C(1) << 10)
 #define PS_FRONTEND_CAP_BRANCH_SEQ (UINT32_C(1) << 1)
 #define PS_FRONTEND_CAP_ATOMIC_PINS (UINT32_C(1) << 2)
 #define PS_FRONTEND_CAP_FSM_RESET (UINT32_C(1) << 3)
@@ -381,6 +403,30 @@ typedef struct PsWalIndexEntry
 #define PS_FRONTEND_CAP_BRANCH_REDO_READ (UINT32_C(1) << 6)
 #define PS_FRONTEND_CAP_ARCHIVE_PROGRESS_SNAPSHOT (UINT32_C(1) << 7)
 #define PS_FRONTEND_CAP_ARCHIVE_PROGRESS_COORDINATION (UINT32_C(1) << 8)
+
+/*
+ * Optional branch WAL index. Both operations name a live timeline and
+ * incarnation in the channel. ADD is sent by the trusted PostgreSQL WAL
+ * decoder after verifying the entire prefix from the snapshot switch.
+ * LOOKUP sets end_lsn and max_time to inclusive upper bounds (INT64_MAX
+ * for an exact LSN scan). result = 1 returns a matching point in data.
+ * TRACK and FLUSH use only system_id, switch_lsn and fork_lsn. SOURCE
+ * supplies system_id and the completed segment end and returns the
+ * tracked switch and fork if there is work. All three are optional under
+ * WAL_TIME_ARCHIVE. STATUS takes system_id and returns the raw shipped end in
+ * req_lsn and the saved end in req_seq (zero if unsaved). If result is 1,
+ * data names the retained base and its indexed end, initially the fork.
+ * Times are signed microseconds since the PostgreSQL epoch.
+ */
+typedef struct PsWalTimePoint
+{
+	uint64_t	system_id;
+	uint64_t	switch_lsn;
+	uint64_t	fork_lsn;
+	uint64_t	start_lsn;
+	uint64_t	end_lsn;
+	int64_t		max_time;		/* running maximum, INT64_MIN before first xact */
+} PsWalTimePoint;
 
 /* Fixed payloads for the optional archive-progress mutation operations. */
 typedef struct PsArchiveProgressStartRequest

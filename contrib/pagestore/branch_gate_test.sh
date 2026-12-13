@@ -110,6 +110,9 @@ reject "SET pagestore.allow_unsafe_branch_cut=on; SELECT * FROM pagestore_branch
 reject "SET ROLE g3_unprivileged; SET pagestore.allow_unsafe_branch_cut=on;" \
     "42501: permission denied to set parameter"
 reject "ALTER SYSTEM SET pagestore.allow_unsafe_branch_cut=on;" "cannot be changed"
+online="SELECT * FROM pagestore_prepare_branch_online('$TARGET', 87, 0, '0/1', '0/2', '0/1000000', 1);"
+reject "$online" "55000: pagestore materializer monitoring requires recovery mode"
+reject "SET ROLE g3_unprivileged; $online" "42501: permission denied for function pagestore_prepare_branch_online"
 [ "$(cat "$TARGET/pagestore_branch.bootstrap")" = unchanged-readiness ] || fail "gate modified readiness"
 [ "$(find "$TARGET" -type f | wc -l | tr -d ' ')" = 1 ] || fail "gate created artifacts"
 echo "pagestore G3 branch entry gates: PASS"

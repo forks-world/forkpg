@@ -1365,11 +1365,15 @@ pagestore_localsvc_require_branch_seq(void)
 void
 pagestore_localsvc_check_branch(uint32 new_tl, uint32 parent_tl,
 								uint64 branch_lsn, uint64 target_incarnation,
-								uint64 parent_incarnation)
+								uint64 parent_incarnation,
+								uint32 source, uint64 source_incarnation)
 {
 	PsChannel  *ch = ls_chan();
 
 	ch->opcode = PS_OP_CHECK_BRANCH;
+	ch->is_redo = source ? PS_BRANCH_REUSE_BASE : 0;
+	ch->blocknum = source;
+	ch->req_floor_lsn = source_incarnation;
 	ch->timeline = new_tl;
 	ch->parent_timeline = parent_tl;
 	ch->req_lsn = branch_lsn;
@@ -1781,7 +1785,8 @@ pagestore_localsvc_retention_get(uint32 index, PsRetentionPin *pin,
 static bool
 pagestore_localsvc_create_branch_impl(uint32 new_tl, uint32 parent_tl,
 									  uint64 branch_lsn, uint64 target_incarnation,
-									  uint64 parent_incarnation, bool proven)
+									  uint64 parent_incarnation, bool proven,
+									  uint32 source, uint64 source_incarnation)
 {
 	PsChannel  *ch = ls_chan();
 
@@ -1791,6 +1796,13 @@ pagestore_localsvc_create_branch_impl(uint32 new_tl, uint32 parent_tl,
 	if (proven)
 		pagestore_localsvc_require_branch_seq();
 	ch->is_redo = proven ? PS_BRANCH_R2_PROVEN : 0;
+	if (source != 0)
+	{
+		pagestore_localsvc_require_reusable_base();
+		ch->is_redo = PS_BRANCH_REUSE_BASE;
+		ch->blocknum = source;
+		ch->req_floor_lsn = source_incarnation;
+	}
 	ch->opcode = PS_OP_CREATE_BRANCH;
 	ch->timeline = new_tl;
 	ch->parent_timeline = parent_tl;
@@ -1811,7 +1823,7 @@ pagestore_localsvc_create_branch(uint32 new_tl, uint32 parent_tl,
 								 uint64 parent_incarnation)
 {
 	return pagestore_localsvc_create_branch_impl(new_tl, parent_tl, branch_lsn,
-												 target_incarnation, parent_incarnation, false);
+												 target_incarnation, parent_incarnation, false, 0, 0);
 }
 
 bool
@@ -1820,7 +1832,52 @@ pagestore_localsvc_create_branch_proven(uint32 new_tl, uint32 parent_tl,
 										uint64 parent_incarnation)
 {
 	return pagestore_localsvc_create_branch_impl(new_tl, parent_tl, branch_lsn,
-												 target_incarnation, parent_incarnation, true);
+												 target_incarnation, parent_incarnation, true, 0, 0);
+}
+
+void
+pagestore_localsvc_require_reusable_base(void)
+{
+	pagestore_localsvc_require_branch_seq();
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_REUSE_BASE))
+		ereport(ERROR, (errmsg("pagestore daemon does not support reusable branch bases")));
+}
+
+void
+pagestore_localsvc_share_wal(uint32 child, uint32 parent, uint64 fork,
+							 uint64 incarnation, uint64 parent_incarnation,
+							 uint64 floor, uint64 end)
+{
+	PsChannel  *ch = ls_chan();
+
+	if (localsvc_read_lsn != 0)
+		ls_reject_pinned_write("branch WAL sharing");
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_SHARED_WAL))
+		ereport(ERROR, (errmsg("pagestore daemon does not support shared branch WAL")));
+	ch->opcode = PS_OP_CREATE_BRANCH;
+	ch->is_redo = PS_BRANCH_SHARE_WAL;
+	ch->timeline = child;
+	ch->parent_timeline = parent;
+	ch->req_lsn = fork;
+	ch->req_floor_lsn = floor;
+	ch->incarnation = incarnation;
+	ch->req_seq = parent_incarnation;
+	ch->datalen = sizeof(end);
+	memcpy(ch->data, &end, sizeof(end));
+	ls_exec(ch);
+	if (ch->result != PS_BRANCH_RESULT_FINITE)
+		ereport(ERROR, (errmsg("pagestore refused the shared WAL interval")));
+}
+
+void
+pagestore_localsvc_reuse_base(uint32 child, uint32 parent, uint64 fork,
+							   uint64 incarnation, uint64 parent_incarnation,
+							   uint32 source, uint64 source_incarnation)
+{
+	if (source == 0 || source_incarnation == 0)
+		elog(ERROR, "invalid source for reusable branch base");
+	(void) pagestore_localsvc_create_branch_impl(child, parent, fork, incarnation,
+												parent_incarnation, true, source, source_incarnation);
 }
 
 /*
@@ -1831,13 +1888,23 @@ pagestore_localsvc_create_branch_proven(uint32 new_tl, uint32 parent_tl,
 void
 pagestore_localsvc_wal_append(uint64 start_lsn, const void *data, uint32 len)
 {
-	uint64		incarnation = ls_expected_incarnation((uint32) localsvc_timeline);
+	pagestore_localsvc_wal_append_for(localsvc_timeline,
+									  ls_expected_incarnation(localsvc_timeline),
+									  start_lsn, data, len);
+}
+
+void
+pagestore_localsvc_wal_append_for(uint32 timeline, uint64 incarnation,
+								  uint64 start_lsn, const void *data, uint32 len)
+{
 	PsChannel  *ch = ls_chan();
 
 	if (localsvc_read_lsn != 0)
 		ls_reject_pinned_write("WAL append");
+	if (len > PS_IO_UNIT)
+		elog(ERROR, "oversized pagestore WAL append");
 
-	ch->timeline = (uint32) localsvc_timeline;
+	ch->timeline = timeline;
 	ch->opcode = PS_OP_WAL_APPEND;
 	ch->incarnation = incarnation;
 	ch->req_lsn = start_lsn;
@@ -1856,10 +1923,17 @@ pagestore_localsvc_wal_end(void)
 uint64
 pagestore_localsvc_wal_end_timeout(int timeout_ms)
 {
-	uint64		incarnation = ls_expected_incarnation((uint32) localsvc_timeline);
+	return pagestore_localsvc_wal_end_for(localsvc_timeline,
+										   ls_expected_incarnation(localsvc_timeline),
+										   timeout_ms);
+}
+
+uint64
+pagestore_localsvc_wal_end_for(uint32 timeline, uint64 incarnation, int timeout_ms)
+{
 	PsChannel  *ch = ls_chan();
 
-	ch->timeline = (uint32) localsvc_timeline;
+	ch->timeline = timeline;
 	ch->opcode = PS_OP_WAL_SIZE;
 	ch->incarnation = incarnation;
 	ls_exec_timeout(ch, timeout_ms);
@@ -2169,6 +2243,80 @@ pagestore_localsvc_walidx_commit(uint64 start_lsn, uint64 end_lsn)
 	ls_exec(ch);
 }
 
+/* One owner snapshot. A zero fork means there is no retained active base.
+ * A false return identifies an older owner without progress reporting. */
+bool
+pagestore_localsvc_wal_time_status(PsWalTimePoint *point, uint64 *shipped, uint64 *saved)
+{
+	PsChannel  *ch = ls_chan();
+	uint64		system_id = point->system_id;
+
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_WAL_TIME_STATUS))
+		return false;
+	ch->opcode = PS_OP_WAL_TIME_STATUS;
+	ch->timeline = (uint32) localsvc_timeline;
+	ch->incarnation = ls_expected_incarnation(ch->timeline);
+	ch->datalen = sizeof(*point);
+	memcpy(ch->data, point, sizeof(*point));
+	ls_exec(ch);
+	*shipped = ch->req_lsn;
+	*saved = ch->req_seq;
+	if (ch->result == 0)
+	{
+		memset(point, 0, sizeof(*point));
+		return true;
+	}
+	if (ch->result != 1 || ch->datalen != sizeof(*point))
+		elog(ERROR, "invalid WAL time index status response");
+	memcpy(point, ch->data, sizeof(*point));
+	if (point->system_id != system_id || !point->switch_lsn ||
+		point->switch_lsn >= point->fork_lsn || point->fork_lsn > point->end_lsn ||
+		point->end_lsn > *shipped ||
+		(*saved && (*saved < point->fork_lsn || *saved > point->end_lsn)))
+		elog(ERROR, "invalid WAL time index horizons");
+	return true;
+}
+
+/* An older owner or an unavailable cache just costs a sequential scan. */
+bool
+pagestore_localsvc_wal_time_point(PsWalTimePoint *point, PsOpcode op)
+{
+	PsChannel  *ch = ls_chan();
+	PsWalTimePoint reply;
+	uint32		cap = op == PS_OP_WAL_TIME_LOOKUP || op == PS_OP_WAL_TIME_ADD ?
+		PS_FRONTEND_CAP_WAL_TIME_INDEX : PS_FRONTEND_CAP_WAL_TIME_ARCHIVE;
+
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & cap))
+		return false;
+	ch->opcode = op;
+	ch->timeline = (uint32) localsvc_timeline;
+	ch->incarnation = ls_expected_incarnation(ch->timeline);
+	ch->datalen = sizeof(*point);
+	memcpy(ch->data, point, sizeof(*point));
+	if (ls_exec_wait(ch, 0) != PS_STATUS_OK || ch->result != 1)
+		return false;
+	if (op != PS_OP_WAL_TIME_LOOKUP && op != PS_OP_WAL_TIME_SOURCE)
+		return true;
+	if (ch->datalen != sizeof(reply))
+		return false;
+	memcpy(&reply, ch->data, sizeof(reply));
+	if (op == PS_OP_WAL_TIME_SOURCE)
+	{
+		if (reply.system_id != point->system_id || !reply.switch_lsn ||
+			reply.switch_lsn >= reply.fork_lsn || reply.fork_lsn >= point->end_lsn)
+			return false;
+		*point = reply;
+		return true;
+	}
+	if (reply.system_id != point->system_id || reply.switch_lsn != point->switch_lsn ||
+		reply.fork_lsn != point->fork_lsn || reply.start_lsn < point->fork_lsn ||
+		reply.end_lsn <= reply.start_lsn || reply.end_lsn > point->end_lsn ||
+		reply.max_time > point->max_time)
+		return false;
+	*point = reply;
+	return true;
+}
+
 static bool
 pagestore_localsvc_archive_progress_call(uint32 timeline, uint64 incarnation,
 										 PsOpcode opcode, uint32 capability,
@@ -2432,6 +2580,7 @@ pagestore_localsvc_begin_delete_reason(uint32 timeline,
 	uint8		status;
 
 	ch->opcode = PS_OP_BEGIN_DELETE;
+	ch->is_redo = 0;
 	ch->timeline = timeline;
 	ch->req_seq = expected_incarnation;
 	ch->result = PS_DELETE_REFUSE_UNAVAILABLE;
@@ -2439,6 +2588,31 @@ pagestore_localsvc_begin_delete_reason(uint32 timeline,
 	if (reason != NULL)
 		*reason = status == PS_STATUS_OK ? 0 : ch->result;
 	return status;
+}
+
+bool
+pagestore_localsvc_retire_history(uint32 timeline, uint64 incarnation,
+								 uint64 parent_incarnation, uint64 fork)
+{
+	PsChannel  *ch = ls_chan();
+
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_RETIRE_HISTORY))
+		ereport(ERROR, (errmsg("pagestore daemon does not support history retirement")));
+	ch->opcode = PS_OP_BEGIN_DELETE;
+	ch->is_redo = PS_RETIRE_HISTORY;
+	ch->timeline = timeline;
+	ch->parent_timeline = pagestore_localsvc_timeline();
+	ch->req_floor_lsn = parent_incarnation;
+	ch->req_seq = incarnation;
+	ch->req_lsn = fork;
+	ch->result = PS_DELETE_REFUSE_UNAVAILABLE;
+	if (ls_exec_wait(ch, 0) == PS_STATUS_OK)
+		return true;
+	if (ch->result == PS_DELETE_REFUSE_OWNER || ch->result == PS_DELETE_REFUSE_DESCENDANT)
+		return false;
+	ereport(ERROR, (errmsg("pagestore refused history retirement for timeline %u (reason %u)",
+						   timeline, ch->result)));
+	return false;
 }
 
 bool
