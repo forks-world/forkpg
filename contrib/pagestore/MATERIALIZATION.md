@@ -696,8 +696,12 @@ The controller journals retirement, waits for `deleted` at the exact
 incarnation and removes only recognized bootstrap and SLRU artifacts. It
 renames the receipt to `pagestore_branch.retired.json` in the same slot.
 Leave this file in place. It supplies the preceding incarnation for the
-next capture. After an interrupted retirement rerun `--prune` with the same
-configuration. Avoid manual deletion or replacement of managed slots.
+next capture. After an interrupted retirement rerun `--prune` or resume
+`--watch`. The controller checks the exact incarnation before resolving the
+intent. A still-live snapshot is reconsidered under the current policy and
+becomes selectable again if retained. An in-progress deletion finishes even
+if the window has widened. With retention disabled, the next capture still
+resolves outstanding intents. Avoid manual deletion or replacement of slots.
 
 ## Local serialized branch prepare
 
