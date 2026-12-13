@@ -372,6 +372,32 @@ class BranchPrepareTests(unittest.TestCase):
             self.assertEqual(history.prune(), [10])
         self.assertEqual(next(history.bases()).new_incarnation, 2)
 
+    def test_interrupted_live_retirement_reconsidered_after_policy_change(self):
+        history, (first, _, _), child = self.retention_fixture()
+        for seconds in (180, 120, None):
+            with self.subTest(retention_seconds=seconds):
+                first.journal_update(intent="retire_history")
+                policy = MODULE.replace(history, retention_seconds=seconds)
+                with self.assertRaisesRegex(MODULE.BranchPrepareError, "no live history snapshot"):
+                    policy.choose(child, "0/35")
+                with mock.patch.object(MODULE.time, "time", return_value=220), \
+                        mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                          side_effect=["t", str(self.writer), "store", "live"]):
+                    self.assertEqual(policy.prune(), [])
+                self.assertIsNone(first.read_journal()["intent"])
+                self.assertEqual(policy.choose(child, "0/35"), first.config)
+                self.assertFalse(first.config.retired_file.exists())
+
+    def test_interrupted_retirement_still_retires_eligible_live_snapshot(self):
+        history, (first, _, _), _ = self.retention_fixture()
+        first.journal_update(intent="retire_history")
+        with mock.patch.object(MODULE.time, "time", return_value=220), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["t", str(self.writer), "store", "live",
+                                               "live", "0/28", "live", "t", "deleted"]):
+            self.assertEqual(history.prune(), [10])
+        self.assertEqual(next(history.bases()).new_incarnation, 2)
+
     def test_history_refuses_unrelated_files_and_symlinks_before_retirement(self):
         history, (first, _, _), _ = self.retention_fixture()
         first.writer_extension_schema = '"store"'

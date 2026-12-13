@@ -2670,9 +2670,10 @@ class History:
             return True
 
     def prune_locked(self) -> list[int]:
-        if self.retention_seconds is None:
-            return []
-        cutoff = math.floor(time.time()) - self.retention_seconds
+        # An interrupted retirement still needs reconciliation when the
+        # operator widens or disables the policy before the next capture.
+        cutoff = (math.floor(time.time()) - self.retention_seconds
+                  if self.retention_seconds is not None else None)
         eligible = []
         retiring = []
         for config in self.bases():
@@ -2683,7 +2684,7 @@ class History:
             base.journal = receipt
             if receipt["intent"] == "retire_history":
                 retiring.append(base)
-            elif receipt["history_ready_at"] <= cutoff:
+            elif cutoff is not None and receipt["history_ready_at"] <= cutoff:
                 eligible.append((parse_lsn(receipt["fork_lsn"]), config.new_timeline, base))
         if not retiring and len(eligible) < 2:
             return []
@@ -2694,13 +2695,18 @@ class History:
         schema = writer.extension_schema(writer.writer_sql, "writer")
         retired = []
         for base in retiring:
-            # Resolve a lost reply even if the configured window widened.
-            # A LIVE timeline must qualify under the current policy again.
             base.writer_extension_schema = schema
-            if self.snapshot_state(base) == "live":
-                if base.journal["history_ready_at"] <= cutoff:
-                    eligible.append((parse_lsn(base.journal["fork_lsn"]), base.config.new_timeline, base))
-            elif self.retire(base):
+            with OwnerLock(base.config.prepared_lock_file, "history directory"):
+                if base.read_journal() != base.journal:
+                    raise BranchPrepareError("snapshot changed during retirement recovery")
+                if self.snapshot_state(base) == "live":
+                    # The prior request did not take effect. Reconsider even
+                    # the sole remaining anchor under the current policy.
+                    base.journal_update(intent=None)
+                    if cutoff is not None and base.journal["history_ready_at"] <= cutoff:
+                        eligible.append((parse_lsn(base.journal["fork_lsn"]), base.config.new_timeline, base))
+                    continue
+            if self.retire(base):
                 retired.append(base.config.new_timeline)
         if len(eligible) < 2:
             return retired

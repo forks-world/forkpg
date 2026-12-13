@@ -863,6 +863,24 @@ SQL
 			fail "history overwrote a reserved base"
 		fi
 		echo "ok   - history scheduler captured two independent snapshots"
+		# Model a crash after the durable retirement intent and before
+		# the delete request. The earlier LSN sibling below needs this slot.
+		first_receipt="$TMPROOT/history/snapshot-10/pagestore_branch.prepare.json"
+		python3 - "$BIN" "$first_receipt" <<'PY' || fail "could not stage retirement intent"
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import pagestore_artifact_schema as schema
+path = Path(sys.argv[2])
+receipt = schema.load("branch_journal", path)
+receipt["intent"] = "retire_history"
+path.write_text(json.dumps(schema.stamp("branch_journal", receipt)))
+PY
+		sed 's/"schema":1/"schema":1,"retention_seconds":86400/' "$history" >"$TMPROOT/widened.json"
+		assert_eq "$("$BRANCHPREP" --history "$TMPROOT/widened.json" --prune)" '{"retired": []}' \
+			"widened history window retains the live snapshot"
+		assert_eq "$(python3 -c 'import json,sys; print(json.load(sys.stdin)["intent"])' <"$first_receipt")" \
+			None "retained snapshot is selectable after interrupted retirement"
 	fi
 	"${WP[@]}" >/dev/null <<'SQL' || fail "second segment workload failed"
 SELECT pg_switch_wal();
