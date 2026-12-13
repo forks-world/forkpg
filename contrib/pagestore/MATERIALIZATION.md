@@ -430,6 +430,17 @@ the original cut, resolve that journal before continuing. By default, when full,
 watcher reports exhaustion and exits successfully. A one-shot capture
 fails. Add fresh IDs to the configuration and restart to extend the pool.
 
+On busy writers, set the optional `wal_interval_bytes` to capture a newer
+replay base before the timer expires. For example, adding
+`"wal_interval_bytes": 268435456` requests a new snapshot when the flushed
+WAL position has advanced 256 MiB from the newest physical fork. The
+watcher polls the writer once per second while a slot is available. The
+first trigger wins. WAL segment padding counts towards this distance.
+Size the pool for peak capture frequency with the chosen retention window.
+This is a scheduling threshold. Replay still starts from checkpoint redo,
+and delays, concurrent writes or a full pool can increase the actual span.
+Previously bound requests keep their original snapshot.
+
 In another shell, select a flushed record end on the same writer. Use a
 fresh child timeline and a prepared directory outside the pool.
 
