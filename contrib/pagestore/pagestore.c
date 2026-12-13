@@ -105,6 +105,7 @@
 #include "utils/xid8.h"
 #include "utils/relmapper.h"
 #include "utils/snapmgr.h"
+#include "utils/timestamp.h"
 #include "utils/wait_classes.h"
 #include "utils/wait_event.h"
 #include "walredo_client.h"
@@ -206,6 +207,7 @@ static bool pagestore_advance_read_lsn = false;
 static bool pagestore_auto_reader_artifacts = false;
 static int	pagestore_reader_artifact_interval = 5;
 static bool pagestore_auto_wal_index = false;
+static bool pagestore_wal_time_index = true;
 static bool pagestore_materializer = false;
 static char *pagestore_retention_owner_id_str = NULL;
 static char *pagestore_retention_owner_generation_str = NULL;
@@ -14837,7 +14839,7 @@ pagestore_prepare_branch_impl(const char *target_dir, int32 new_tl,
 				(errmsg("target LSN precedes the base cutoff")));
 
 	pagestore_localsvc_check_branch((uint32) new_tl, (uint32) parent_tl,
-									(uint64) target, incarnation, parent_incarnation);
+									(uint64) target, incarnation, parent_incarnation, 0, 0);
 
 	/*
 	 * Normalize the commit-ts horizons BEFORE the idempotency check and
@@ -15220,12 +15222,27 @@ pagestore_check_online_cut(XLogRecPtr fork_lsn)
 
 /* Online preparation reads only completed parent archive segments.
  * WAL_READ counts covered bytes, so a short page cannot prove a prefix. */
+typedef struct OnlineWalScan
+{
+	XLogRecPtr	archive_end;	/* time scans only */
+	uint64		page_reads;
+} OnlineWalScan;
+
 static int
 pagestore_online_wal_page_read(XLogReaderState *state, XLogRecPtr page,
 							   int reqLen, XLogRecPtr target, char *buf)
 {
-	int			n = pagestore_localsvc_wal_read(pagestore_localsvc_timeline(),
-											 page, XLOG_BLCKSZ, buf);
+	OnlineWalScan *scan = state->private_data;
+	int			n;
+
+	/* A time scan can stop mid-record at the end of the last complete
+	 * archive segment. A short page inside that bound is a coverage gap. */
+	if (scan->archive_end && page >= scan->archive_end)
+		return -1;
+	scan->page_reads++;
+	n = pagestore_localsvc_wal_read(pagestore_localsvc_timeline(), page, XLOG_BLCKSZ, buf);
+	if (scan->archive_end && n != XLOG_BLCKSZ)
+		ereport(ERROR, (errmsg("missing archived WAL page during timestamp resolution")));
 
 	return n == XLOG_BLCKSZ ? n : -1;
 }
@@ -15234,23 +15251,31 @@ pagestore_online_wal_page_read(XLogReaderState *state, XLogRecPtr page,
  * recovery_target_lsn compares record START positions. A checkpoint end
  * would stop at the very next record and miss concurrent commits. Require
  * an intact chain through the switch at the physical fork and, for staged
- * recovery, up to the exact requested record end.
+ * recovery, up to the exact requested record end. In time mode target
+ * bounds the archive scan and the result is the preceding record END.
  */
 static XLogRecPtr
-pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
-								 XLogRecPtr target)
+pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
+						  XLogRecPtr target, const TimestampTz *stop_time)
 {
 	XLogReaderState *reader;
 	XLogRecPtr	result = InvalidXLogRecPtr;
 	char	   *errm = NULL;
+	OnlineWalScan scan = {stop_time ? target : InvalidXLogRecPtr, 0};
 
 	reader = XLogReaderAllocate(wal_segment_size, NULL,
-								XL_ROUTINE(.page_read = &pagestore_online_wal_page_read), NULL);
+								XL_ROUTINE(.page_read = &pagestore_online_wal_page_read),
+								&scan);
 	if (!reader)
 		ereport(ERROR, (errmsg("could not allocate online branch WAL reader")));
 	PG_TRY();
 	{
 		bool		saw_switch = false;
+		XLogRecPtr	previous_end = InvalidXLogRecPtr;
+		bool		use_index = pagestore_wal_time_index && target > fork_lsn;
+		PsWalTimePoint point = {0};
+		XLogRecPtr	published = fork_lsn;
+		bool		resuming = false;
 
 		reader->system_identifier = GetSystemIdentifier();
 		XLogBeginRead(reader, checkpoint);
@@ -15260,35 +15285,154 @@ pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 			uint8		info = XLogRecGetInfo(reader) & ~XLR_INFO_MASK;
 
 			CHECK_FOR_INTERRUPTS();
+			if (resuming)
+			{
+				if (reader->ReadRecPtr != point.start_lsn ||
+					reader->EndRecPtr != point.end_lsn)
+					ereport(ERROR, (errmsg("branch WAL time index record boundary mismatch")));
+				resuming = false;
+			}
 			if (reader->EndRecPtr < fork_lsn)
 				continue;
 			if (!saw_switch)
 			{
 				if (reader->EndRecPtr != fork_lsn || rmid != RM_XLOG_ID ||
 					info != XLOG_SWITCH)
-					break;
+					ereport(ERROR, (errmsg("online branch WAL lacks a verified switch at the fork")));
 				saw_switch = true;
+				if (use_index)
+				{
+					/* Always verify the switch and re-read the anchor record.
+					 * A hit covers only a previously checked immutable prefix. */
+					point.system_id = reader->system_identifier;
+					point.switch_lsn = reader->ReadRecPtr;
+					point.fork_lsn = fork_lsn;
+					point.end_lsn = target;
+					point.max_time = stop_time ? *stop_time : PG_INT64_MAX;
+					if (pagestore_localsvc_wal_time_point(&point, false))
+					{
+						elog(DEBUG1, "pagestore WAL time index resume at %X/%X",
+							 LSN_FORMAT_ARGS(point.start_lsn));
+						published = point.end_lsn;
+						resuming = true;
+						XLogBeginRead(reader, point.start_lsn);
+						continue;
+					}
+					point.end_lsn = fork_lsn;
+					point.max_time = PG_INT64_MIN;
+				}
 			}
 			else if (rmid == RM_DBASE_ID || rmid == RM_TBLSPC_ID ||
 					 (rmid == RM_XLOG_ID && (info == XLOG_PARAMETER_CHANGE ||
 												info == XLOG_END_OF_RECOVERY)) ||
 					 (rmid == RM_XACT_ID && (info & XLOG_XACT_OPMASK) == XLOG_XACT_PREPARE))
 				ereport(ERROR, (errmsg("unsupported database, tablespace, timeline, parameter or prepared transaction change in branch WAL")));
-			if (reader->EndRecPtr < target)
-				continue;
-			if (reader->EndRecPtr == target)
-				result = reader->ReadRecPtr;
-			break;
+			if (reader->EndRecPtr > target)
+				break;
+			if (stop_time || use_index)
+			{
+				uint8		op = info & XLOG_XACT_OPMASK;
+
+				/* Match inclusive recoveryStopsBefore(). WAL order matters:
+				 * concurrent transactions can record timestamps out of order.
+				 * Use local xact_time, never replication origin timestamps. */
+				if (rmid == RM_XACT_ID &&
+					(op == XLOG_XACT_COMMIT || op == XLOG_XACT_COMMIT_PREPARED ||
+					 op == XLOG_XACT_ABORT || op == XLOG_XACT_ABORT_PREPARED))
+				{
+					TimestampTz xtime;
+
+					if (XLogRecGetDataLen(reader) < sizeof(xtime))
+						ereport(ERROR, (errmsg("short transaction record in online branch WAL")));
+					if (op == XLOG_XACT_COMMIT || op == XLOG_XACT_COMMIT_PREPARED)
+						xtime = ((xl_xact_commit *) XLogRecGetData(reader))->xact_time;
+					else
+						xtime = ((xl_xact_abort *) XLogRecGetData(reader))->xact_time;
+					if (stop_time && xtime > *stop_time)
+					{
+						result = previous_end;
+						break;
+					}
+					point.max_time = Max(point.max_time, xtime);
+				}
+			}
+			previous_end = reader->EndRecPtr;
+			if (use_index)
+			{
+				point.start_lsn = reader->ReadRecPtr;
+				point.end_lsn = previous_end;
+				if (previous_end - published >= 1024 * 1024)
+				{
+					(void) pagestore_localsvc_wal_time_point(&point, true);
+					published = previous_end;
+				}
+			}
+			if (previous_end == target)
+			{
+				if (!stop_time)
+					result = reader->ReadRecPtr;
+				break;
+			}
 		}
+		if (resuming)
+			ereport(ERROR, (errmsg("could not read branch WAL time index record")));
+		if (stop_time && (!saw_switch || errm))
+			ereport(ERROR, (errmsg("could not verify archived WAL for branch timestamp"),
+							errdetail_internal("%s", errm ? errm : "Missing snapshot switch.")));
+		if (use_index && point.end_lsn > published && !errm)
+			(void) pagestore_localsvc_wal_time_point(&point, true);
+		elog(DEBUG1, "pagestore branch WAL page reads: " UINT64_FORMAT, scan.page_reads);
 	}
 	PG_FINALLY();
 	{
 		XLogReaderFree(reader);
 	}
 	PG_END_TRY();
-	if (XLogRecPtrIsInvalid(result))
+	if (!stop_time && XLogRecPtrIsInvalid(result))
 		ereport(ERROR, (errmsg("online branch WAL lacks a verified switch or exact target record end")));
 	return result;
+}
+
+static XLogRecPtr
+pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
+								 XLogRecPtr target)
+{
+	return pagestore_scan_online_wal(checkpoint, fork_lsn, target, NULL);
+}
+
+/* A missing later transaction is not proof of an exact cut. The controller
+ * can archive a fresh commit and retry, including on an idle writer. */
+PG_FUNCTION_INFO_V1(pagestore_branch_lsn_at_time);
+Datum
+pagestore_branch_lsn_at_time(PG_FUNCTION_ARGS)
+{
+	XLogRecPtr	recovery = PG_GETARG_LSN(0);
+	XLogRecPtr	fork_lsn = PG_GETARG_LSN(1);
+	TimestampTz target = PG_GETARG_TIMESTAMPTZ(2);
+	XLogRecPtr	end;
+	XLogRecPtr	flushed;
+	XLogRecPtr	result;
+
+	if (!superuser())
+		ereport(ERROR, (errmsg("must be superuser to resolve a branch timestamp")));
+	pagestore_require_localsvc_monitoring();
+	if (RecoveryInProgress() || pagestore_localsvc_read_lsn() != 0 ||
+		pagestore_route_all || pagestore_route_user_tablespaces ||
+		max_prepared_xacts != 0 || !recovery || recovery >= fork_lsn ||
+		fork_lsn % wal_segment_size != 0)
+		ereport(ERROR, (errmsg("timestamp resolution requires a WAL-only writer and an online snapshot")));
+	if (TIMESTAMP_NOT_FINITE(target) || target > GetCurrentTimestamp())
+		ereport(ERROR, (errmsg("branch timestamp must be finite and cannot be in the future")));
+	end = pagestore_localsvc_wal_end();
+	flushed = GetFlushRecPtr(NULL);
+	end = Min(end, flushed);
+	if (end < fork_lsn)
+		ereport(ERROR, (errmsg("branch snapshot exceeds archived or flushed WAL")));
+	end -= end % wal_segment_size;
+	result = pagestore_scan_online_wal(recovery, fork_lsn, end, &target);
+	if (XLogRecPtrIsInvalid(result))
+		PG_RETURN_NULL();
+	PG_RETURN_LSN(result);
 }
 
 /* Keep the exact, CRC-checked snapshot horizons and relation maps. Only the
@@ -15351,7 +15495,8 @@ pagestore_copy_branch_base(const char *src, const char *dst,
 	if (check_only)
 	{
 		pagestore_localsvc_check_branch(child, header->parent_timeline,
-										header->fork_lsn, token, parent_inc);
+										header->fork_lsn, token, parent_inc,
+										header->new_timeline, source_inc);
 		return;
 	}
 
@@ -15455,7 +15600,7 @@ pagestore_stage_branch_wal_impl(FunctionCallInfo fcinfo, bool clone, bool share)
 	}
 	child_end = pagestore_localsvc_wal_end_for(child, inc, 0);
 	if (!expected || child_end == 0)
-		pagestore_localsvc_check_branch(child, parent, base, inc, parent_inc);
+		pagestore_localsvc_check_branch(child, parent, base, inc, parent_inc, 0, 0);
 	else if (child_end > target)
 		ereport(ERROR, (errmsg("child WAL already extends past the requested target")));
 
@@ -16342,6 +16487,11 @@ _PG_init(void)
 							   PGC_SUSET,
 							   0,
 							   NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("pagestore.wal_time_index",
+							 "Use verified WAL prefixes for online branch scans.",
+							 NULL, &pagestore_wal_time_index, true,
+							 PGC_SUSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("pagestore.redo_wal_from_store",
 							 "Read redo_page_asof's WAL records from the store's shipped WAL, not local files.",

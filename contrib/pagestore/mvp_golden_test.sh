@@ -321,7 +321,7 @@ assert_eq "$api_count" "9" "1.6 exposes the branch, retention and timeline lifec
 assert_eq "$("${WP[@]}" -c "SELECT extversion FROM pg_extension WHERE extname = 'pagestore';")" "1.6" \
 	"fresh extension install uses version 1.6"
 if [ "$ONLINE" = --online ]; then
-	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.11';
+	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.12';
 		CREATE TABLE online_stream(id int PRIMARY KEY, before_lsn pg_lsn);" >/dev/null ||
 		fail "could not upgrade to the online branch API"
 fi
@@ -816,6 +816,12 @@ UPDATE cut_data SET payload = 'aborted';
 ROLLBACK;
 CREATE INDEX cut_idx ON cut_data(payload) WHERE id < 1000;
 SQL
+	if [ -n "$HISTORY" ]; then
+		abort_time=$("${WP[@]}" -q -c "BEGIN; UPDATE cut_data SET payload='discard' WHERE id=1;
+			SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"');
+			ROLLBACK;") || fail "could not capture time before abort"
+		abort_end=$("${WP[@]}" -c "SELECT pg_current_wal_insert_lsn()")
+	fi
 	"${WP[@]}" <"$TMPROOT/session" >"$TMPROOT/across.log" &
 	session_pid=$!
 	exec 4>"$TMPROOT/session"
@@ -828,6 +834,13 @@ SQL
 	"${WP[@]}" -c "INSERT INTO cut_data VALUES (1001, repeat('toast',12000));" >/dev/null ||
 		fail "last pre-target commit failed"
 	target_lsn=$("${WP[@]}" -c 'SELECT pg_current_wal_flush_lsn()')
+	if [ -n "$HISTORY" ]; then
+		# Use the actual commit time to test inclusive equality. The
+		# controller reads WAL directly and does not consult pg_commit_ts.
+		target_time=$("${WP[@]}" -c "SELECT to_char(pg_xact_commit_timestamp(xmin) AT TIME ZONE 'UTC',
+			'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM cut_data WHERE id=1001")
+		[ -n "$target_time" ] || fail "missing exact commit timestamp"
+	fi
 	echo "COMMIT;" >&4
 	exec 4>&-
 	wait "$session_pid" || fail "commit after target failed"
@@ -856,6 +869,31 @@ if [ -n "$AT_LSN" ]; then
 fi
 "${WP[@]}" -c "CHECKPOINT;" >/dev/null || fail "could not checkpoint the parent"
 archive_current_wal || fail "post-fork parent WAL did not reach pagestore"
+if [ -n "$HISTORY" ]; then
+	read -r switch_record snapshot_lsn < <(
+		python3 -c 'import json,sys; j=json.load(sys.stdin); print(j["recovery_lsn"],j["fork_lsn"])' <"$TMPROOT/second.json")
+	resolve_time()
+	{
+		"${WP[@]}" -q -c "SET pagestore.wal_time_index = $1;
+			SET client_min_messages = debug1;
+			SELECT pagestore_ext.pagestore_branch_lsn_at_time(
+				'$switch_record', '$snapshot_lsn', '$2')"
+	}
+	abort_cut=$(resolve_time off "$abort_time") || fail "sequential abort scan"
+	assert_eq "$("${WP[@]}" -c "SELECT '$abort_cut'::pg_lsn < '$abort_end'::pg_lsn")" t \
+		"time scan stops before a later abort even when the next commit is further ahead"
+	commit_cut=$(resolve_time off "$target_time" 2>"$TMPROOT/sequential.log") || fail "sequential commit scan"
+	[ -n "$commit_cut" ] || fail "missing sequential commit cut"
+	assert_eq "$(resolve_time on "$abort_time")" "$abort_cut" "indexed abort cut matches sequential scan"
+	assert_eq "$(resolve_time on "$target_time")" "$commit_cut" "indexed inclusive commit matches sequential scan"
+	assert_eq "$(resolve_time on "$target_time" 2>"$TMPROOT/warm.log")" "$commit_cut" "repeat time lookup from a new backend"
+	grep -q 'WAL time index resume at' "$TMPROOT/warm.log" || fail "no shared WAL time index hit"
+	sequential_reads=$(awk '/pagestore branch WAL page reads/ {print $NF}' "$TMPROOT/sequential.log")
+	warm_reads=$(awk '/pagestore branch WAL page reads/ {print $NF}' "$TMPROOT/warm.log")
+	[ "$warm_reads" -lt "$sequential_reads" ] || fail "time index did not reduce WAL page reads"
+	echo "ok   - time lookup read $warm_reads WAL pages with the index and $sequential_reads sequentially"
+	assert_eq "$(resolve_time on "$abort_time")" "$abort_cut" "earlier time ignores later indexed commits"
+fi
 wait_materializer_note 2 after_fork || fail "post-fork parent page was not materialized"
 "$BIN/pg_ctl" -D "$MATERIALIZER" -m fast -w restart >/dev/null 2>&1 ||
 	fail "post-fork materializer restart failed"
@@ -1092,12 +1130,20 @@ import json, sys
 with open(sys.argv[1]) as f:
     print(json.dumps(dict(json.load(f), prepared_dir=sys.argv[2], new_timeline=int(sys.argv[3]))))
 PYCFG
-		if [ -n "$HISTORY" ]; then
+		if [ "$timeline" = 5 ] || [ "$timeline" = 6 ]; then
+			cmd=("$BRANCHPREP" --history "$history" --config "$config" --at-time "$target")
+			for bad in 1970-01-01T00:00:00Z 9999-12-31T23:59:59Z; do
+				if "$BRANCHPREP" --history "$history" --config "$config" --at-time "$bad" >"$config.bad" 2>&1; then
+					fail "accepted timestamp outside history bounds"
+				fi
+				[ ! -e "$PREPARED/pagestore_branch.prepare.json" ] || fail "invalid timestamp bound the child"
+			done
+		elif [ -n "$HISTORY" ]; then
 			cmd=("$BRANCHPREP" --history "$history" --config "$config" --at-lsn "$target")
 		else
 			cmd=("$BRANCHPREP" --from-base "$BRANCH_CONFIG" --config "$config" --at-lsn "$target")
 		fi
-		if [ "$timeline" = 2 ] || { [ -n "$HISTORY" ] && [ "$timeline" = 3 ]; }; then
+		if [ "$timeline" = 2 ] || [ "$timeline" = 5 ] || { [ -n "$HISTORY" ] && [ "$timeline" = 3 ]; }; then
 			local fault=branch_prepare.after_prepared_receipt
 			if [ "$timeline" = 3 ]; then
 				fault=branch_prepare.before_prepared_receipt
@@ -1120,6 +1166,12 @@ PYCFG
 			fi
 		fi
 		"${cmd[@]}" >"$config.out" || fail "could not reuse base on timeline $timeline"
+		if [ "$timeline" = 5 ] || [ "$timeline" = 6 ]; then
+			assert_eq "$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target_time"])' <"$config.out")" \
+				"$target" "receipt preserves the requested UTC timestamp"
+			target=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target_lsn"])' <"$config.out")
+			restore_options="--end-lsn $target"
+		fi
 		if [ -n "$HISTORY" ] && [ "$timeline" = 2 ]; then
 			assert_eq "$("$BRANCHPREP" --history "$rolling" --prune)" '{"retired": [10]}' \
 				"retire the expired base and preserve the window boundary"
@@ -1152,7 +1204,11 @@ PYCFG
 		assert_eq "$("${BP[@]}" -c "SELECT pagestore_ext.pagestore_shipped_wal_lsn()")" "$target" "sibling has an exact WAL boundary"
 		assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id=3")" 0 "sibling excludes source-local writes"
 		assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM bulk_cut")" 3 "sibling replays the common WAL prefix"
-		if [ "$timeline" != 3 ]; then
+		if [ "$timeline" = 5 ]; then
+			assert_eq "$("${BP[@]}" -c "SELECT length(payload) FROM cut_data WHERE id=1001")" 60000 "include commit at exact timestamp"
+			assert_eq "$("${BP[@]}" -c "SELECT payload FROM cut_data WHERE id=2")" updated "exclude transaction committing after timestamp"
+			assert_eq "$("${BP[@]}" -c "SELECT payload FROM cut_data WHERE id=1")" updated "exclude rollback and later update"
+		elif [ "$timeline" = 2 ] || [ "$timeline" = 4 ]; then
 			assert_eq "$("${BP[@]}" -c "SELECT to_regclass('cut_data') IS NULL")" t "earlier sibling excludes later DDL"
 		else
 			assert_eq "$("${BP[@]}" -c "SELECT payload FROM cut_data WHERE id=2")" late "later sibling includes the parent commit"
@@ -1165,8 +1221,11 @@ PYCFG
 	exercise_sibling 2 "$early_lsn"
 	exercise_sibling 3 "$late_lsn"
 	if [ -n "$HISTORY" ]; then
+		exercise_sibling 5 "$target_time"
 		exact=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["fork_lsn"])' <"$TMPROOT/second.json")
 		exercise_sibling 4 "$exact"
+		idle_time=$("${WP[@]}" -c "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
+		exercise_sibling 6 "$idle_time"
 	fi
 	cmp "$TMPROOT/staged.json" <("$BRANCHPREP" --config "$BRANCH_CONFIG" --at-lsn "$target_lsn") ||
 		fail "base receipt changed during sibling preparation"

@@ -1365,11 +1365,15 @@ pagestore_localsvc_require_branch_seq(void)
 void
 pagestore_localsvc_check_branch(uint32 new_tl, uint32 parent_tl,
 								uint64 branch_lsn, uint64 target_incarnation,
-								uint64 parent_incarnation)
+								uint64 parent_incarnation,
+								uint32 source, uint64 source_incarnation)
 {
 	PsChannel  *ch = ls_chan();
 
 	ch->opcode = PS_OP_CHECK_BRANCH;
+	ch->is_redo = source ? PS_BRANCH_REUSE_BASE : 0;
+	ch->blocknum = source;
+	ch->req_floor_lsn = source_incarnation;
 	ch->timeline = new_tl;
 	ch->parent_timeline = parent_tl;
 	ch->req_lsn = branch_lsn;
@@ -2237,6 +2241,36 @@ pagestore_localsvc_walidx_commit(uint64 start_lsn, uint64 end_lsn)
 	ch->req_seq = end_lsn;
 	ch->incarnation = incarnation;
 	ls_exec(ch);
+}
+
+/* An older owner or an unavailable cache just costs a sequential scan. */
+bool
+pagestore_localsvc_wal_time_point(PsWalTimePoint *point, bool publish)
+{
+	PsChannel  *ch = ls_chan();
+	PsWalTimePoint reply;
+
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_WAL_TIME_INDEX))
+		return false;
+	ch->opcode = publish ? PS_OP_WAL_TIME_ADD : PS_OP_WAL_TIME_LOOKUP;
+	ch->timeline = (uint32) localsvc_timeline;
+	ch->incarnation = ls_expected_incarnation(ch->timeline);
+	ch->datalen = sizeof(*point);
+	memcpy(ch->data, point, sizeof(*point));
+	if (ls_exec_wait(ch, 0) != PS_STATUS_OK || ch->result != 1)
+		return false;
+	if (publish)
+		return true;
+	if (ch->datalen != sizeof(reply))
+		return false;
+	memcpy(&reply, ch->data, sizeof(reply));
+	if (reply.system_id != point->system_id || reply.switch_lsn != point->switch_lsn ||
+		reply.fork_lsn != point->fork_lsn || reply.start_lsn < point->fork_lsn ||
+		reply.end_lsn <= reply.start_lsn || reply.end_lsn > point->end_lsn ||
+		reply.max_time > point->max_time)
+		return false;
+	*point = reply;
+	return true;
 }
 
 static bool
