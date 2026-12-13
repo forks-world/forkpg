@@ -523,6 +523,52 @@ test_segment_gc_does_not_starve_compaction(void)
 }
 
 static void
+test_segment_gc_batch_compaction_turns(void)
+{
+	char store[TEST_TEMP_PATH_MAX] = "pagestore-gc-batch-fairness-XXXXXX";
+	uint64_t before;
+	int wrote = 1;
+
+	configure_core(1);
+	compact_layers = 1;
+	check(test_mkdtemp(store, sizeof(store)) != NULL && ps_core_open(store) == 0,
+		  "open batch compaction fairness store");
+	for (uint32_t block = 0; block < 40; block++)
+		wrote &= write_relation(0, block, 1000 + block);
+	check(wrote && ps_storage->seg_size(0, 4) > 0,
+		  "create at least five closed segments with excess layers");
+	(void) ps_core_maintenance();
+	check(ps_storage->seg_size(0, 4) < 0, "one turn reclaims at least five segments");
+
+	/* Refill before every opportunity. Use the synchronous merge so
+	 * cleanup of retired inputs does not consume separate ticks. */
+	before = ps_test_compaction_count();
+	for (uint32_t turn = 0; turn < 4; turn++)
+	{
+		for (uint32_t i = 0; i < 8; i++)
+		{
+			uint32_t block = 40 + turn * 8 + i;
+
+			wrote &= write_relation(0, block, 1000 + block);
+		}
+		ps_test_force_legacy_compaction(0);
+		(void) ps_core_maintenance();
+	}
+	check(wrote && ps_test_compaction_count() == before + 4 &&
+		  ps_storage->seg_size(0, 6) > 0,
+		  "one GC batch gives refilled layers four compaction turns");
+	check(write_relation(0, 72, 1072), "keep compaction due on the fifth turn");
+	(void) ps_core_maintenance();
+	check(ps_storage->seg_size(0, 6) < 0,
+		  "segment GC resumes after four turns even with fresh layers");
+	run_maintenance(64);
+	check(read_relation_at(0, 1000) && read_relation_at(39, 1039) &&
+		  read_relation_at(72, 1072), "batch scheduling preserves old and new pages");
+	close_store();
+	remove_tree(store);
+}
+
+static void
 test_nonzero_floor_bounded_plan(int prune_needed)
 {
 	char store[TEST_TEMP_PATH_MAX] = "pagestore-bounded-floor-XXXXXX";
@@ -4867,6 +4913,7 @@ main(int argc, char **argv)
 	test_bounded_prune_crash("page_compaction.after_publish");
 	test_bounded_prune_crash("page_gc.after_mark_delete");
 	test_segment_gc_does_not_starve_compaction();
+	test_segment_gc_batch_compaction_turns();
 	test_bounded_compaction_maintenance();
 	test_bounded_isolated_compaction(0);
 	test_bounded_isolated_compaction(1);

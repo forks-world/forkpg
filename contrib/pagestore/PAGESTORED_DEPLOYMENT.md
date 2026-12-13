@@ -192,6 +192,23 @@ requested UTC time and resolved record end. Both preflight and creation
 must validate the original live snapshot and its finite admission sequence
 before relying on its preserved page versions after compaction.
 
+The optional `PS_FRONTEND_CAP_WAL_TIME_INDEX` lets the PostgreSQL decoder
+publish verified prefixes with `WAL_TIME_ADD` and request a resume point
+with `WAL_TIME_LOOKUP`. The POSIX daemon keeps this index in memory.
+The key includes the system identifier, parent timeline and incarnation,
+switch record start and physical fork. Each point covers a continuous
+prefix that passed the online branch record checks. Its time bound is the
+running maximum of local transaction end times in WAL order. Both time
+and LSN bounds are inclusive. The index grants no access to reclaimed WAL.
+
+A distributed owner advertising this capability must accept summaries
+only from a trusted decoder of its immutable WAL. Fence publication and
+lookup against the live parent incarnation, coverage and retained range.
+On ownership change the new owner can start cold. A proxy that cannot
+establish these guarantees leaves the capability off and forwards WAL
+reads for sequential verification. The local POSIX path is the only
+implementation currently advertising the capability.
+
 For a distributed vendor, the snapshot time must bound the cut on the
 writer's clock. Archive upload timestamps or a proxy's local clock cannot
 establish that bound. Read a continuous, durable prefix of the same parent
