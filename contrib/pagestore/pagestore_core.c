@@ -6931,6 +6931,20 @@ static int		wal_start_valid[MAX_TIMELINES];
 static uint64_t wal_covered[MAX_TIMELINES];
 static uint64_t wal_covered_off[MAX_TIMELINES];
 static int		wal_covered_valid[MAX_TIMELINES];
+
+/* One active snapshot per timeline. Protected by the timeline WAL lock.
+ * Points are immutable summaries of complete, append-only WAL prefixes. */
+#define WAL_TIME_CAPACITY 512
+typedef struct WalTimeIndex
+{
+	uint64_t	incarnation;
+	uint64_t	spacing;
+	unsigned	count;
+	PsWalTimePoint points[WAL_TIME_CAPACITY];
+} WalTimeIndex;
+
+static WalTimeIndex *wal_time_indexes[MAX_TIMELINES];
+
 /* Flat-log offsets are replaced independently per timeline.  Readers retain
  * that timeline's matching offset map until their physical reads complete. */
 static pthread_rwlock_t wal_log_locks[MAX_TIMELINES];
@@ -18854,6 +18868,8 @@ walidx_purge_timeline(uint32_t tl)
 static void
 wal_runtime_purge(uint32_t tl)
 {
+	free(wal_time_indexes[tl]);
+	wal_time_indexes[tl] = NULL;
 	if (wal_segment_store_opened[tl])
 	{
 		ps_wal_store_close(&wal_segment_stores[tl]);
@@ -29419,6 +29435,116 @@ timeline_share_wal(PsChannel *ch)
 	return 0;
 }
 
+/*
+ * The compute decodes records and checks branch restrictions. The owner
+ * fences their identity, retention and byte coverage. A cache miss or
+ * eviction never changes a WAL horizon or grants a retention pin.
+ */
+static int
+wal_time_request(PsChannel *ch)
+{
+	uint32_t	tl = ch->timeline;
+	int			publish = ch->opcode == PS_OP_WAL_TIME_ADD;
+	pthread_rwlock_t *lock = wal_log_lock_for(tl);
+	PsWalTimePoint p;
+	WalTimeIndex *idx;
+	int			rc = 0;
+
+	ch->result = 0;
+	if (!lock || ps_storage != &PsStoragePosix || ch->datalen != sizeof(p) ||
+		!ch->incarnation || !branch_parent_token_ok(tl, ch->incarnation))
+		return -1;
+	memcpy(&p, ch->data, sizeof(p));
+	if (!p.system_id || !p.switch_lsn || p.switch_lsn >= p.fork_lsn ||
+		p.end_lsn <= p.fork_lsn ||
+		(publish && (p.start_lsn < p.fork_lsn || p.start_lsn >= p.end_lsn)))
+		return -1;
+
+	if (publish)
+		pthread_rwlock_wrlock(lock);
+	else
+		pthread_rwlock_rdlock(lock);
+	idx = wal_time_indexes[tl];
+	if (!wal_reclaim_frontier_ancestry_allows(tl, p.switch_lsn) ||
+		wal_log_start(tl) > p.switch_lsn || wal_end_read(tl) < p.end_lsn)
+		goto done;
+	if (publish && !wal_coverage_advance(tl, wal_log_start(tl), p.end_lsn))
+		goto done;
+	if (!idx || idx->incarnation != ch->incarnation ||
+		idx->points[0].system_id != p.system_id ||
+		idx->points[0].switch_lsn != p.switch_lsn ||
+		idx->points[0].fork_lsn != p.fork_lsn)
+	{
+		if (!publish)
+			goto done;
+		if (!idx)
+		{
+			idx = malloc(sizeof(*idx));
+			if (!idx)
+				goto done;
+			wal_time_indexes[tl] = idx;
+		}
+		idx->incarnation = ch->incarnation;
+		idx->count = 0;
+		idx->spacing = 0;
+	}
+	if (publish)
+	{
+		if (idx->count)
+		{
+			PsWalTimePoint *last = &idx->points[idx->count - 1];
+
+			/* A concurrently running scan may already be farther ahead. */
+			if (p.end_lsn <= last->end_lsn)
+				goto done;
+			if (p.start_lsn < last->end_lsn || p.max_time < last->max_time)
+			{
+				rc = -1;
+				goto done;
+			}
+		}
+		/* Thin long histories uniformly and always keep a moving tail. */
+		if (idx->count == WAL_TIME_CAPACITY)
+		{
+			idx->count /= 2;
+			for (unsigned i = 0; i < idx->count; i++)
+				idx->points[i] = idx->points[2 * i + 1];
+			idx->spacing = (p.end_lsn - p.fork_lsn) / idx->count;
+		}
+		if (idx->count >= 2 &&
+			idx->points[idx->count - 1].end_lsn -
+			idx->points[idx->count - 2].end_lsn < idx->spacing)
+			idx->count--;
+		idx->points[idx->count++] = p;
+		ch->result = 1;
+	}
+	else
+	{
+		unsigned	lo = 0;
+		unsigned	hi = idx->count;
+
+		/* Both bounds are monotone, even with out-of-order commit times. */
+		while (lo < hi)
+		{
+			unsigned	mid = lo + (hi - lo) / 2;
+
+			if (idx->points[mid].end_lsn <= p.end_lsn &&
+				idx->points[mid].max_time <= p.max_time)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		if (lo)
+		{
+			memcpy(ch->data, &idx->points[lo - 1], sizeof(p));
+			ch->result = 1;
+		}
+	}
+done:
+	pthread_rwlock_unlock(lock);
+	return rc;
+}
+
 int
 ps_handle_meta(PsChannel *ch)
 {
@@ -29891,6 +30017,12 @@ ps_handle_meta(PsChannel *ch)
 				else
 					ch->result = (uint32_t) n;
 			}
+			break;
+
+		case PS_OP_WAL_TIME_LOOKUP:
+		case PS_OP_WAL_TIME_ADD:
+			if (wal_time_request(ch) != 0)
+				ch->status = PS_STATUS_ERROR;
 			break;
 
 		case PS_OP_WAL_INDEX_ADD:
@@ -32540,6 +32672,8 @@ ps_core_open_impl(const char *store_dir, int *storage_opened)
 			ps_wal_store_close(&wal_segment_stores[tl]);
 			wal_segment_store_opened[tl] = 0;
 		}
+		free(wal_time_indexes[tl]);
+		wal_time_indexes[tl] = NULL;
 		free(wal_chunks[tl]);
 		wal_chunks[tl] = NULL;
 		wal_chunks_n[tl] = 0;

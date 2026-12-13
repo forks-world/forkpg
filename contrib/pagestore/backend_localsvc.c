@@ -2243,6 +2243,36 @@ pagestore_localsvc_walidx_commit(uint64 start_lsn, uint64 end_lsn)
 	ls_exec(ch);
 }
 
+/* An older owner or an unavailable cache just costs a sequential scan. */
+bool
+pagestore_localsvc_wal_time_point(PsWalTimePoint *point, bool publish)
+{
+	PsChannel  *ch = ls_chan();
+	PsWalTimePoint reply;
+
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_WAL_TIME_INDEX))
+		return false;
+	ch->opcode = publish ? PS_OP_WAL_TIME_ADD : PS_OP_WAL_TIME_LOOKUP;
+	ch->timeline = (uint32) localsvc_timeline;
+	ch->incarnation = ls_expected_incarnation(ch->timeline);
+	ch->datalen = sizeof(*point);
+	memcpy(ch->data, point, sizeof(*point));
+	if (ls_exec_wait(ch, 0) != PS_STATUS_OK || ch->result != 1)
+		return false;
+	if (publish)
+		return true;
+	if (ch->datalen != sizeof(reply))
+		return false;
+	memcpy(&reply, ch->data, sizeof(reply));
+	if (reply.system_id != point->system_id || reply.switch_lsn != point->switch_lsn ||
+		reply.fork_lsn != point->fork_lsn || reply.start_lsn < point->fork_lsn ||
+		reply.end_lsn <= reply.start_lsn || reply.end_lsn > point->end_lsn ||
+		reply.max_time > point->max_time)
+		return false;
+	*point = reply;
+	return true;
+}
+
 static bool
 pagestore_localsvc_archive_progress_call(uint32 timeline, uint64 incarnation,
 										 PsOpcode opcode, uint32 capability,

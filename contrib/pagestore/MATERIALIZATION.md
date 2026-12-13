@@ -489,8 +489,32 @@ PostgreSQL time recovery, it stops immediately before the first transaction
 commit or abort with a local timestamp strictly later than the request.
 The preceding record end becomes the exact LSN target. Concurrent
 transactions can finish out of timestamp order, so this selects a WAL
-prefix. It requires no commit timestamp tracking. The scan cost grows
-with WAL volume since the selected snapshot.
+prefix. It requires no commit timestamp tracking.
+
+With `pagestore.wal_time_index` enabled (the default), a cold scan builds
+a sparse index in pagestored. Timestamp resolution and exact LSN staging
+both publish verified record boundaries roughly every MiB and at the scan
+tail. Each boundary stores the greatest local commit or abort time seen
+since the snapshot switch. The transaction that stops a time scan is
+excluded. For example, after transaction times 10, 30 and 20 the running
+maxima are 10, 30 and 30. A request for 25 can only skip the first of
+these transactions.
+
+The daemon searches for the latest point within both the time and LSN
+bounds. The writer verifies the snapshot switch, rereads the selected
+record and checks its end before continuing. Exact LSN staging uses
+the same verified prefix with only an LSN bound. A hit never supplies
+the later transaction required to prove a time cut.
+
+The POSIX owner caches one snapshot per parent timeline, with up to 512
+points (about 24 KiB) and progressively wider spacing for long intervals.
+Switching snapshots can evict the previous index. A restart, unavailable
+capability or cache miss uses the original sequential path, whose cost
+grows with WAL volume since the snapshot. No index file or retention pin
+is created. To compare the paths, run the same lookup with
+`SET client_min_messages = debug1` and toggle `pagestore.wal_time_index`
+as a superuser. The messages report the resume LSN on a hit and the
+number of archived WAL page reads.
 
 If the archive lacks a later transaction, the controller allocates one XID
 in an empty transaction on the writer, switches WAL and waits for archival.

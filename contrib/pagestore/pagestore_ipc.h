@@ -202,6 +202,8 @@ typedef enum PsOpcode
 	PS_OP_ARCHIVE_PROGRESS_AUTHORIZED_SNAPSHOT, /* marker-checked current state */
 	PS_OP_ARCHIVE_PROGRESS_FREEZE, /* writer-frozen original bound and cap */
 	PS_OP_ARCHIVE_PROGRESS_ACTIVATE, /* activate only after segment flush proof */
+	PS_OP_WAL_TIME_LOOKUP,		/* optional, verified branch WAL prefix */
+	PS_OP_WAL_TIME_ADD,
 } PsOpcode;
 
 typedef enum PsTimelineState
@@ -385,6 +387,7 @@ typedef struct PsWalIndexEntry
  * child, req_floor_lsn the parent, req_lsn the sealed page and WAL cut. */
 #define PS_RETIRE_HISTORY UINT32_C(0x48524554)
 #define PS_FRONTEND_CAP_RETIRE_HISTORY (UINT32_C(1) << 12)
+#define PS_FRONTEND_CAP_WAL_TIME_INDEX (UINT32_C(1) << 13)
 #define PS_FRONTEND_CAP_REUSE_BASE (UINT32_C(1) << 10)
 #define PS_FRONTEND_CAP_BRANCH_SEQ (UINT32_C(1) << 1)
 #define PS_FRONTEND_CAP_ATOMIC_PINS (UINT32_C(1) << 2)
@@ -394,6 +397,24 @@ typedef struct PsWalIndexEntry
 #define PS_FRONTEND_CAP_BRANCH_REDO_READ (UINT32_C(1) << 6)
 #define PS_FRONTEND_CAP_ARCHIVE_PROGRESS_SNAPSHOT (UINT32_C(1) << 7)
 #define PS_FRONTEND_CAP_ARCHIVE_PROGRESS_COORDINATION (UINT32_C(1) << 8)
+
+/*
+ * Optional branch WAL index. Both operations name a live timeline and
+ * incarnation in the channel. ADD is sent by the trusted PostgreSQL WAL
+ * decoder after verifying the entire prefix from the snapshot switch.
+ * LOOKUP sets end_lsn and max_time to inclusive upper bounds (INT64_MAX
+ * for an exact LSN scan). result = 1 returns a matching point in data.
+ * Times are signed microseconds since the PostgreSQL epoch.
+ */
+typedef struct PsWalTimePoint
+{
+	uint64_t	system_id;
+	uint64_t	switch_lsn;
+	uint64_t	fork_lsn;
+	uint64_t	start_lsn;
+	uint64_t	end_lsn;
+	int64_t		max_time;		/* running maximum, INT64_MIN before first xact */
+} PsWalTimePoint;
 
 /* Fixed payloads for the optional archive-progress mutation operations. */
 typedef struct PsArchiveProgressStartRequest
