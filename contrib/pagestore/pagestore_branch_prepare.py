@@ -39,7 +39,7 @@ JOURNAL_STATES = {
     "started", "preflight_complete", "base_captured", "writer_stopped",
     "writer_restricted", "window_opened", "checkpoint_selected", "checkpoint_archived",
     "fork_captured", "branch_prepared", "prepared", "materializer_resumed",
-    "writer_restored", "complete", "r2_cleanup", "r2_failed",
+    "writer_restored", "complete", "staging_wal", "r2_cleanup", "r2_failed",
 }
 JOURNAL_KEYS = set(artifact_schema.BRANCH_JOURNAL_KEYS)
 SAFE_POSTGRES_OPTION_PATH = re.compile(r"^[A-Za-z0-9_./-]+$")
@@ -503,13 +503,20 @@ class BranchPreparer:
         ):
             if not isinstance(value[field], bool):
                 raise BranchPrepareError(f"branch journal {field} is invalid")
+        if ("target_lsn" in value or "target_record_lsn" in value
+                or value["state"] == "staging_wal"):
+            if (not self.online or value["state"] not in {"staging_wal", "complete"}
+                    or not (parse_lsn(value["fork_lsn"])
+                            < parse_lsn(value.get("target_record_lsn"))
+                            < parse_lsn(value.get("target_lsn")))):
+                raise BranchPrepareError("invalid staged branch target")
         snapshot = value["window_snapshot"]
         if self.online:
             if (snapshot is not None or value["writer_owned"] or value["restricted_writer_running"]
                     or value["state"] in {"writer_stopped", "writer_restricted", "window_opened"}):
                 raise BranchPrepareError("online journal cannot own the writer")
             if value["state"] in {"branch_prepared", "prepared", "materializer_resumed",
-                                  "writer_restored", "complete"}:
+                                  "writer_restored", "staging_wal", "complete"}:
                 if not (parse_lsn(value["checkpoint_end_lsn"]) <= parse_lsn(value.get("recovery_lsn"))
                         < parse_lsn(value["fork_lsn"])):
                     raise BranchPrepareError("invalid online recovery target")
@@ -1004,6 +1011,8 @@ class BranchPreparer:
                     "(pg_control_system()).system_identifier")
         writer = self.writer_sql(
             f"SELECT {identity} WHERE NOT pg_is_in_recovery()"
+            " AND current_setting('archive_mode') IN ('on', 'always')"
+            " AND current_setting('archive_library') = 'pagestore'"
             " AND NOT current_setting('pagestore.route_all')::boolean"
             " AND NOT current_setting('pagestore.route_user_tablespaces')::boolean"
             " AND current_setting('max_prepared_transactions') = '0'"
@@ -1869,8 +1878,66 @@ class BranchPreparer:
                 errors.append(f"could not restore normal writer: {error}")
         return errors
 
-    def execute(self) -> dict[str, Any]:
+    def stage_target(self, existing: dict[str, Any], requested: str) -> dict[str, Any]:
+        """Bind one exact WAL record end to a completed, offline online branch."""
+        if not re.fullmatch(r"[a-fA-F0-9]{1,8}/[a-fA-F0-9]{1,8}", requested):
+            raise BranchPrepareError("expected --at-lsn X/Y")
+        target = parse_lsn(requested)
+        requested = f"{target >> 32:X}/{target & 0xFFFFFFFF:08X}"
+        if "target_lsn" in existing and existing["target_lsn"] != requested:
+            raise BranchPrepareError("branch is already bound to another target LSN")
+        fork = existing["fork_lsn"]
+        if target <= parse_lsn(fork):
+            raise BranchPrepareError("target must follow the online fork LSN")
+        self.require_fork_on_segment_boundary(fork)
+        self.validate_completed_materialization(fork)
+        if existing["state"] == "complete" and "target_lsn" in existing:
+            return existing
+        self.materializer_extension_schema = self.extension_schema(
+            self.materializer_sql, "materializer")
+        self.check_online_source()
+        if target > parse_lsn(last_output_line(self.writer_sql(
+                "SELECT pg_current_wal_flush_lsn()"))):
+            raise BranchPrepareError("target exceeds flushed writer WAL")
+        shipped = self.extension_function(self.writer_extension_schema,
+                                          "pagestore_shipped_wal_lsn()")
+        if target > parse_lsn(last_output_line(self.writer_sql("SELECT " + shipped))):
+            self.archive_checkpoint(private=False)
+
+        def stage(record: str) -> str:
+            function = self.extension_function(self.writer_extension_schema,
+                                               "pagestore_stage_branch_wal")
+            args = [sql_literal(str(self.config.prepared_dir)), str(self.config.new_timeline),
+                    str(self.config.parent_timeline), str(self.config.new_incarnation),
+                    sql_literal(existing["checkpoint_redo_lsn"]), sql_literal(existing["recovery_lsn"]),
+                    sql_literal(fork), sql_literal(requested), sql_literal(record)]
+            return last_output_line(self.writer_sql(
+                f"SET pagestore.redo_wal_from_store = on; SELECT {function}({', '.join(args)})"))
+
+        self.journal = existing
+        if existing["state"] == "complete":
+            record = stage("0/0")
+            if not parse_lsn(fork) < parse_lsn(record) < target:
+                raise BranchPrepareError("unexpected WAL target record")
+            self.journal_update("staging_wal", "stage_wal", target_lsn=requested,
+                                target_record_lsn=record)
+        else:
+            record = existing["target_record_lsn"]
+        if stage(record) != record:
+            raise BranchPrepareError("staged WAL target changed")
+        self.fault("branch_prepare.before_prepared_receipt")
+        self.journal_update("complete")
+        return dict(self.journal)
+
+    def execute(self, at_lsn: str | None = None) -> dict[str, Any]:
         existing = self.read_journal()
+        if at_lsn is not None:
+            if (not self.online or not existing or existing["state"] not in {"complete", "staging_wal"}
+                    or self.verify_seed_against_materializer):
+                raise BranchPrepareError("--at-lsn requires a completed --online preparation")
+            return self.stage_target(existing, at_lsn)
+        if existing and "target_lsn" in existing:
+            raise BranchPrepareError("retry with the same --at-lsn")
         if existing is not None:
             if existing.get("state") == "complete":
                 if self.verify_seed_against_materializer:
@@ -2000,6 +2067,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--check-config", action="store_true")
+    parser.add_argument("--at-lsn",
+                        help="stage WAL through a record end on an unused completed online branch")
     parser.add_argument("--online", action="store_true",
                         help="leave the WAL-only writer running and prepare on the paused materializer")
     parser.add_argument(
@@ -2026,7 +2095,7 @@ def main(argv: list[str] | None = None) -> int:
                             "materializer supervisor or branch prepare",
                         ):
                             preparer = BranchPreparer(
-                                config, args.verify_seed_against_materializer, online=args.online
+                                config, args.verify_seed_against_materializer, online=args.online or args.at_lsn is not None
                             )
 
                             def cancel(signum: int, _frame: object) -> None:
@@ -2034,7 +2103,7 @@ def main(argv: list[str] | None = None) -> int:
 
                             signal.signal(signal.SIGINT, cancel)
                             signal.signal(signal.SIGTERM, cancel)
-                            receipt = preparer.execute()
+                            receipt = preparer.execute(args.at_lsn)
                             print(json.dumps(receipt, sort_keys=True))
                             return 0
                     except OwnershipError as error:

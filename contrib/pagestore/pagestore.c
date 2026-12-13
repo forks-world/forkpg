@@ -15218,33 +15218,65 @@ pagestore_check_online_cut(XLogRecPtr fork_lsn)
 				 errhint("Use the online controller with store WAL and max_prepared_transactions = 0.")));
 }
 
+/* Online preparation reads only completed parent archive segments.
+ * WAL_READ counts covered bytes, so a short page cannot prove a prefix. */
+static int
+pagestore_online_wal_page_read(XLogReaderState *state, XLogRecPtr page,
+							   int reqLen, XLogRecPtr target, char *buf)
+{
+	int			n = pagestore_localsvc_wal_read(pagestore_localsvc_timeline(),
+											 page, XLOG_BLCKSZ, buf);
+
+	return n == XLOG_BLCKSZ ? n : -1;
+}
+
 /*
  * recovery_target_lsn compares record START positions. A checkpoint end
  * would stop at the very next record and miss concurrent commits. Require
- * an intact chain ending in the switch that recovery consumed through L.
+ * an intact chain through the switch at the physical fork and, for staged
+ * recovery, up to the exact requested record end.
  */
 static XLogRecPtr
-pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn)
+pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
+								 XLogRecPtr target)
 {
 	XLogReaderState *reader;
 	XLogRecPtr	result = InvalidXLogRecPtr;
 	char	   *errm = NULL;
 
 	reader = XLogReaderAllocate(wal_segment_size, NULL,
-								XL_ROUTINE(.page_read = &ps_slru_wal_page_read), NULL);
+								XL_ROUTINE(.page_read = &pagestore_online_wal_page_read), NULL);
 	if (!reader)
 		ereport(ERROR, (errmsg("could not allocate online branch WAL reader")));
 	PG_TRY();
 	{
+		bool		saw_switch = false;
+
+		reader->system_identifier = GetSystemIdentifier();
 		XLogBeginRead(reader, checkpoint);
 		while (XLogReadRecord(reader, &errm) != NULL)
 		{
+			RmgrId		rmid = XLogRecGetRmid(reader);
+			uint8		info = XLogRecGetInfo(reader) & ~XLR_INFO_MASK;
+
 			CHECK_FOR_INTERRUPTS();
 			if (reader->EndRecPtr < fork_lsn)
 				continue;
-			if (reader->EndRecPtr == fork_lsn &&
-				XLogRecGetRmid(reader) == RM_XLOG_ID &&
-				(XLogRecGetInfo(reader) & ~XLR_INFO_MASK) == XLOG_SWITCH)
+			if (!saw_switch)
+			{
+				if (reader->EndRecPtr != fork_lsn || rmid != RM_XLOG_ID ||
+					info != XLOG_SWITCH)
+					break;
+				saw_switch = true;
+			}
+			else if (rmid == RM_DBASE_ID || rmid == RM_TBLSPC_ID ||
+					 (rmid == RM_XLOG_ID && (info == XLOG_PARAMETER_CHANGE ||
+												info == XLOG_END_OF_RECOVERY)) ||
+					 (rmid == RM_XACT_ID && (info & XLOG_XACT_OPMASK) == XLOG_XACT_PREPARE))
+				ereport(ERROR, (errmsg("unsupported database, tablespace, timeline, parameter or prepared transaction change in branch WAL")));
+			if (reader->EndRecPtr < target)
+				continue;
+			if (reader->EndRecPtr == target)
 				result = reader->ReadRecPtr;
 			break;
 		}
@@ -15255,8 +15287,90 @@ pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn)
 	}
 	PG_END_TRY();
 	if (XLogRecPtrIsInvalid(result))
-		ereport(ERROR, (errmsg("online branch WAL does not end at a verified switch record")));
+		ereport(ERROR, (errmsg("online branch WAL lacks a verified switch or exact target record end")));
 	return result;
+}
+
+/*
+ * Extend an offline, never-started online branch with a private WAL prefix.
+ * Do not change the page ancestry cutoff: replay, not later parent pages,
+ * supplies post-fork changes.  Check the whole interval before persisting
+ * the controller intent.  Re-sending after a crash uses WAL_APPEND's
+ * byte-for-byte overlap check, including the last partial chunk.
+ */
+PG_FUNCTION_INFO_V1(pagestore_stage_branch_wal);
+Datum
+pagestore_stage_branch_wal(PG_FUNCTION_ARGS)
+{
+	char	   *dir = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	int32		child = PG_GETARG_INT32(1);
+	int32		parent = PG_GETARG_INT32(2);
+	int64		token = PG_GETARG_INT64(3);
+	XLogRecPtr	redo = PG_GETARG_LSN(4);
+	XLogRecPtr	recovery = PG_GETARG_LSN(5);
+	XLogRecPtr	base = PG_GETARG_LSN(6);
+	XLogRecPtr	target = PG_GETARG_LSN(7);
+	XLogRecPtr	expected = PG_GETARG_LSN(8);
+	PagestoreBranchBootstrapHeader *header;
+	char	   *manifest;
+	uint32		child_tl, parent_tl;
+	uint64		inc, parent_inc;
+	XLogRecPtr	fork, record, pos, child_end;
+	char	   *buf;
+
+	if (!superuser())
+		ereport(ERROR, (errmsg("must be superuser to stage branch WAL")));
+	pagestore_require_localsvc_monitoring();
+	if (RecoveryInProgress() || pagestore_localsvc_read_lsn() != 0 ||
+		pagestore_route_all || pagestore_route_user_tablespaces ||
+		!pagestore_redo_wal_from_store || max_prepared_xacts != 0 ||
+		child <= 0 || parent < 0 || token <= 0 ||
+		(uint32) parent != pagestore_localsvc_timeline() ||
+		redo == 0 || redo > recovery || recovery >= base ||
+		base % wal_segment_size != 0 || target <= base ||
+		target > GetFlushRecPtr(NULL) || target > pagestore_localsvc_wal_end())
+		ereport(ERROR, (errmsg("branch target requires a WAL-only writer and flushed, archived WAL after the online fork")));
+
+	manifest = pagestore_read_branch_manifest(dir);
+	if (!manifest ||
+		!pagestore_manifest_get_branch_identity(manifest, &child_tl, &parent_tl,
+											   &fork, &inc, &parent_inc) ||
+		child_tl != (uint32) child || parent_tl != (uint32) parent ||
+		fork != base || inc != (uint64) token ||
+		parent_inc != pagestore_localsvc_expected_incarnation())
+		ereport(ERROR, (errmsg("branch staging manifest identity mismatch")));
+	(void) pagestore_load_branch_bootstrap(dir, child, parent, redo, recovery, base, &header);
+	if (header->system_identifier != GetSystemIdentifier() ||
+		!EQ_CRC32C(header->manifest_crc, pagestore_branch_manifest_crc(manifest)) ||
+		!pagestore_localsvc_branch_is_finite(child, inc))
+		ereport(ERROR, (errmsg("branch staging requires a matching finite online bootstrap")));
+	pagestore_localsvc_require_branch(child, parent, base, inc, parent_inc);
+	child_end = pagestore_localsvc_wal_end_for(child, inc, 0);
+	if (!expected || child_end == 0)
+		pagestore_localsvc_check_branch(child, parent, base, inc, parent_inc);
+	else if (child_end > target)
+		ereport(ERROR, (errmsg("child WAL already extends past the requested target")));
+
+	record = pagestore_online_recovery_target(recovery, base, target);
+	if (!expected)
+		PG_RETURN_LSN(record);
+	if (expected != record)
+		ereport(ERROR, (errmsg("branch target record differs from controller intent")));
+
+	buf = palloc(PS_IO_UNIT);
+	for (pos = base; pos < target;)
+	{
+		int			len = Min(target - pos, PS_IO_UNIT);
+
+		CHECK_FOR_INTERRUPTS();
+		if (pagestore_localsvc_wal_read(parent, pos, len, buf) != len)
+			ereport(ERROR, (errmsg("incomplete parent WAL while staging branch")));
+		pagestore_localsvc_wal_append_for(child, inc, pos, buf, len);
+		pos += len;
+	}
+	if (pagestore_localsvc_wal_end_for(child, inc, 0) != target)
+		ereport(ERROR, (errmsg("staged branch WAL end differs from target")));
+	PG_RETURN_LSN(record);
 }
 
 /* The checkpoint can precede both XID allocation and multixact creation.
@@ -15380,7 +15494,7 @@ pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, PsBranchSour
 		if (h.checkpoint_info != XLOG_CHECKPOINT_ONLINE ||
 			pagestore_branch_bootstrap_has_user_tablespaces())
 			ereport(ERROR, (errmsg("online branch requires an online checkpoint and default tablespaces")));
-		recovery_lsn = pagestore_online_recovery_target(h.checkpoint_lsn, fork_lsn);
+		recovery_lsn = pagestore_online_recovery_target(h.checkpoint_lsn, fork_lsn, fork_lsn);
 		pagestore_online_horizons(&h);
 	}
 	if (window)

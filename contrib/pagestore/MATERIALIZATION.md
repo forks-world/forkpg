@@ -255,7 +255,7 @@ until a higher controller generation takes over.
 
 Use the installed controller with the same schema-2 configuration as the
 serialized flow below. Install the matching library and controller, upgrade
-the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.7'`, and
+the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.8'`, and
 let the materializer replay the upgrade before invoking the controller.
 
 ```sh
@@ -285,8 +285,8 @@ to stopping the writer.
    fence. Switch WAL and wait for archive and replay.
 2. Pause recovery and flush a restartpoint. If replay has advanced into
    another segment, resume it and retry with a new checkpoint before creating
-   the timeline. Attempts are bounded. The cut is a verified switch boundary,
-   not an arbitrary timestamp or user-selected LSN.
+   the timeline. Attempts are bounded. This establishes the physical snapshot
+   at a verified switch boundary.
 3. Run `pagestore_prepare_branch_online` on the paused materializer. It checks
    the exact replay and durable marker, verifies the WAL chain through the
    switch, extends the checkpoint's SLRU ranges through replay and captures
@@ -311,6 +311,57 @@ transaction, a controller crash, exact retry, SLRU comparison, promotion,
 isolated child writes and child restart. A distributed vendor must enforce
 exclusive publication and an exact replay frontier at the owner before it
 can support this operation through the same local interface.
+
+### Recover an online branch to a later record end
+
+Reserve a fresh child with `--online` before the desired point in history.
+Leave it offline and keep the original configuration and prepared directory.
+With synchronous commit enabled, record a flushed position in a separate
+query after `COMMIT`. Concurrent transactions flushed by that point are
+included too.
+
+```sh
+pagestore_branch_prepare --online --config branch.json
+# Run the workload on the parent.
+target=$(psql "$WRITER_DSN" -XAtc 'SELECT pg_current_wal_flush_lsn()')
+# The parent can keep writing before and during staging.
+pagestore_branch_prepare --config branch.json --at-lsn "$target"
+```
+
+The target is the **exclusive byte end** of the last WAL record to replay,
+strictly after the original fork. A future position, a position inside a
+record, or missing WAL fails preparation. For a switch record the end is
+the next segment boundary. The controller switches WAL if needed, verifies
+the chain from the original switch, records the target in the crash journal
+and copies the suffix to the child via local WAL reads and appends. Storage
+and preparation cost grow with the WAL interval. The materializer can run
+past the target. Its later pages stay outside the frozen snapshot.
+
+Use one target per child. Keep other clients off that child until staging
+finishes. After interruption retry the same command, including `--at-lsn`.
+The store compares already copied bytes on retry. Only boot from the latest
+`complete` receipt with both target fields present. The controller locks
+coordinate preparation but cannot prevent an independent compute from
+starting. Keep parent WAL available until staging completes and retain the
+original checkpoint, bootstrap and inherited WAL through boot.
+
+Use the online control restore and installer above **unchanged** with the
+original `checkpoint_redo_lsn`, `recovery_lsn` and `fork_lsn`. For recovery
+on the child, use both extra fields from the new receipt.
+
+* Add `--end-lsn <target_lsn>` to the child's `pagestore_walrestore`
+  command. It requires every requested byte up to that bound and fills the
+  unused end of the last file with zeros.
+* Set `recovery_target_lsn` to **`target_record_lsn`**, the last record's
+  start, with `recovery_target_inclusive = on` and
+  `recovery_target_action = 'promote'`. PostgreSQL replays through its end.
+
+All online topology restrictions still apply. The suffix must stay on the
+same PostgreSQL timeline and exclude database and tablespace lifecycle
+changes, WAL parameter changes and two-phase prepare. This mode requires a
+prior online base for each child. It cannot rewind an existing child.
+`mvp_golden_test.sh BUILD --at-lsn` covers the complete sequence including
+multi-segment WAL, concurrent transactions, crash retry and child restart.
 
 ## Local serialized branch prepare
 

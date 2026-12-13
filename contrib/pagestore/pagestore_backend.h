@@ -212,6 +212,10 @@ extern bool pagestore_localsvc_create_branch_proven(uint32 new_tl, uint32 parent
 												   uint64 parent_incarnation);
 extern bool pagestore_localsvc_branch_is_finite(uint32 timeline, uint64 incarnation);
 extern void pagestore_localsvc_detach(void);
+extern void pagestore_localsvc_wal_append_for(uint32 timeline, uint64 incarnation,
+											  uint64 start_lsn, const void *data, uint32 len);
+extern uint64 pagestore_localsvc_wal_end_for(uint32 timeline, uint64 incarnation,
+											 int timeout_ms);
 extern void pagestore_localsvc_wal_append(uint64 start_lsn, const void *data,
 										  uint32 len);
 extern void pagestore_localsvc_walidx_add(const PageStoreRelKey *key,
