@@ -74,6 +74,7 @@
 #include "pagestore_ipc.h"
 #include "pagestore_artifact_format.h"
 #include "pagestore_archive_policy.h"
+#include "pagestore_snapshot_job.h"
 #include "pagestore_materializer_marker.h"
 #include "port/pg_iovec.h"
 #include "postmaster/bgworker.h"
@@ -518,20 +519,6 @@ typedef struct PagestoreReaderHorizonShmem
 	int			refresh_owner_pid;
 	TimestampTz refresh_started_at;
 } PagestoreReaderHorizonShmem;
-
-typedef struct PagestoreReaderSnapshotJobShmem
-{
-	slock_t		mutex;
-	ControlFileData control;
-	ControlFileData pending_control;
-	uint64		generation;
-	uint64		completed_generation;
-	uint64		failed_generation;
-	uint64		reserved_generation;
-	XLogRecPtr	reserved_lsn;
-	int			reservation_owner_pid;
-	bool		pending;
-} PagestoreReaderSnapshotJobShmem;
 
 static PagestoreReaderHorizonShmem *pagestore_reader_horizon = NULL;
 static PagestoreReaderSnapshotJobShmem *pagestore_reader_snapshot_job = NULL;
@@ -3438,10 +3425,20 @@ pagestore_archive_defer(bool materializer)
 #endif
 }
 
+static uint64
+pagestore_archive_clock_ms(void)
+{
+	instr_time	now;
+
+	INSTR_TIME_SET_CURRENT(now);
+	return INSTR_TIME_GET_MICROSEC(now) / 1000;
+}
+
 static bool
 pagestore_archive_file(ArchiveModuleState *state, const char *file,
 					   const char *path)
 {
+	static PsArchivePause pause;
 	TimeLineID	tli;
 	XLogSegNo	segno;
 	XLogRecPtr	seg_start;
@@ -3536,18 +3533,24 @@ pagestore_archive_file(ArchiveModuleState *state, const char *file,
 														 tli, &materializer_limit);
 			if (current >= materializer_limit)
 			{
-				XLogRecPtr latest = InvalidXLogRecPtr;
+				PsArchivePauseReason reason = XLogRecPtrIsInvalid(materialized) ?
+					PS_PAUSE_NO_WATERMARK : materializer_rejected ?
+					PS_PAUSE_REJECTED : PS_PAUSE_LAG;
+				uint64		lag = XLogRecPtrIsInvalid(materialized) ? 0 : current - materialized;
+				uint64		now = pagestore_archive_clock_ms();
+				bool		report = ps_archive_pause_note(&pause, reason, current, lag, now);
+				XLogRecPtr	latest = InvalidXLogRecPtr;
 
-				if (materializer_rejected)
-					latest = pagestore_materializer_latest_checkpoint_for_log();
 				pfree(buf);
 				close(fd);
-				if (XLogRecPtrIsInvalid(materialized))
+				if (report && materializer_rejected)
+					latest = pagestore_materializer_latest_checkpoint_for_log();
+				if (report && XLogRecPtrIsInvalid(materialized))
 					ereport(WARNING,
 							(errmsg("pagestore archive paused: materializer watermark is unavailable"),
 							 errhint("Start or repair the declared pagestore materializer, "
 									 "or disable pagestore.materializer_max_lag_mb.")));
-				else if (materializer_rejected && XLogRecPtrIsValid(latest) &&
+				else if (report && materializer_rejected && XLogRecPtrIsValid(latest) &&
 						 (uint64) latest > materializer_limit)
 					ereport(WARNING,
 							(errmsg("pagestore archive paused: materializer is %llu bytes behind",
@@ -3558,7 +3561,7 @@ pagestore_archive_file(ArchiveModuleState *state, const char *file,
 									   pagestore_materializer_recovery_extra_segments,
 									   (unsigned long long) ((uint64) latest - materializer_limit)),
 							 errhint("Restore materializer progress or increase pagestore.materializer_recovery_extra_segments.")));
-				else if (materializer_rejected)
+				else if (report && materializer_rejected)
 					ereport(WARNING,
 							(errmsg("pagestore archive paused: materializer is %llu bytes behind",
 									(unsigned long long) (current - (uint64) materialized)),
@@ -3566,11 +3569,14 @@ pagestore_archive_file(ArchiveModuleState *state, const char *file,
 									   "no completed writer checkpoint beyond the boundary could be confirmed.",
 									   pagestore_materializer_recovery_extra_segments),
 							 errhint("Restore materializer progress or increase pagestore.materializer_recovery_extra_segments.")));
-				else
-					ereport(WARNING,
+				else if (report)
+					ereport(now - pause.start_ms >= 60000 ? WARNING : LOG,
 							(errmsg("pagestore archive paused: materializer is %llu bytes behind",
-									(unsigned long long) (current - (uint64) materialized)),
-							 errhint("Increase pagestore.materializer_max_lag_mb or restore materializer progress.")));
+									(unsigned long long) lag),
+							 errdetail("Blocked at %X/%08X for %llu ms across %llu deferrals.",
+									   LSN_FORMAT_ARGS(pause.blocked_lsn),
+									   (unsigned long long) (now - pause.start_ms),
+									   (unsigned long long) pause.deferrals)));
 #ifdef HAVE_EXPEDITE_RUNNING_CHECKPOINT
 				pagestore_expedite_checkpoint_for_archive(tli, current, materialized);
 #endif
@@ -3609,6 +3615,17 @@ pagestore_archive_file(ArchiveModuleState *state, const char *file,
 		 */
 		pagestore_localsvc_wal_append(seg_start + off, buf, (uint32) n);
 		off += (uint64) n;
+		if (ps_archive_pause_passed(&pause, seg_start + off))
+		{
+			ereport(LOG,
+					(errmsg("pagestore archive resumed past %X/%08X after %llu ms",
+							LSN_FORMAT_ARGS(pause.blocked_lsn),
+							(unsigned long long) (pagestore_archive_clock_ms() - pause.start_ms)),
+					 errdetail("Materializer backpressure deferred archiving %llu times, peak observed lag %llu bytes.",
+							   (unsigned long long) pause.deferrals,
+							   (unsigned long long) pause.peak_lag)));
+			memset(&pause, 0, sizeof(pause));
+		}
 	}
 	pfree(buf);
 	close(fd);
@@ -10270,7 +10287,7 @@ static bool
 pagestore_build_checkpoint_reader_snapshot(const ControlFileData *control)
 {
 	MemoryContext oldcontext = CurrentMemoryContext;
-	MemoryContext work = NULL;
+	volatile MemoryContext work = NULL;
 	bool		succeeded = false;
 	XLogRecPtr	read_lsn = control->checkPointCopy.redo;
 	TransactionId oldest_xid = control->checkPointCopy.oldestXid;
@@ -10326,7 +10343,10 @@ pagestore_build_checkpoint_reader_snapshot(const ControlFileData *control)
 				pagestore_reader_mark_completed(xid, oldest_xid, next_xid, running);
 			TransactionIdAdvance(xid);
 		}
-		scan_end = GetXLogInsertRecPtr();
+		/* At a page or segment boundary the next insertion address skips
+		 * a header which has not been generated. Flush through the end of
+		 * reserved WAL, still including concurrent transaction completions. */
+		scan_end = GetXLogInsertEndRecPtr();
 		XLogFlush(scan_end);
 		pagestore_reader_mark_completions(read_lsn, scan_end, oldest_xid,
 										 next_xid, running);
@@ -10472,9 +10492,35 @@ pagestore_publish_checkpoint_reader_snapshot(const ControlFileData *control)
 	SpinLockRelease(&pagestore_reader_snapshot_job->mutex);
 }
 
+/* Report repeated loss of eligible checkpoints even if no reader is attached.
+ * Sample at powers of two until a successful READY resets the streak. */
+static bool
+pagestore_warn_snapshot_skip(uint64 skips)
+{
+	return pagestore_auto_reader_artifacts ||
+		(skips > 1 && (skips & (skips - 1)) == 0);
+}
+
+bool
+pagestore_note_skipped_reader_fence(void)
+{
+	PagestoreReaderSnapshotJobShmem *job = pagestore_reader_snapshot_job;
+	uint64		skips;
+
+	if (job == NULL)
+		return true;
+	SpinLockAcquire(&job->mutex);
+	job->skipped_fences++;
+	skips = ++job->skips_since_ready;
+	SpinLockRelease(&job->mutex);
+	return pagestore_warn_snapshot_skip(skips);
+}
+
 void
 pagestore_reader_snapshot_worker_main(Datum main_arg)
 {
+	PagestoreReaderSnapshotJobShmem *job = pagestore_reader_snapshot_job;
+
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
 	BackgroundWorkerUnblockSignals();
@@ -10482,47 +10528,53 @@ pagestore_reader_snapshot_worker_main(Datum main_arg)
 	while (!ShutdownRequestPending)
 	{
 		ControlFileData control;
-		uint64		generation;
-		uint64		completed;
+		XLogSegNo	removed = XLogGetLastRemovedSegno();
+		bool		active;
 
-		SpinLockAcquire(&pagestore_reader_snapshot_job->mutex);
-		control = pagestore_reader_snapshot_job->control;
-		generation = pagestore_reader_snapshot_job->generation;
-		completed = pagestore_reader_snapshot_job->completed_generation;
-		SpinLockRelease(&pagestore_reader_snapshot_job->mutex);
-		if (generation > completed)
+		SpinLockAcquire(&job->mutex);
+		active = job->generation > job->completed_generation;
+		if (active)
 		{
-			if (pagestore_build_checkpoint_reader_snapshot(&control))
+			control = job->control;
+			if (pagestore_snapshot_wal_obsolete(job, pagestore_redo_wal_from_store,
+												removed, wal_segment_size))
 			{
-				SpinLockAcquire(&pagestore_reader_snapshot_job->mutex);
-				if (pagestore_reader_snapshot_job->generation == generation)
-				{
-					pagestore_reader_snapshot_job->completed_generation = generation;
-					if (pagestore_reader_snapshot_job->pending)
-					{
-						pagestore_reader_snapshot_job->control =
-							pagestore_reader_snapshot_job->pending_control;
-						pagestore_reader_snapshot_job->pending = false;
-						pagestore_reader_snapshot_job->generation++;
-					}
-				}
-				SpinLockRelease(&pagestore_reader_snapshot_job->mutex);
+				XLogRecPtr	next = job->pending_control.checkPointCopy.redo;
+				uint64		skips = ++job->skips_since_ready;
+
+				job->recycled++;
+				pagestore_finish_snapshot_job(job);
+				SpinLockRelease(&job->mutex);
+				ereport(pagestore_warn_snapshot_skip(skips) ? WARNING : LOG,
+						(errmsg("pagestore: automatic reader snapshot at %X/%08X superseded: local WAL recycled, newer checkpoint at %X/%08X",
+								LSN_FORMAT_ARGS(control.checkPointCopy.redo),
+								LSN_FORMAT_ARGS(next))));
 				continue;
 			}
-			SpinLockAcquire(&pagestore_reader_snapshot_job->mutex);
-			if (pagestore_reader_snapshot_job->generation == generation)
+		}
+		SpinLockRelease(&job->mutex);
+		if (active)
+		{
+			bool		ok = pagestore_build_checkpoint_reader_snapshot(&control);
+			bool		pending;
+
+			SpinLockAcquire(&job->mutex);
+			if (ok)
 			{
-				pagestore_reader_snapshot_job->failed_generation = generation;
-				pagestore_reader_snapshot_job->completed_generation = generation;
-				if (pagestore_reader_snapshot_job->pending)
-				{
-					pagestore_reader_snapshot_job->control =
-						pagestore_reader_snapshot_job->pending_control;
-					pagestore_reader_snapshot_job->pending = false;
-					pagestore_reader_snapshot_job->generation++;
-				}
+				job->last_ready = control.checkPointCopy.redo;
+				job->failures = 0;
+				job->skips_since_ready = 0;
 			}
-			SpinLockRelease(&pagestore_reader_snapshot_job->mutex);
+			else
+			{
+				job->failed_generation = job->generation;
+				job->failures++;
+			}
+			pending = job->pending;
+			pagestore_finish_snapshot_job(job);
+			SpinLockRelease(&job->mutex);
+			if (ok || pending)
+				continue;
 		}
 		(void) WaitLatch(MyLatch,
 						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
@@ -10531,6 +10583,50 @@ pagestore_reader_snapshot_worker_main(Datum main_arg)
 		CHECK_FOR_INTERRUPTS();
 	}
 	proc_exit(0);
+}
+
+PG_FUNCTION_INFO_V1(pagestore_reader_snapshot_status);
+Datum
+pagestore_reader_snapshot_status(PG_FUNCTION_ARGS)
+{
+	PagestoreReaderSnapshotJobShmem *job = pagestore_reader_snapshot_job;
+	TupleDesc	desc;
+	Datum		values[8] = {0};
+	bool		nulls[8] = {false};
+	XLogRecPtr	lsns[5];
+	uint64		failures;
+	uint64		recycled;
+	uint64		skipped;
+
+	pagestore_require_localsvc_monitoring();
+	if (job == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pagestore reader snapshot monitoring requires shared_preload_libraries")));
+	if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+
+	SpinLockAcquire(&job->mutex);
+	lsns[0] = job->generation > job->completed_generation ?
+		job->control.checkPointCopy.redo : InvalidXLogRecPtr;
+	lsns[1] = job->pending ? job->pending_control.checkPointCopy.redo : InvalidXLogRecPtr;
+	lsns[2] = job->reserved_lsn;
+	lsns[3] = job->last_ready;
+	lsns[4] = job->last_barrier;
+	failures = job->failures;
+	recycled = job->recycled;
+	skipped = job->skipped_fences;
+	SpinLockRelease(&job->mutex);
+
+	for (int i = 0; i < lengthof(lsns); i++)
+	{
+		nulls[i] = XLogRecPtrIsInvalid(lsns[i]);
+		values[i] = LSNGetDatum(lsns[i]);
+	}
+	values[5] = Int64GetDatum((int64) failures);
+	values[6] = Int64GetDatum((int64) recycled);
+	values[7] = Int64GetDatum((int64) skipped);
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls)));
 }
 
 PG_FUNCTION_INFO_V1(pagestore_validate_checkpoint_reader_snapshot);
@@ -13485,18 +13581,8 @@ pagestore_validate_datadir_branch_manifest(void)
 		sizeof(PagestoreReaderSnapshotJobShmem), &found);
 	if (!found)
 	{
+		memset(pagestore_reader_snapshot_job, 0, sizeof(*pagestore_reader_snapshot_job));
 		SpinLockInit(&pagestore_reader_snapshot_job->mutex);
-		memset(&pagestore_reader_snapshot_job->control, 0,
-			   sizeof(ControlFileData));
-		memset(&pagestore_reader_snapshot_job->pending_control, 0,
-			   sizeof(ControlFileData));
-		pagestore_reader_snapshot_job->generation = 0;
-		pagestore_reader_snapshot_job->completed_generation = 0;
-		pagestore_reader_snapshot_job->failed_generation = 0;
-		pagestore_reader_snapshot_job->reserved_generation = 0;
-		pagestore_reader_snapshot_job->reserved_lsn = InvalidXLogRecPtr;
-		pagestore_reader_snapshot_job->reservation_owner_pid = 0;
-		pagestore_reader_snapshot_job->pending = false;
 	}
 	LWLockRelease(AddinShmemInitLock);
 	if (DataDir == NULL)
@@ -16488,33 +16574,32 @@ pagestore_reader_artifact_launcher_main(Datum main_arg)
 			 * receives our forced checkpoint. */
 			while (XLogRecPtrIsInvalid(barrier_lsn))
 			{
-				ControlFileData job_control;
 				uint64 generation;
 				uint64 completed;
 				uint64 failed;
 
 				SpinLockAcquire(&pagestore_reader_snapshot_job->mutex);
-				job_control = pagestore_reader_snapshot_job->control;
 				generation = pagestore_reader_snapshot_job->generation;
 				completed = pagestore_reader_snapshot_job->completed_generation;
 				failed = pagestore_reader_snapshot_job->failed_generation;
+				/* Reserve before releasing the lock: the worker can retire
+				 * and replace an unreserved generation immediately. */
+				if (failed <= membership_generation &&
+					generation > completed && generation > membership_generation)
+				{
+					barrier_lsn = pagestore_reader_snapshot_job->control.checkPointCopy.redo;
+					barrier_generation = generation;
+					pagestore_reader_snapshot_job->reserved_generation = generation;
+					pagestore_reader_snapshot_job->reserved_lsn = barrier_lsn;
+					pagestore_reader_snapshot_job->reservation_owner_pid = MyProcPid;
+				}
 				SpinLockRelease(&pagestore_reader_snapshot_job->mutex);
 				if (failed > membership_generation)
 					ereport(ERROR,
 						(errmsg("reader snapshot generation %llu failed",
 								(unsigned long long) failed)));
-				if (generation > completed &&
-					generation > membership_generation)
-				{
-					barrier_lsn = job_control.checkPointCopy.redo;
-					barrier_generation = generation;
-					SpinLockAcquire(&pagestore_reader_snapshot_job->mutex);
-					pagestore_reader_snapshot_job->reserved_generation = generation;
-					pagestore_reader_snapshot_job->reserved_lsn = barrier_lsn;
-					pagestore_reader_snapshot_job->reservation_owner_pid = MyProcPid;
-					SpinLockRelease(&pagestore_reader_snapshot_job->mutex);
+				if (barrier_generation != 0)
 					break;
-				}
 				if (generation == completed)
 				{
 					RequestCheckpoint(CHECKPOINT_FORCE | CHECKPOINT_FAST |
@@ -16574,7 +16659,12 @@ pagestore_reader_artifact_launcher_main(Datum main_arg)
 				}
 			}
 			if (barrier_complete && !ShutdownRequestPending)
+			{
 				pagestore_publish_reader_database_barrier(databases, barrier_lsn);
+				SpinLockAcquire(&pagestore_reader_snapshot_job->mutex);
+				pagestore_reader_snapshot_job->last_barrier = barrier_lsn;
+				SpinLockRelease(&pagestore_reader_snapshot_job->mutex);
+			}
 	reader_artifact_cycle_done:
 			CommitTransactionCommand();
 		}

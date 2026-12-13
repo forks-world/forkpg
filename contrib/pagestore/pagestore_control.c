@@ -346,11 +346,13 @@ ps_control_drain(void)
 					&reclaimed);
 				if (reclaimed)
 				{
+					bool		warn = pagestore_note_skipped_reader_fence();
+
 					/* This checkpoint cannot name a new reader. Release its gate
 					 * and keep shipping its ordinary writer control image. */
 					pagestore_localsvc_admission_fence_end(p->fence_token);
 					p->fence_token = 0;
-					ereport(WARNING,
+					ereport(warn ? WARNING : LOG,
 							(errmsg("pagestore: checkpoint reader fence skipped because WAL index history was reclaimed"),
 							 errdetail("Checkpoint redo is %X/%08X.",
 									   LSN_FORMAT_ARGS(p->image.checkPointCopy.redo))));

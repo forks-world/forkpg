@@ -14,6 +14,7 @@ int
 main(void)
 {
 	PsMaterializerRejectedFormat hint = {0};
+	PsArchivePause pause = {0};
 	const uint64_t marker = 100, checkpoint = 200;
 	const uint64_t segment = 16 * 1024 * 1024;
 	const uint64_t original = 256 * 1024 * 1024;
@@ -89,6 +90,18 @@ main(void)
 											NULL, &target_end) == -1);
 	CHECK(ps_materializer_progress_boundary(256, 180, 100, 200, 256,
 											&target, NULL) == -1);
+	/* Overlap and repeated retries cannot end a pause or postpone escalation. */
+	CHECK(!ps_archive_pause_passed(&pause, 1024));
+	CHECK(ps_archive_pause_note(&pause, PS_PAUSE_LAG, 512, 32, 1000));
+	CHECK(!ps_archive_pause_note(&pause, PS_PAUSE_LAG, 512, 48, 60999));
+	CHECK(ps_archive_pause_note(&pause, PS_PAUSE_LAG, 512, 40, 61000));
+	CHECK(!ps_archive_pause_note(&pause, PS_PAUSE_LAG, 512, 40, 61001));
+	CHECK(ps_archive_pause_note(&pause, PS_PAUSE_NO_WATERMARK, 512, 0, 61002));
+	CHECK(ps_archive_pause_note(&pause, PS_PAUSE_REJECTED, 512, 36, 61003));
+	CHECK(pause.deferrals == 6 && pause.peak_lag == 48 && pause.start_ms == 1000);
+	CHECK(!ps_archive_pause_passed(&pause, 256));
+	CHECK(!ps_archive_pause_passed(&pause, 512));
+	CHECK(ps_archive_pause_passed(&pause, 513));
 	puts("archive policy tests passed");
 	return 0;
 }

@@ -191,7 +191,17 @@ row shows the *only* thing that varies is the binding — the pipeline is the sa
     limit was enabled.  All progress records carry the logical timeline, so a
     branch cannot inherit its parent's marker or latch.  PostgreSQL's archive
     retry loop resumes shipping when the marker selects the next release
-    checkpoint.  `pagestore_materializer_supervisor` now continuously drives
+    checkpoint.
+
+    Ordinary materializer backpressure logs its onset at LOG. While retries
+    remain blocked for the same reason the archiver warns once per minute.
+    Missing watermarks and exhausted recovery allowances warn immediately.
+    After a successful append crosses the blocked WAL position the archiver
+    logs elapsed milliseconds, deferrals and peak observed lag. Resending
+    earlier WAL bytes leaves the pause active. This accounting is local to
+    the archiver process and does not change archive limits or retry timing.
+
+    `pagestore_materializer_supervisor` now continuously drives
     checkpoint-to-marker progress for one provisioned worker, records owner and
     worker generations, fences duplicate owners, applies bounded retry, and
     replaces a crashed worker.  `materializer_smoke` provisions the pair and

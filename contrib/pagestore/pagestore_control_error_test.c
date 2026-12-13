@@ -8,7 +8,9 @@
 #define pagestore_localsvc_store_sync_timeout test_control_sync
 #define pagestore_slru_note_checkpoint_redo test_control_slru
 #define pagestore_publish_checkpoint_reader_snapshot test_control_snapshot
+#define pagestore_note_skipped_reader_fence test_control_skip
 #include "pagestore_control.c"
+#undef pagestore_note_skipped_reader_fence
 #undef pagestore_localsvc_obj_write_prepare_timeout
 #undef pagestore_localsvc_obj_write_post_timeout
 #undef pagestore_localsvc_admission_fence_active
@@ -17,15 +19,25 @@
 #undef pagestore_localsvc_store_sync_timeout
 #undef pagestore_slru_note_checkpoint_redo
 #undef pagestore_publish_checkpoint_reader_snapshot
+#include "pagestore_snapshot_job.h"
 #include "access/table.h"
 #include "storage/bufmgr.h"
 
 PG_FUNCTION_INFO_V1(pagestore_test_control_error);
 PG_FUNCTION_INFO_V1(pagestore_test_control_reclaimed);
+PG_FUNCTION_INFO_V1(pagestore_test_snapshot_queue);
 
 static bool injected_control_error;
 static int control_mode;
+static int control_skips;
 static int control_fence_ended, control_synced, control_fence_writes, control_snapshots;
+
+bool
+test_control_skip(void)
+{
+	control_skips++;
+	return false;
+}
 
 BlockNumber
 test_control_prepare(uint32 klass, const PageStoreRelKey *key, int timeout_ms)
@@ -127,6 +139,7 @@ pagestore_test_control_reclaimed(PG_FUNCTION_ARGS)
 {
 	bool ok;
 
+	control_skips = 0;
 	control_mode = 1;
 	control_fence_ended = control_synced = control_fence_writes = control_snapshots = 0;
 	ps_control_queue_head = 0;
@@ -137,7 +150,7 @@ pagestore_test_control_reclaimed(PG_FUNCTION_ARGS)
 	ps_control_queue[0].fence_token = 42;
 	ps_control_queue[0].writer_checkpoint = true;
 	ps_control_drain();
-	ok = ps_control_queue_count == 0 && control_fence_ended == 1 &&
+	ok = control_skips == 1 && ps_control_queue_count == 0 && control_fence_ended == 1 &&
 		control_synced == 1 && control_fence_writes == 0 && control_snapshots == 0;
 
 	control_mode = 2;
@@ -149,10 +162,48 @@ pagestore_test_control_reclaimed(PG_FUNCTION_ARGS)
 	ps_control_queue[0].image.checkPointCopy.redo = 100;
 	ps_control_queue[0].fence_token = 42;
 	ps_control_drain();
-	ok = ok && ps_control_queue_count == 1 &&
+	ok = ok && control_skips == 1 && ps_control_queue_count == 1 &&
 		ps_control_queue[0].fence_token == 42 && control_fence_ended == 0 &&
 		control_synced == 0 && control_fence_writes == 0 && control_snapshots == 0;
 	ps_control_queue_count = 0;
 	control_mode = 0;
 	PG_RETURN_BOOL(ok);
+}
+
+/* Exercise the same eligibility check and promotion used under the job lock. */
+Datum
+pagestore_test_snapshot_queue(PG_FUNCTION_ARGS)
+{
+	PagestoreReaderSnapshotJobShmem job = {0};
+	const int	segsize = 16 * 1024 * 1024;
+
+	job.generation = 1;
+	job.control.checkPointCopy.redo = 3 * segsize + 40;
+	job.control.checkPointCopy.ThisTimeLineID = 1;
+	job.pending_control.checkPointCopy = job.control.checkPointCopy;
+	job.pending_control.checkPointCopy.redo += segsize;
+	if (pagestore_snapshot_wal_obsolete(&job, false, 3, segsize))
+		PG_RETURN_BOOL(false);	/* missing WAL, no successor */
+	job.pending = true;
+	if (pagestore_snapshot_wal_obsolete(&job, true, 3, segsize) ||
+		pagestore_snapshot_wal_obsolete(&job, false, 2, segsize))
+		PG_RETURN_BOOL(false);	/* remote source or WAL still retained */
+	job.reserved_generation = 1;
+	if (pagestore_snapshot_wal_obsolete(&job, false, 3, segsize))
+		PG_RETURN_BOOL(false);
+	job.reserved_generation = 0;
+	job.pending_control.checkPointCopy.ThisTimeLineID = 2;
+	if (pagestore_snapshot_wal_obsolete(&job, false, 3, segsize))
+		PG_RETURN_BOOL(false);
+	job.pending_control.checkPointCopy.ThisTimeLineID = 1;
+	job.pending_control.checkPointCopy.redo = 3 * segsize + 80;
+	if (pagestore_snapshot_wal_obsolete(&job, false, 3, segsize))
+		PG_RETURN_BOOL(false);	/* successor also needs that segment */
+	job.pending_control.checkPointCopy.redo = 4 * segsize + 40;
+	if (!pagestore_snapshot_wal_obsolete(&job, false, 3, segsize))
+		PG_RETURN_BOOL(false);
+	pagestore_finish_snapshot_job(&job);
+	PG_RETURN_BOOL(job.completed_generation == 1 && job.generation == 2 &&
+				   job.failed_generation == 0 && !job.pending &&
+				   job.control.checkPointCopy.redo == 4 * segsize + 40);
 }
