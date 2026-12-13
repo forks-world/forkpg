@@ -759,7 +759,7 @@ ps_test_wal_reclaim_watch_count(uint32_t tl)
  * merge or prune" early return).  Used to prove idle maintenance performs no
  * compaction when nothing requested one. */
 static uint64_t ps_test_compaction_pass_count;
-static unsigned segment_gc_compaction_turn;
+static unsigned segment_gc_compaction_turns;
 static void (*compaction_unlocked_test_hook)(void *);
 static void *compaction_unlocked_test_hook_arg;
 static void (*control_prefetch_test_hook)(void *);
@@ -30527,7 +30527,7 @@ ps_core_close_impl(void)
 	int		join_rc;
 
 	__atomic_store_n(&core_opened, 0, __ATOMIC_RELEASE);
-	__atomic_store_n(&segment_gc_compaction_turn, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&segment_gc_compaction_turns, 0, __ATOMIC_RELEASE);
 
 	if (__atomic_load_n(&gc_remote_state, __ATOMIC_ACQUIRE) != 0)
 	{
@@ -30670,6 +30670,10 @@ typedef struct GcVerifiedLayer
 /* covers_mask is a uint32_t: one verification pass can safely cover 32
  * segments, while each unlink still yields and revalidates independently. */
 #define PS_GC_BATCH_SEGMENTS 32
+
+/* Bound the delay before ordinary segment GC gets another opportunity,
+ * even when layer merges lose races with writers or cannot make progress. */
+#define PS_GC_MAX_COMPACTION_TURNS 4
 
 typedef struct GcLayerIndex
 {
@@ -31809,7 +31813,7 @@ ps_core_maintenance_impl(void)
 	uint32_t selection_slot, selection_slots;
 	int			found = 0;
 	int			did = 0;
-	int			skip_segment_gc;
+	unsigned	compaction_turns;
 	bool		skipped_missing_segments = false;
 	int			defer_layer_gc = 0;
 	int			forkmeta_gc_scan_incomplete = 0;
@@ -32064,14 +32068,15 @@ ps_core_maintenance_impl(void)
 	 * the watermark stays present because its suffix may not be in a layer.
 	 * Shared segments can contain records from several timelines, so retain all
 	 * of them while any deletion awaits its filtered-rewrite phase. */
-	skip_segment_gc = !defer_layer_gc &&
-		__atomic_exchange_n(&segment_gc_compaction_turn, 0, __ATOMIC_ACQ_REL);
-	if (segment_gc_enabled && !skip_segment_gc && !timeline_delete_active() && ps_storage->seg_remove)
+	compaction_turns = defer_layer_gc ? 0 :
+		__atomic_exchange_n(&segment_gc_compaction_turns, 0, __ATOMIC_ACQ_REL);
+	if (segment_gc_enabled && !compaction_turns && !timeline_delete_active() && ps_storage->seg_remove)
 	{
 		uint32_t prepared_victim[MAX_SHARDS];
 		bool layers_prepared[MAX_SHARDS] = {false};
 		GcVerifiedSet verified[MAX_SHARDS] = {{0}};
 		uint32_t reclaimed_shard = UINT32_MAX;
+		unsigned reclaimed = 0;
 		bool batch_allowed = false;
 
 		for (uint32_t sh = 0; sh < ns; sh++)
@@ -32137,6 +32142,7 @@ ps_core_maintenance_impl(void)
 			if (found)
 			{
 				reclaimed_shard = sh;
+				reclaimed++;
 				batch_allowed = stable_debt;
 			}
 		}
@@ -32171,11 +32177,14 @@ ps_core_maintenance_impl(void)
 					ps_unlock_shard(sh - 1);
 				if (!next_done)
 					break;
+				reclaimed++;
 			}
 		}
 		for (uint32_t sh = 0; sh < ns; sh++)
 			gc_release_verified_set(&verified[sh]);
-		/* Give compaction a turn before another ordinary segment GC. */
+		/* A batch frees room for writers to produce several new layers.
+		 * Reserve one compaction opportunity per reclaimed segment, up to
+		 * a small bound. Count only successful steps of a partial batch. */
 		if (found)
 		{
 			int compact_due = 0;
@@ -32191,7 +32200,11 @@ ps_core_maintenance_impl(void)
 					}
 			ps_unlock_map();
 			if (compact_due)
-				__atomic_store_n(&segment_gc_compaction_turn, 1, __ATOMIC_RELEASE);
+			{
+				if (reclaimed > PS_GC_MAX_COMPACTION_TURNS)
+					reclaimed = PS_GC_MAX_COMPACTION_TURNS;
+				__atomic_store_n(&segment_gc_compaction_turns, reclaimed, __ATOMIC_RELEASE);
+			}
 			return 1;
 		}
 		/* Walking an already removed prefix needs no layer reads and does
@@ -32286,6 +32299,12 @@ ps_core_maintenance_impl(void)
 		int retry_budget = __atomic_load_n(&legacy_budget_retry_at[ftl][fsh], __ATOMIC_RELAXED) != 0;
 		int materialized;
 		uint64_t materialized_records = 0;
+
+		/* Keep one selection per tick and the existing round-robin cursor.
+		 * An empty scan forfeits the rest of the batch immediately. */
+		if (compaction_turns > 1)
+			__atomic_store_n(&segment_gc_compaction_turns, compaction_turns - 1,
+							 __ATOMIC_RELEASE);
 
 		/* Large local timelines and budget-deferred retries can select and
 		 * verify bounded inputs before legacy all-layer materialization. */
@@ -32434,7 +32453,7 @@ ps_core_maintenance_impl(void)
 			did = 1;
 	}
 
-	return did || skip_segment_gc;
+	return did || compaction_turns;
 }
 
 int
