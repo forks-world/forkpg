@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import math
 import os
@@ -22,6 +21,7 @@ from typing import Any
 
 import pagestore_artifact_schema as artifact_schema
 from pagestore_artifact_schema import ArtifactError
+from pagestore_materializer_lock import OwnerLock, OwnershipError, branch_window
 from pagestore_branch_fault import BranchFaultProbe
 
 
@@ -113,10 +113,6 @@ def validate_authority_path(authority_dir: Path) -> os.stat_result:
         if component.parent != component:
             pending.append((component.parent, False))
     return authority_stat
-
-
-class OwnershipError(RuntimeError):
-    pass
 
 
 class BranchPrepareError(RuntimeError):
@@ -362,6 +358,10 @@ class Config:
     def retention_authority_lock_file(self) -> Path:
         return self.retention_authority_dir / f"retention-owner-{self.retention_owner_id}.lock"
 
+    def materializer_window(self, online: bool):
+        return branch_window(self.retention_authority_lock_file, self.materializer_lock_file,
+                             online=online, timeout=self.progress_timeout_ms / 1000)
+
     @property
     def retention_authority_file(self) -> Path:
         return self.retention_authority_dir / f"retention-owner-{self.retention_owner_id}.json"
@@ -387,39 +387,6 @@ class Config:
     @property
     def retired_file(self) -> Path:
         return self.prepared_dir / "pagestore_branch.retired.json"
-
-
-class OwnerLock:
-    def __init__(self, path: Path, owner_name: str) -> None:
-        self.path = path
-        self.owner_name = owner_name
-        self.fd = -1
-
-    def acquire(self) -> None:
-        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            os.close(self.fd)
-            self.fd = -1
-            raise OwnershipError(f"another {self.owner_name} owns {self.path}") from error
-        payload = f"pid={os.getpid()}\noperation=branch_prepare\n".encode()
-        os.ftruncate(self.fd, 0)
-        os.lseek(self.fd, 0, os.SEEK_SET)
-        os.write(self.fd, payload)
-        os.fsync(self.fd)
-
-    def close(self) -> None:
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
-
-    def __enter__(self) -> OwnerLock:
-        self.acquire()
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
 
 
 class BranchPreparer:
@@ -2752,8 +2719,7 @@ class History:
         return retired
 
     def prune(self) -> list[int]:
-        with OwnerLock(self.template.retention_authority_lock_file, "retention owner authority"), \
-                OwnerLock(self.template.lock_file, "branch prepare"):
+        with OwnerLock(self.template.lock_file, "branch prepare"), self.template.materializer_window(True):
             return self.prune_locked()
 
     def next_capture(self) -> tuple[Config | None, int, int]:
@@ -2793,8 +2759,7 @@ class History:
         return min(delay, 1.0)
 
     def capture_due(self, watch: bool) -> float | None:
-        with OwnerLock(self.template.retention_authority_lock_file, "retention owner authority"), \
-                OwnerLock(self.template.lock_file, "branch prepare"):
+        with OwnerLock(self.template.lock_file, "branch prepare"), self.template.materializer_window(True):
             self.prune_locked()
             config, due, latest_fork = self.next_capture()
             if not config:
@@ -2808,8 +2773,7 @@ class History:
             if delay > 0:
                 return delay
             config.prepared_dir.mkdir(mode=0o700, exist_ok=True)
-            with OwnerLock(config.prepared_lock_file, "history directory"), \
-                    OwnerLock(config.materializer_lock_file, "materializer supervisor"):
+            with OwnerLock(config.prepared_lock_file, "history directory"):
                 receipt = BranchPreparer(config, online=True).capture_history()
                 print(json.dumps(receipt, sort_keys=True), flush=True)
             return 0 if watch else None
@@ -2898,30 +2862,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.check_config:
             print("ok")
             return 0
-        if compute and not prepare:
-            with OwnerLock(config.prepared_lock_file, "prepared artifact directory"):
-                print(json.dumps(compute.start(), sort_keys=True))
+        with OwnerLock(config.prepared_lock_file, "prepared artifact directory"):
+            if not compute or prepare:
+                with OwnerLock(config.lock_file, "branch prepare"), config.materializer_window(prepare):
+                    if history:
+                        selected = history.choose(preparer, args.at_lsn, instant)
+                        receipt = preparer.reuse_base(selected, preparer.read_journal(),
+                                                      args.at_lsn, shared=True, at_time=instant)
+                    else:
+                        receipt = preparer.execute(args.at_lsn, source)
+            # Installation and promotion need only the durable receipt.
+            print(json.dumps(compute.start() if compute else receipt, sort_keys=True))
             return 0
-        with OwnerLock(config.retention_authority_lock_file, "retention owner authority"):
-            with OwnerLock(config.lock_file, "branch prepare"):
-                with OwnerLock(config.prepared_lock_file, "prepared artifact directory"):
-                    try:
-                        with OwnerLock(
-                            config.materializer_lock_file,
-                            "materializer supervisor or branch prepare",
-                        ):
-                            if history:
-                                selected = history.choose(preparer, args.at_lsn, instant)
-                                receipt = preparer.reuse_base(selected, preparer.read_journal(),
-                                                              args.at_lsn, shared=True, at_time=instant)
-                            else:
-                                receipt = preparer.execute(args.at_lsn, source)
-                    except OwnershipError as error:
-                        raise OwnershipError(
-                            f"{error}; stop the materializer supervisor before preparing a branch"
-                        ) from error
-                    print(json.dumps(compute.start() if compute else receipt, sort_keys=True))
-                    return 0
     except OwnershipError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return EX_TEMPFAIL

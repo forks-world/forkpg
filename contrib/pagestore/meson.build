@@ -135,6 +135,11 @@ if host_system != 'windows'
     install_mode: 'rwxr-xr-x',
     rename: 'pagestore_branch_fault.py',
   )
+  install_data(
+    'pagestore_materializer_lock.py',
+    install_dir: dir_bin,
+    install_mode: 'rw-r--r--',
+  )
   # The layouts of both tools' JSON artifacts (schema numbers, checksums,
   # key sets), imported beside the installed tools like the fault helper.
   install_data(

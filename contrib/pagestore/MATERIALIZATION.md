@@ -222,10 +222,22 @@ durably increments `retention_generation` and passes both retention values as
 postmaster settings.  `--check-config` validates and prepares the runtime
 directories without taking ownership.
 
-The per-PGDATA nonblocking owner lock is stored at a fixed name in `data_dir`, so changing
-`state_dir` cannot create a second owner for the same worker.  Lock contention
-exits with status 75; invalid configuration exits with 78.  The lock contents
-are diagnostic only—the held `flock` is authoritative.
+The supervisor holds exclusive `.instance` locks in both PGDATA and the
+retention authority directory for its lifetime. Changing `state_dir` cannot
+create a second owner for the same worker. Lock contention exits with
+status 75 and invalid configuration exits with 78. Lock contents are
+diagnostic. The held `flock` is authoritative.
+
+The supervisor and online controller hold shared locks on the original
+`.lock` files. Older controllers and the serialized flow still require
+exclusive access. In both directories the matching `.maintenance` locks
+serialize supervisor polls with online operations. The controller waits up
+to `progress_timeout_ms` for an active poll. The supervisor skips busy polls
+and defers its progress checks while the controller owns the window. During
+that time the last published status can be stale. After a controller crash,
+a healthy paused worker reports `replay_paused`. Retry the controller with
+its original arguments to resolve the pause. The supervisor never resumes
+replay on the controller's behalf.
 
 Generation allocation and its lock are stored by owner ID in
 `retention_authority_dir`.  The controller must supply one shared durable
@@ -265,8 +277,8 @@ pagestore_branch_prepare --online --config branch.json
 This mode supports a WAL-only writer and one continuous recovery materializer.
 The writer keeps serving existing sessions, including transactions that span
 the fork. Checkpoints, WAL switches and archive backlog can still affect
-latency. Only materializer replay pauses. The controller still needs the
-supervisor lock and the retention authority. Use a fresh prepared directory
+latency. Only materializer replay pauses. A matching supervisor can stay
+running. Use a fresh prepared directory
 and child incarnation. The existing private-writer fields are required by the
 configuration schema but the controller never starts a private writer.
 
@@ -468,8 +480,8 @@ pagestore_branch_prepare --history history.json --watch
 `--snapshot` takes one snapshot immediately. `--watch` runs in the foreground
 and starts immediately on an empty pool. Subsequent captures wait for the
 configured interval after the last completion. The process releases the
-controller locks while sleeping and retries busy locks. Run the continuous
-materializer without a supervisor holding its lock during captures. Both
+controller locks while sleeping and retries busy locks. The continuous
+materializer can run under the matching supervisor during captures. Both
 commands try to finish an interrupted slot first. If recovery cannot prove
 the original cut, resolve that journal before continuing. By default, when full, the
 watcher reports exhaustion and exits successfully. A one-shot capture
@@ -703,7 +715,7 @@ prepared-receipt, materializer-resume, and normal-writer-restore transitions;
 bootstrap installation, page-store layer recovery, and GC are outside this
 slice.
 
-The controller serializes the complete branch boundary:
+The default serialized mode controls the complete branch boundary.
 
 1. Take a writer-PGDATA operation lock and the materializer supervisor's own
    PGDATA lock.  A live supervisor or another branch operation fails with exit

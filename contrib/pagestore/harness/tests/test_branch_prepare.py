@@ -725,6 +725,29 @@ class BranchPrepareTests(unittest.TestCase):
             2,
         )
 
+    def test_online_window_serializes_worker_and_authority_with_supervisor(self):
+        from pagestore_materializer_lock import maintenance, supervisor_ownership
+
+        config = MODULE.Config.load(self.write_config())
+        authority = config.retention_authority_lock_file
+        worker = config.materializer_lock_file
+        with supervisor_ownership(authority, worker) as owner:
+            owner.publish_owner(123, 4)
+            with self.assertRaises(MODULE.OwnershipError), config.materializer_window(False):
+                self.fail("serialized controller entered")
+            with config.materializer_window(True):
+                for pair in ((authority, self.root / "clone.lock"), (self.root / "other.lock", worker)):
+                    with self.assertRaises(MODULE.OwnershipError), maintenance(*pair):
+                        self.fail("supervisor entered during the cut")
+            self.assertEqual(worker.read_text(), "pid=123\nepoch=4\n")
+            with maintenance(authority, worker):
+                with self.assertRaises(MODULE.OwnershipError), config.materializer_window(True):
+                    self.fail("controller entered during a poll")
+        for path in (authority, worker):
+            with MODULE.OwnerLock(path, "legacy"), self.assertRaises(MODULE.OwnershipError), \
+                    config.materializer_window(True):
+                self.fail("online controller bypassed a legacy owner")
+
     def test_retention_set_lost_response_keeps_exact_drop_candidate(self):
         config = MODULE.Config.load(self.write_config())
         pin = {"present": False}

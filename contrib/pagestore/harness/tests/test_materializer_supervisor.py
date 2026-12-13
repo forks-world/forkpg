@@ -185,6 +185,54 @@ class SupervisorTests(unittest.TestCase):
                     MODULE.main(["--config", str(config_path)]), MODULE.EX_TEMPFAIL
                 )
 
+    def test_supervisor_excludes_legacy_and_duplicate_owners_while_idle(self):
+        config = MODULE.Config.load(self.write_config())
+        authority = config.retention_authority_lock_file
+        worker = config.lock_file
+        with MODULE.supervisor_ownership(authority, worker) as owner:
+            owner.publish_owner(123, 4)
+            for path in (authority, worker):
+                with self.assertRaises(MODULE.OwnershipError), MODULE.OwnerLock(path):
+                    self.fail("legacy owner entered")
+            for pair in ((authority, worker), (authority, self.root / "clone.lock"),
+                         (self.root / "other.lock", worker)):
+                with self.assertRaises(MODULE.OwnershipError), MODULE.supervisor_ownership(*pair):
+                    self.fail("duplicate supervisor entered")
+            self.assertEqual(worker.read_text(), "pid=123\nepoch=4\n")
+
+    def test_busy_maintenance_skips_worker_actions_and_restarts_lag_timer(self):
+        config = MODULE.Config.load(self.write_config())
+        supervisor = MODULE.Supervisor(config)
+        supervisor.poll_worker = mock.Mock(return_value=False)
+        supervisor.lag_started_at = 1
+        supervisor.last_online_restartpoint = (2, 1)
+        supervisor.interruptible_wait = mock.Mock(side_effect=lambda _: setattr(supervisor, "stop_requested", True))
+        with MODULE.maintenance(config.retention_authority_lock_file, config.lock_file):
+            self.assertEqual(supervisor.run(mock.Mock()), 0)
+        supervisor.poll_worker.assert_not_called()
+        self.assertIsNone(supervisor.lag_started_at)
+        self.assertIsNone(supervisor.last_online_restartpoint)
+
+    def test_paused_replay_preserves_crash_boundary_without_restart(self):
+        config = MODULE.Config.load(self.write_config())
+        supervisor = MODULE.Supervisor(config)
+        supervisor.progress_api_ready = True
+        supervisor.progress_schema = '"pg"'
+        supervisor.psql = mock.Mock(return_value="0/2|0/3|0/1|2|t")
+        supervisor.publish = mock.Mock()
+        supervisor.request_restartpoint = mock.Mock()
+        supervisor.restart_for_progress = mock.Mock()
+        supervisor.last_online_restartpoint = (2, 1)
+        supervisor.lag_started_at = 0
+        for now in (100, 200):
+            self.assertTrue(supervisor.observe_progress(now))
+        supervisor.publish.assert_called_with("replay_paused")
+        supervisor.request_restartpoint.assert_not_called()
+        supervisor.restart_for_progress.assert_not_called()
+        supervisor.psql.return_value = "0/2|0/3|0/1|2|f"
+        self.assertTrue(supervisor.observe_progress(201))
+        supervisor.publish.assert_called_with("replay_settling")
+
     def test_controller_authority_fences_a_cloned_pgdata(self):
         first = MODULE.Config.load(self.write_config())
         clone = self.root / "clone"
