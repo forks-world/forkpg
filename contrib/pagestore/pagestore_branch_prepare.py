@@ -377,6 +377,10 @@ class Config:
         return self.prepared_dir / "pagestore_branch.prepare.json"
 
     @property
+    def compute_file(self) -> Path:
+        return self.prepared_dir / "pagestore_branch.compute.json"
+
+    @property
     def prepared_lock_file(self) -> Path:
         return self.prepared_dir / ".pagestore-branch-prepare.lock"
 
@@ -2109,8 +2113,10 @@ class BranchPreparer:
             raise BranchPrepareError("a managed history base cannot be restaged")
         if target < parse_lsn(fork) or (target == parse_lsn(fork) and not existing.get("shared_wal")):
             raise BranchPrepareError("target must follow the online fork LSN")
-        self.require_fork_on_segment_boundary(fork)
         first_attempt = "target_lsn" not in existing
+        if first_attempt and os.path.lexists(self.config.compute_file):
+            raise BranchPrepareError("cannot restage a branch bound to a compute")
+        self.require_fork_on_segment_boundary(fork)
         if source:
             self.writer_extension_schema = self.extension_schema(self.writer_sql, "writer")
             self.validate_recovery_writer(private=False)
@@ -2315,6 +2321,188 @@ class BranchPreparer:
         if self.journal is None or self.journal.get("state") != "complete":
             raise BranchPrepareError("branch journal did not reach complete state")
         return dict(self.journal)
+
+
+class OnlineCompute:
+    """Publish a fresh local compute exactly once under the prepared-directory lock."""
+
+    def __init__(self, base: BranchPreparer, root: Path) -> None:
+        self.base = base
+        self.config = base.config
+        self.bin = self.config.pg_ctl.parent
+        if not root.is_absolute() or root.resolve() != root or not root.parent.is_dir():
+            raise ConfigError("use an absolute compute path under an existing real directory")
+        if not all(SAFE_POSTGRES_OPTION_PATH.fullmatch(str(p)) for p in (root, self.bin)):
+            raise ConfigError("unsafe compute or PostgreSQL program path")
+        for path in (self.config.prepared_dir, self.config.writer_data_dir,
+                     self.config.materializer_data_dir, self.config.retention_authority_dir,
+                     self.config.private_socket_dir):
+            if root == path.resolve() or root in path.resolve().parents or path.resolve() in root.parents:
+                raise ConfigError("compute directory must be disjoint from controller and parent paths")
+        self.root = root
+        self.data = root / "data"
+        self.socket = root / "socket"
+        if len(os.fsencode(self.socket / ".s.PGSQL.5432")) >= 104:
+            raise ConfigError("compute path is too long for a private Unix socket")
+        if os.path.lexists(root) and not os.path.lexists(self.config.compute_file):
+            raise ConfigError("a new compute requires an unused destination")
+
+    @staticmethod
+    def read_binding(path: Path) -> dict[str, Any]:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise BranchPrepareError("compute binding must be a regular file")
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict) or value.get("crc32") != artifact_schema.artifact_crc(value):
+            raise BranchPrepareError("invalid compute binding checksum")
+        if (not isinstance(value.get("system_id"), str)
+                or not re.fullmatch(r"[0-9]{1,20}", value["system_id"])):
+            raise BranchPrepareError("invalid compute system identifier")
+        return value
+
+    @staticmethod
+    def bind(path: Path, identity: dict[str, Any], state: str) -> None:
+        binding = dict(identity, state=state)
+        atomic_write_json(path, dict(binding, crc32=artifact_schema.artifact_crc(binding)))
+
+    def writer_settings(self, receipt: dict[str, Any]) -> dict[str, Any]:
+        self.base.validate_completed_materialization(receipt["fork_lsn"])
+        settings = json.loads(last_output_line(self.base.writer_sql(
+            """SELECT json_build_object(
+                'shm', current_setting('pagestore.localsvc_shm'),
+                'system_id', (pg_control_system()).system_identifier::text,
+                'segsize', pg_size_bytes(current_setting('wal_segment_size')),
+                'track_commit_timestamp', current_setting('track_commit_timestamp'),
+                'max_connections', current_setting('max_connections')::integer,
+                'max_worker_processes', current_setting('max_worker_processes')::integer,
+                'max_wal_senders', current_setting('max_wal_senders')::integer,
+                'max_locks_per_transaction', current_setting('max_locks_per_transaction')::integer)
+               WHERE NOT pg_is_in_recovery() AND current_setting('data_directory') = """
+            + sql_literal(str(self.config.writer_data_dir)))))
+        if (not re.fullmatch(r"/[A-Za-z0-9_.-]+", settings["shm"])
+                or not settings["system_id"].isdigit()
+                or settings["track_commit_timestamp"] not in ("on", "off")
+                or parse_lsn(receipt["fork_lsn"]) % settings["segsize"]):
+            raise BranchPrepareError("invalid online bootstrap settings")
+        return settings
+
+    def install(self, staging: Path, receipt: dict[str, Any], settings: dict[str, Any]) -> None:
+        cfg = self.config
+        data = staging / "data"
+        (staging / "socket").mkdir(mode=0o700)
+        for path in (data, staging / "scratch"):
+            self.base.command([str(self.bin / "initdb"), "-D", str(path), "-U", cfg.user,
+                               "--auth-local=trust", "--auth-host=reject",
+                               f"--wal-segsize={settings['segsize'] // (1024 * 1024)}"])
+        common = ["--shm", settings["shm"], "--timeline", str(cfg.new_timeline),
+                  "--incarnation", str(cfg.new_incarnation)]
+        self.base.command([str(self.bin / "pagestore_control_restore"), *common,
+                           "--lsn", receipt["checkpoint_redo_lsn"], "--archive-bootstrap", str(data)])
+        # Only the unrelated segments of this fresh, private initdb may be removed.
+        for path in (data / "pg_wal").iterdir():
+            if WAL_FILE_NAME.fullmatch(path.name):
+                path.unlink()
+        install = self.base.extension_function(self.base.writer_extension_schema,
+                                                "pagestore_install_prepared_branch_bootstrap")
+        args = [sql_literal(str(cfg.prepared_dir)), sql_literal(str(data)),
+                str(cfg.new_timeline), str(cfg.parent_timeline),
+                *(sql_literal(receipt[k]) for k in ("checkpoint_redo_lsn", "recovery_lsn", "fork_lsn"))]
+        self.base.writer_sql(f"SELECT {install}({', '.join(args)})")
+        restore = [str(self.bin / "pagestore_walrestore"), *common, "--segsize", str(settings["segsize"])]
+        if "target_lsn" in receipt:
+            restore.extend(["--end-lsn", receipt["target_lsn"]])
+        target = receipt.get("target_record_lsn", receipt["recovery_lsn"])
+        with (data / "postgresql.conf").open("a", encoding="utf-8") as conf:
+            conf.write(f"""
+shared_preload_libraries = 'pagestore'
+pagestore.backend = 'localsvc'
+pagestore.localsvc_shm = '{settings["shm"]}'
+pagestore.route_all = on
+pagestore.timeline = {cfg.new_timeline}
+pagestore.walredo_datadir = '{self.root / "scratch"}'
+io_method = sync
+archive_mode = off
+listen_addresses = ''
+port = 5432
+unix_socket_directories = '{self.socket}'
+unix_socket_permissions = 0700
+restore_command = '{' '.join(restore)} %f %p'
+recovery_target_lsn = '{target}'
+recovery_target_inclusive = on
+recovery_target_action = 'promote'
+""")
+            for name in ("track_commit_timestamp", "max_connections", "max_worker_processes",
+                         "max_wal_senders", "max_locks_per_transaction"):
+                conf.write(f"{name} = {settings[name]}\n")
+        (data / "recovery.signal").touch()
+        self.base.command([str(self.bin / "initdb"), "--sync-only", "-D", str(data)])
+
+    def start(self) -> dict[str, Any]:
+        receipt = self.base.read_journal()
+        if (not self.base.online or not receipt or receipt["state"] != "complete"
+                or receipt["intent"] or "history_ready_at" in receipt):
+            raise BranchPrepareError("start requires a complete online child outside the history pool")
+        for key in ("checkpoint_redo_lsn", "recovery_lsn", "fork_lsn", "target_lsn", "target_record_lsn"):
+            if key in receipt and (not isinstance(receipt[key], str) or
+                                   not re.fullmatch(r"[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}", receipt[key])):
+                raise BranchPrepareError("invalid boot LSN")
+        cfg = self.config
+        identity = dict(schema=1, root=str(self.root), identity=self.base.config_identity(),
+                        receipt_crc32=receipt["crc32"])
+        claim = cfg.compute_file
+        binding = self.read_binding(claim) if os.path.lexists(claim) else None
+        if binding:
+            if (any(binding.get(k) != v for k, v in identity.items())
+                    or binding.get("state") not in ("publishing", "published")):
+                raise BranchPrepareError("branch is bound to another compute or recovery point")
+            identity["system_id"] = binding["system_id"]
+        if not os.path.lexists(self.root):
+            if binding and binding["state"] == "published":
+                raise BranchPrepareError("published compute is missing, refusing to recreate a writable branch")
+            settings = self.writer_settings(receipt)
+            if binding and identity["system_id"] != settings["system_id"]:
+                raise BranchPrepareError("writer identity changed during installation")
+            identity["system_id"] = settings["system_id"]
+            with tempfile.TemporaryDirectory(prefix=".branch-", dir=self.root.parent) as tmp:
+                staging = Path(tmp)
+                self.install(staging, receipt, settings)
+                self.bind(staging / "compute.json", identity, "published")
+                self.bind(claim, identity, "publishing")
+                if os.path.lexists(self.root):
+                    raise BranchPrepareError("compute destination appeared during installation")
+                os.rename(staging, self.root)
+        elif not binding:
+            raise BranchPrepareError("refusing to adopt an existing compute directory")
+        for path in (self.root, self.data, self.socket, self.root / "scratch"):
+            info = path.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                raise BranchPrepareError(f"invalid private compute directory {path}")
+        installed = self.read_binding(self.root / "compute.json")
+        if {k: v for k, v in installed.items() if k != "crc32"} != dict(identity, state="published"):
+            raise BranchPrepareError("compute identity differs from branch receipt")
+        if not binding or binding["state"] == "publishing":
+            parent_fd = os.open(self.root.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+            self.bind(claim, identity, "published")
+        if not self.base.server_running(self.data):
+            self.base.pg_ctl(self.data, "-l", str(self.root / "postgres.log"), "-w", "start")
+
+        def ready() -> bool:
+            return self.base.psql(str(self.socket), 5432,
+                "SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean"
+                " AND current_setting('pagestore.route_all')::boolean"
+                f" AND current_setting('pagestore.timeline')::integer = {cfg.new_timeline}"
+                " AND current_setting('data_directory') = " + sql_literal(str(self.data))
+                + " AND (pg_control_system()).system_identifier::text = "
+                + sql_literal(identity["system_id"])) == "t"
+
+        self.base.wait_until("writable branch promotion", ready)
+        return dict(data_dir=str(self.data), host=str(self.socket), port=5432,
+                    database=cfg.database, user=cfg.user, timeline=cfg.new_timeline,
+                    incarnation=cfg.new_incarnation, target_lsn=receipt.get("target_lsn", receipt["fork_lsn"]))
 
 
 @dataclass(frozen=True)
@@ -2659,6 +2847,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="stage WAL through a record end on an unused completed online branch")
     parser.add_argument("--online", action="store_true",
                         help="leave the WAL-only writer running and prepare on the paused materializer")
+    parser.add_argument("--start-branch", type=Path, metavar="DIR",
+                        help="install and start an online child, or resume its existing private compute")
     parser.add_argument(
         "--verify-seed-against-materializer", action="store_true",
         help="compare every seeded SLRU page with the materializer's, which recovery "
@@ -2680,7 +2870,7 @@ def main(argv: list[str] | None = None) -> int:
         if instant and not history:
             raise ConfigError("--at-time requires --history")
         if args.snapshot or args.watch or args.prune:
-            if (not history or args.config or args.at_lsn or instant or args.from_base or args.online
+            if (not history or args.config or args.at_lsn or instant or args.from_base or args.online or args.start_branch
                     or args.verify_seed_against_materializer):
                 raise ConfigError("use --history PATH with --snapshot, --watch or --prune alone")
             if args.prune and history.retention_seconds is None:
@@ -2699,8 +2889,18 @@ def main(argv: list[str] | None = None) -> int:
         source = Config.load(args.from_base) if args.from_base else None
         if source and not args.at_lsn:
             raise BranchPrepareError("--from-base requires --at-lsn")
+        prepare = args.online or args.at_lsn is not None or instant is not None
+        preparer = BranchPreparer(config, args.verify_seed_against_materializer,
+                                  online=prepare or args.start_branch is not None)
+        compute = OnlineCompute(preparer, args.start_branch) if args.start_branch else None
+        if compute and not prepare and args.verify_seed_against_materializer:
+            raise ConfigError("seed verification requires preparation")
         if args.check_config:
             print("ok")
+            return 0
+        if compute and not prepare:
+            with OwnerLock(config.prepared_lock_file, "prepared artifact directory"):
+                print(json.dumps(compute.start(), sort_keys=True))
             return 0
         with OwnerLock(config.retention_authority_lock_file, "retention owner authority"):
             with OwnerLock(config.lock_file, "branch prepare"):
@@ -2710,23 +2910,18 @@ def main(argv: list[str] | None = None) -> int:
                             config.materializer_lock_file,
                             "materializer supervisor or branch prepare",
                         ):
-                            preparer = BranchPreparer(
-                                config, args.verify_seed_against_materializer,
-                                online=args.online or args.at_lsn is not None or instant is not None
-                            )
-
                             if history:
                                 selected = history.choose(preparer, args.at_lsn, instant)
                                 receipt = preparer.reuse_base(selected, preparer.read_journal(),
                                                               args.at_lsn, shared=True, at_time=instant)
                             else:
                                 receipt = preparer.execute(args.at_lsn, source)
-                            print(json.dumps(receipt, sort_keys=True))
-                            return 0
                     except OwnershipError as error:
                         raise OwnershipError(
                             f"{error}; stop the materializer supervisor before preparing a branch"
                         ) from error
+                    print(json.dumps(compute.start() if compute else receipt, sort_keys=True))
+                    return 0
     except OwnershipError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return EX_TEMPFAIL

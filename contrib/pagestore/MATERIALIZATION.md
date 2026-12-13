@@ -312,6 +312,51 @@ isolated child writes and child restart. A distributed vendor must enforce
 exclusive publication and an exact replay frontier at the owner before it
 can support this operation through the same local interface.
 
+### Start a writable online child
+
+Use the same PostgreSQL build for both sides, with `initdb`,
+`pagestore_control_restore` and `pagestore_walrestore` beside the configured
+`pg_ctl`. Run as the PostgreSQL OS user. The example uses the database and
+role `postgres`. Choose a short, unused absolute path under an existing
+directory, separate from the parent, authority and preparation directories.
+Use letters, digits, periods, underscores and hyphens in path components.
+
+```sh
+root=/var/tmp/branch-42
+pagestore_branch_prepare --online --config branch.json --start-branch "$root"
+psql -h "$root/socket" -p 5432 -U postgres -d postgres
+pg_ctl -D "$root/data" -m fast -w stop
+pagestore_branch_prepare --config branch.json --start-branch "$root"
+```
+
+The first command prepares, installs and promotes a child at the new switch
+boundary. To choose a later point, reserve the child **without** starting it
+and add `--start-branch` to the final `--at-lsn` command below. The same
+option works with `--from-base` or with a retained snapshot, for example
+
+```sh
+pagestore_branch_prepare --history history.json --config other-child.json \
+    --at-time 2026-01-15T12:00:00Z --start-branch /var/tmp/branch-43
+```
+
+The controller prints a JSON endpoint after verifying the system identifier,
+data directory, routed timeline and writable state. The original receipt
+stays in `prepared_dir`. Each child has its own private Unix socket directory
+and no TCP listener. The root also holds `data`, redo `scratch` and
+`postgres.log`. The first install needs the running parent and pagestored.
+Later starts use the installed cluster and pagestored. Keep the controller
+configuration, directories and bindings intact.
+
+The controller stages a fresh cluster, records a `publishing` claim in
+`pagestore_branch.compute.json`, renames the staged directory into place,
+syncs its parent and marks it `published` before starting PostgreSQL.
+After interruption retry with the same arguments. For a completed receipt
+use the last command in the first example to start or reconnect. It checks
+the installed `compute.json` against the claim and receipt. A missing
+published compute, a new destination or a different target fails closed.
+History pool entries cannot run as writable children. These checks cover
+one controller directory. Keep other computes off the child timeline.
+
 ### Recover an online branch to a later record end
 
 Reserve a fresh child with `--online` before the desired point in history.

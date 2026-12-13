@@ -1670,6 +1670,69 @@ class BranchPrepareTests(unittest.TestCase):
                 with self.assertRaises(MODULE.BranchPrepareError):
                     prep.read_journal()
 
+    def test_compute_refuses_incomplete_receipts_history_and_existing_data(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        root = self.root / "compute"
+        compute = MODULE.OnlineCompute(prep, root)
+        for update in (dict(state="prepared"), dict(history_ready_at=100)):
+            self.history_receipt(prep, **update)
+            with self.assertRaisesRegex(MODULE.BranchPrepareError, "complete online child"):
+                compute.start()
+        self.assertFalse(root.exists())
+        for bad in (Path("relative"), config.writer_data_dir / "compute",
+                    config.prepared_dir / "compute", self.root / "unsafe dir"):
+            with self.assertRaises(MODULE.ConfigError):
+                MODULE.OnlineCompute(prep, bad)
+        root.mkdir()
+        with self.assertRaisesRegex(MODULE.ConfigError, "unused destination"):
+            MODULE.OnlineCompute(prep, root)
+
+    def test_compute_retries_publication_without_reinstalling_or_retargeting(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        self.history_receipt(prep)
+        root = self.root / "compute"
+        compute = MODULE.OnlineCompute(prep, root)
+        compute.writer_settings = mock.Mock(return_value={"system_id": "42"})
+
+        def install(staging, *_):
+            for name in ("data", "socket", "scratch"):
+                (staging / name).mkdir(mode=0o700)
+
+        compute.install = mock.Mock(side_effect=install)
+        prep.server_running = mock.Mock(return_value=True)
+        prep.psql = mock.Mock(return_value="t")
+        original = compute.bind
+
+        def lost_reply(path, identity, state):
+            if path == config.compute_file and state == "published":
+                raise OSError("lost reply")
+            original(path, identity, state)
+
+        with mock.patch.object(compute, "bind", side_effect=lost_reply), \
+                self.assertRaisesRegex(OSError, "lost reply"):
+            compute.start()
+        self.assertTrue(root.is_dir())
+        endpoint = compute.start()
+        self.assertEqual(endpoint["data_dir"], str(root / "data"))
+        self.assertEqual(compute.start(), endpoint)
+        compute.install.assert_called_once()
+        compute.writer_settings.assert_called_once()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "another compute"):
+            MODULE.OnlineCompute(prep, self.root / "duplicate").start()
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "cannot restage"):
+            prep.execute("0/60")
+        root.rename(self.root / "moved")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "missing"):
+            compute.start()
+        original(config.compute_file, {}, "published")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "system identifier"):
+            compute.start()
+        config.compute_file.write_text("{}")
+        with self.assertRaisesRegex(MODULE.BranchPrepareError, "checksum"):
+            compute.start()
+
     def test_exact_target_requires_an_unused_online_base_and_valid_bounds(self):
         config = MODULE.Config.load(self.write_config())
         prep = MODULE.BranchPreparer(config, online=True)

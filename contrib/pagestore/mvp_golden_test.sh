@@ -71,7 +71,7 @@ RWP=("$BIN/psql" -h "$PRIVATE_SOCKET" -p "$PRIVATE_PORT" -U postgres -tA -v ON_E
 
 cleanup()
 {
-	for sibling in "$TMPROOT"/sibling-*/postmaster.pid; do
+	for sibling in "$TMPROOT"/sibling-*/data/postmaster.pid "$TMPROOT"/compute/data/postmaster.pid; do
 		[ ! -f "$sibling" ] || "$BIN/pg_ctl" -D "${sibling%/*}" -m immediate -w stop >/dev/null 2>&1 || true
 	done
 	"$BIN/pg_ctl" -D "$BRANCH" -m immediate -w stop >/dev/null 2>&1 || true
@@ -95,6 +95,7 @@ fail()
 	tail -40 "$MATERIALIZER/materializer.log" 2>/dev/null || true
 	echo "branch log:"
 	tail -40 "$BRANCH/branch.log" 2>/dev/null || true
+	tail -30 "$TMPROOT"/compute/postgres.log "$TMPROOT"/sibling-*/postgres.log 2>/dev/null || true
 	echo "daemon/import log:"
 	tail -40 "$TMPROOT/daemon.log" "$TMPROOT/import.log" 2>/dev/null || true
 	exit 1
@@ -943,7 +944,6 @@ wait_materializer_note 2 after_fork ||
 	fail "post-fork parent page was not store-visible after restart"
 echo "ok   - parent advanced and was durably materialized beyond the child fork"
 
-restore_options=
 if [ -n "$AT_LSN" ]; then
 	mkdir -m 700 "$TMPROOT/stage-fault" || fail "staging fault setup"
 	printf 'arm\n' >"$TMPROOT/stage-fault/arm"
@@ -972,7 +972,6 @@ if [ -n "$AT_LSN" ]; then
 		"$TMPROOT/short-wal" >"$TMPROOT/short.log" 2>&1
 	assert_eq "$?" 126 "restore refuses to zero-fill a missing WAL byte before the bound"
 	[ ! -e "$TMPROOT/short-wal" ] || fail "restore left a short WAL file"
-	restore_options="--end-lsn $target_lsn"
 	echo "ok   - staged exact WAL end $target_lsn from $fork_lsn (last record $target_record)"
 fi
 
@@ -1022,15 +1021,17 @@ archive_mode = off
 listen_addresses = '127.0.0.1'
 port = $BPORT
 track_commit_timestamp = on
-restore_command = '$WALRESTORE --shm $SHM --timeline $timeline --incarnation 1 --segsize $branch_wal_segment_size $restore_options %f %p'
-recovery_target_lsn = '${target_record:-$checkpoint_lsn}'
+restore_command = '$WALRESTORE --shm $SHM --timeline $timeline --incarnation 1 --segsize $branch_wal_segment_size %f %p'
+recovery_target_lsn = '$checkpoint_lsn'
 recovery_target_inclusive = on
 recovery_target_action = 'promote'
 EOF
 touch "$BRANCH/recovery.signal"
 
 }
-prepare_branch_cluster 1
+if [ "$ONLINE" != --online ]; then
+	prepare_branch_cluster 1
+fi
 
 # Exercise the portable installer in a real writer backend.  Its process exits
 # at the named boundary; the target remains offline until an unarmed retry.
@@ -1043,7 +1044,16 @@ install_branch_bootstrap()
 		'$fork_lsn');"
 }
 if [ "$ONLINE" = --online ]; then
-	install_branch_bootstrap >/dev/null || fail "online portable install failed"
+	BRANCH="$TMPROOT/compute/data"
+	BP=("$BIN/psql" -h "$TMPROOT/compute/socket" -p 5432 -U postgres -tA -v ON_ERROR_STOP=1)
+	start_child=("$BRANCHPREP" --config "$BRANCH_CONFIG" --start-branch "$TMPROOT/compute")
+	"${start_child[@]}" >"$TMPROOT/endpoint.json" || fail "online compute launch failed"
+	"${start_child[@]}" >"$TMPROOT/again.json" || fail "live compute retry failed"
+	cmp "$TMPROOT/endpoint.json" "$TMPROOT/again.json" || fail "compute retry changed its endpoint"
+	if "$BRANCHPREP" --config "$BRANCH_CONFIG" --start-branch "$TMPROOT/duplicate" >/dev/null 2>&1; then
+		fail "controller started a second writer on the same timeline"
+	fi
+	[ ! -e "$TMPROOT/duplicate" ] || fail "second compute created a directory"
 else
 for install_phase in after_maps after_slru_remove before_manifest after_manifest; do
 	install_control="$TMPROOT/install-$install_phase"
@@ -1115,10 +1125,9 @@ for install_phase in after_maps after_slru_remove before_manifest after_manifest
 		"$install_control/before.json" || fail "install retry changed its source or control"
 	echo "ok   - portable bootstrap crash/retry: $install_phase"
 done
-fi
-
 "$BIN/pg_ctl" -D "$BRANCH" -l "$BRANCH/branch.log" -w start >/dev/null 2>&1 ||
 	fail "independent branch compute did not boot"
+fi
 wait_branch_promotion || fail "portable branch recovery did not promote"
 assert_eq "$("${BP[@]}" -c "SELECT pg_is_in_recovery();")" "f" \
 	"portable branch recovery promoted from the prepared checkpoint"
@@ -1139,8 +1148,14 @@ assert_eq "$("${BP[@]}" -c "SELECT pagestore_ext.pagestore_shipped_wal_lsn();")"
 "${BP[@]}" -c "INSERT INTO mvp_golden VALUES (3, 'branch_local'); CHECKPOINT;" \
 	>/dev/null || fail "branch could not write on its own timeline"
 echo "pagestore.startup_ancestry_timeout = '90s'" >> "$BRANCH/postgresql.conf"
-"$BIN/pg_ctl" -D "$BRANCH" -m fast -w restart >/dev/null 2>&1 ||
-	fail "branch compute restart failed"
+if [ "$ONLINE" = --online ]; then
+	"$BIN/pg_ctl" -D "$BRANCH" -m immediate -w stop >/dev/null 2>&1 || fail "stop child before crash recovery"
+	"${start_child[@]}" >"$TMPROOT/restarted.json" || fail "branch compute crash recovery failed"
+	cmp "$TMPROOT/endpoint.json" "$TMPROOT/restarted.json" || fail "restart changed branch identity"
+else
+	"$BIN/pg_ctl" -D "$BRANCH" -m fast -w restart >/dev/null 2>&1 ||
+		fail "branch compute restart failed"
+fi
 assert_eq "$("${BP[@]}" -c "SELECT current_setting('pagestore.startup_ancestry_timeout');")" \
 	"90s" "branch startup ancestry timeout is configurable"
 assert_eq "$("${BP[@]}" -c "SELECT note FROM mvp_golden WHERE id=3;")" \
@@ -1161,12 +1176,11 @@ if [ -n "$AT_LSN" ]; then
 	exercise_sibling()
 	{
 		local timeline=$1 target=$2
-		local BRANCH="$TMPROOT/sibling-$timeline" BRANCH_SCRATCH="$TMPROOT/scratch-$timeline"
+		local root="$TMPROOT/sibling-$timeline"
+		local BRANCH="$root/data"
 		local PREPARED="$TMPROOT/prepared-$timeline" config="$TMPROOT/child-$timeline.json"
-		local BPORT target_record restore_options="--end-lsn $target"
 		local -a BP cmd
-		BPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-		BP=("$BIN/psql" -h 127.0.0.1 -p "$BPORT" -U postgres -tA -v ON_ERROR_STOP=1)
+		BP=("$BIN/psql" -h "$root/socket" -p 5432 -U postgres -tA -v ON_ERROR_STOP=1)
 		python3 - "$BRANCH_CONFIG" "$PREPARED" "$timeline" >"$config" <<'PYCFG'
 import json, sys
 with open(sys.argv[1]) as f:
@@ -1212,7 +1226,6 @@ PYCFG
 			assert_eq "$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target_time"])' <"$config.out")" \
 				"$target" "receipt preserves the requested UTC timestamp"
 			target=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target_lsn"])' <"$config.out")
-			restore_options="--end-lsn $target"
 		fi
 		if [ -n "$HISTORY" ] && [ "$timeline" = 2 ]; then
 			assert_eq "$("$BRANCHPREP" --history "$rolling" --prune)" '{"retired": [10]}' \
@@ -1231,17 +1244,13 @@ PYCFG
 		fi
 		"${cmd[@]}" >"$config.retry" || fail "sibling retry failed"
 		cmp "$config.out" "$config.retry" || fail "retry changed the sibling receipt"
-		target_record=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["target_record_lsn"])' <"$config.out")
 		if [ -n "$HISTORY" ]; then
 			local checkpoint_redo checkpoint_lsn fork_lsn chosen
 			read -r checkpoint_redo checkpoint_lsn fork_lsn chosen < <(
 				python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["shared_wal"]; print(j["checkpoint_redo_lsn"],j["recovery_lsn"],j["fork_lsn"],j["source_identity"]["new_timeline"])' <"$config.out")
 			assert_eq "$chosen" "$((timeline == 2 ? 10 : 11))" "newest history snapshot at or before target $target"
 		fi
-		prepare_branch_cluster "$timeline"
-		install_branch_bootstrap "$timeline" >/dev/null || fail "sibling install failed"
-		"$BIN/pg_ctl" -D "$BRANCH" -l "$BRANCH/branch.log" -w start >/dev/null 2>&1 ||
-			fail "sibling $timeline did not boot"
+		"${cmd[@]}" --start-branch "$root" >"$config.endpoint" || fail "sibling $timeline did not boot"
 		wait_branch_promotion || fail "sibling failed to promote"
 		assert_eq "$("${BP[@]}" -c "SELECT pagestore_ext.pagestore_shipped_wal_lsn()")" "$target" "sibling has an exact WAL boundary"
 		assert_eq "$("${BP[@]}" -c "SELECT count(*) FROM mvp_golden WHERE id=3")" 0 "sibling excludes source-local writes"
