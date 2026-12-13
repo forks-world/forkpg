@@ -204,6 +204,9 @@ typedef enum PsOpcode
 	PS_OP_ARCHIVE_PROGRESS_ACTIVATE, /* activate only after segment flush proof */
 	PS_OP_WAL_TIME_LOOKUP,		/* optional, verified branch WAL prefix */
 	PS_OP_WAL_TIME_ADD,
+	PS_OP_WAL_TIME_TRACK,		/* register a verified online snapshot */
+	PS_OP_WAL_TIME_SOURCE,		/* active switch for the segment archiver */
+	PS_OP_WAL_TIME_FLUSH,		/* checkpoint the sparse index after a scan */
 } PsOpcode;
 
 typedef enum PsTimelineState
@@ -388,6 +391,7 @@ typedef struct PsWalIndexEntry
 #define PS_RETIRE_HISTORY UINT32_C(0x48524554)
 #define PS_FRONTEND_CAP_RETIRE_HISTORY (UINT32_C(1) << 12)
 #define PS_FRONTEND_CAP_WAL_TIME_INDEX (UINT32_C(1) << 13)
+#define PS_FRONTEND_CAP_WAL_TIME_ARCHIVE (UINT32_C(1) << 14)
 #define PS_FRONTEND_CAP_REUSE_BASE (UINT32_C(1) << 10)
 #define PS_FRONTEND_CAP_BRANCH_SEQ (UINT32_C(1) << 1)
 #define PS_FRONTEND_CAP_ATOMIC_PINS (UINT32_C(1) << 2)
@@ -404,7 +408,10 @@ typedef struct PsWalIndexEntry
  * decoder after verifying the entire prefix from the snapshot switch.
  * LOOKUP sets end_lsn and max_time to inclusive upper bounds (INT64_MAX
  * for an exact LSN scan). result = 1 returns a matching point in data.
- * Times are signed microseconds since the PostgreSQL epoch.
+ * TRACK and FLUSH use only system_id, switch_lsn and fork_lsn. SOURCE
+ * supplies system_id and the completed segment end and returns the
+ * tracked switch and fork if there is work. All three are optional under
+ * WAL_TIME_ARCHIVE. Times are signed microseconds since the PostgreSQL epoch.
  */
 typedef struct PsWalTimePoint
 {

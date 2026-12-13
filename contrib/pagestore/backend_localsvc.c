@@ -2245,25 +2245,35 @@ pagestore_localsvc_walidx_commit(uint64 start_lsn, uint64 end_lsn)
 
 /* An older owner or an unavailable cache just costs a sequential scan. */
 bool
-pagestore_localsvc_wal_time_point(PsWalTimePoint *point, bool publish)
+pagestore_localsvc_wal_time_point(PsWalTimePoint *point, PsOpcode op)
 {
 	PsChannel  *ch = ls_chan();
 	PsWalTimePoint reply;
+	uint32		cap = op == PS_OP_WAL_TIME_LOOKUP || op == PS_OP_WAL_TIME_ADD ?
+		PS_FRONTEND_CAP_WAL_TIME_INDEX : PS_FRONTEND_CAP_WAL_TIME_ARCHIVE;
 
-	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_WAL_TIME_INDEX))
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & cap))
 		return false;
-	ch->opcode = publish ? PS_OP_WAL_TIME_ADD : PS_OP_WAL_TIME_LOOKUP;
+	ch->opcode = op;
 	ch->timeline = (uint32) localsvc_timeline;
 	ch->incarnation = ls_expected_incarnation(ch->timeline);
 	ch->datalen = sizeof(*point);
 	memcpy(ch->data, point, sizeof(*point));
 	if (ls_exec_wait(ch, 0) != PS_STATUS_OK || ch->result != 1)
 		return false;
-	if (publish)
+	if (op != PS_OP_WAL_TIME_LOOKUP && op != PS_OP_WAL_TIME_SOURCE)
 		return true;
 	if (ch->datalen != sizeof(reply))
 		return false;
 	memcpy(&reply, ch->data, sizeof(reply));
+	if (op == PS_OP_WAL_TIME_SOURCE)
+	{
+		if (reply.system_id != point->system_id || !reply.switch_lsn ||
+			reply.switch_lsn >= reply.fork_lsn || reply.fork_lsn >= point->end_lsn)
+			return false;
+		*point = reply;
+		return true;
+	}
 	if (reply.system_id != point->system_id || reply.switch_lsn != point->switch_lsn ||
 		reply.fork_lsn != point->fork_lsn || reply.start_lsn < point->fork_lsn ||
 		reply.end_lsn <= reply.start_lsn || reply.end_lsn > point->end_lsn ||

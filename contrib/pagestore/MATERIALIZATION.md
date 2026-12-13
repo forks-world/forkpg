@@ -491,11 +491,18 @@ The preceding record end becomes the exact LSN target. Concurrent
 transactions can finish out of timestamp order, so this selects a WAL
 prefix. It requires no commit timestamp tracking.
 
-With `pagestore.wal_time_index` enabled (the default), a cold scan builds
-a sparse index in pagestored. Timestamp resolution and exact LSN staging
-both publish verified record boundaries roughly every MiB and at the scan
-tail. Each boundary stores the greatest local commit or abort time seen
-since the snapshot switch. The transaction that stops a time scan is
+With `pagestore.wal_time_index` enabled (the default), online preparation
+registers the verified switch with pagestored. After shipping each complete
+WAL segment, the writer's archive module asks for the latest registered
+snapshot and indexes the verified suffix through the last complete record.
+A record spanning segments is retried when the next segment arrives.
+This adds decoding and index checkpoint I/O to the archive callback.
+Indexing errors leave the shipped WAL available for sequential verification.
+
+The archiver, timestamp resolver and exact LSN staging code use the same
+decoder. They publish verified record boundaries roughly every MiB and
+at the scan tail. Each boundary stores the greatest local commit or abort
+time seen since the snapshot switch. The transaction that stops a time scan is
 excluded. For example, after transaction times 10, 30 and 20 the running
 maxima are 10, 30 and 30. A request for 25 can only skip the first of
 these transactions.
@@ -506,12 +513,25 @@ record and checks its end before continuing. Exact LSN staging uses
 the same verified prefix with only an LSN bound. A hit never supplies
 the later transaction required to prove a time cut.
 
-The POSIX owner caches one snapshot per parent timeline, with up to 512
-points (about 24 KiB) and progressively wider spacing for long intervals.
-Switching snapshots can evict the previous index. A restart, unavailable
-capability or cache miss uses the original sequential path, whose cost
-grows with WAL volume since the snapshot. No index file or retention pin
-is created. To compare the paths, run the same lookup with
+The POSIX owner keeps up to 512 points (about 24 KiB) per index and
+widens the spacing for long intervals. It checkpoints the active snapshot
+per parent timeline and keeps a second, volatile index for older queries.
+A historical query cannot move the archiver back to an older snapshot.
+The index creates no retention pin.
+
+At registration and after a scan changes the active index, pagestored
+writes `wal_time_<timeline>.tmp`, syncs it, atomically replaces
+`wal_time_<timeline>` and syncs the store directory. The version 1 file
+contains a 64-byte little-endian header and up to 512 24-byte entries.
+The header identifies the parent incarnation, system, snapshot switch and
+fork. CRC32C covers the header with its checksum zeroed and every entry.
+Startup checks the checksum, format, monotonic bounds and retained WAL
+coverage. It ignores incomplete, stale or corrupt checkpoints. A crash
+can lose uncheckpointed points. A miss falls back to scanning retained
+WAL and can rebuild the index. If the registration itself is lost, the
+next online snapshot or verified branch scan can establish it again.
+
+To compare the paths, run the same lookup with
 `SET client_min_messages = debug1` and toggle `pagestore.wal_time_index`
 as a superuser. The messages report the resume LSN on a hit and the
 number of archived WAL page reads.

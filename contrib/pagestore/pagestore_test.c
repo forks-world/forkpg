@@ -6802,10 +6802,31 @@ op_wal_time(uint64_t incarnation, uint64_t system_id, uint64_t start,
 	return p.end_lsn;
 }
 
+static int
+op_archive_time(PsOpcode op, uint64_t fork, uint64_t end)
+{
+	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
+	PsWalTimePoint p = {42, 1100, fork, 0, end, 0};
+
+	ch->opcode = op;
+	ch->timeline = 0;
+	ch->incarnation = 1;
+	ch->datalen = sizeof(p);
+	memcpy(ch->data, &p, sizeof(p));
+	cl_exec();
+	if (ch->status != PS_STATUS_OK || !ch->result)
+		return 0;
+	memcpy(&p, ch->data, sizeof(p));
+	return p.system_id == 42 && p.switch_lsn == 1100 && p.fork_lsn == fork;
+}
+
 static void
 check_wal_time_index(void)
 {
 	check(op_wal_time(1, 42, 0, 2000, 100) == 0, "cold time index misses");
+	check(op_archive_time(PS_OP_WAL_TIME_TRACK, 1200, 0) &&
+		  op_archive_time(PS_OP_WAL_TIME_SOURCE, 1200, 2000),
+		  "register a snapshot and expose its switch to the archiver");
 	check(op_wal_time(1, 42, 1220, 1250, INT64_MIN) == 1250 &&
 		  op_wal_time(1, 42, 1260, 1300, 100) == 1300 &&
 		  op_wal_time(1, 42, 1320, 1350, 100) == 1350,
@@ -6837,6 +6858,11 @@ check_wal_time_index(void)
 		  op_wal_time(1, 42, 0, 2000, 1600) <= 1600 &&
 		  op_wal_time(1, 42, 0, 2000, 1600) >= 1598,
 		  "bounded time index retains the tail and safe earlier anchors");
+	check(op_archive_time(PS_OP_WAL_TIME_FLUSH, 1200, 0) &&
+		  !op_archive_time(PS_OP_WAL_TIME_SOURCE, 1200, 1999),
+		  "checkpoint time index and skip already covered segments");
+	check(op_wal_time(1, 42, 1999, 2000, 2000) == 2000,
+		  "an uncheckpointed tail can be lost on restart");
 }
 
 static void
@@ -6898,7 +6924,14 @@ run_shared_wal_suite(const char *daemon_path, const char *tmpbase)
 	pid = spawn_daemon(daemon_path, shm, store, 8192, test_nshards);
 	wait_ready(shm, 8192);
 	client_attach(shm, 8192);
-	check(op_wal_time(1, 42, 0, 2000, INT64_MAX) == 0, "restart drops volatile time index");
+	check(op_wal_time(1, 42, 0, 2000, INT64_MAX) == 1999 &&
+		  op_archive_time(PS_OP_WAL_TIME_SOURCE, 1200, 2000),
+		  "restart restores the verified prefix and requests only missing work");
+	check(op_archive_time(PS_OP_WAL_TIME_TRACK, 1500, 0) &&
+		  !op_archive_time(PS_OP_WAL_TIME_TRACK, 1200, 0) &&
+		  op_wal_time(1, 42, 1999, 2000, 2000) == 2000 &&
+		  op_archive_time(PS_OP_WAL_TIME_SOURCE, 1500, 2000),
+		  "historical scans and delayed retries cannot redirect archive indexing");
 	check(op_wal_read(1, 1600, 400, buf) == 300 && buf[199] == 0x31 && buf[200] == 0x71,
 		  "restart restores shared parent prefix followed by private suffix");
 	check(op_wal_read(2, 1600, 400, buf) == 100 && op_wal_size(2) == 1700,
@@ -6926,6 +6959,30 @@ run_shared_wal_suite(const char *daemon_path, const char *tmpbase)
 			  floor == 1100, "GC releases only the deleted child's dependency");
 		check(op_wal_read(2, 1600, 400, buf) == 100, "surviving sibling retains its prefix");
 	}
+	client_detach();
+	stop_daemon(pid);
+	ps_shm_unlink(shm);
+	{
+		char		path[320];
+		int			fd;
+		unsigned char byte;
+
+		snprintf(path, sizeof(path), "%s/wal_time_0", store);
+		fd = open(path, O_RDWR);
+		/* Flip only the spacing field. Identity and bounds still match. */
+		check(fd >= 0 && pread(fd, &byte, 1, 48) == 1 &&
+			  (byte ^= 1, pwrite(fd, &byte, 1, 48) == 1),
+			  "damage a time checkpoint without changing its size");
+		if (fd >= 0)
+			close(fd);
+	}
+	pid = spawn_daemon(daemon_path, shm, store, 8192, test_nshards);
+	wait_ready(shm, 8192);
+	client_attach(shm, 8192);
+	check(!op_archive_time(PS_OP_WAL_TIME_SOURCE, 1500, 2000) &&
+		  op_wal_read(0, 1600, 400, buf) == 400 &&
+		  op_archive_time(PS_OP_WAL_TIME_TRACK, 1500, 0),
+		  "corrupt index is disposable and can be rebuilt from intact WAL");
 	client_detach();
 	stop_daemon(pid);
 	ps_shm_unlink(shm);

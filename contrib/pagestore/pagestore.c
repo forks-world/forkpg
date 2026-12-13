@@ -3436,6 +3436,8 @@ pagestore_archive_defer(bool materializer)
 #endif
 }
 
+static void pagestore_archive_time_index(XLogRecPtr end);
+
 static bool
 pagestore_archive_file(ArchiveModuleState *state, const char *file,
 					   const char *path)
@@ -3610,6 +3612,8 @@ pagestore_archive_file(ArchiveModuleState *state, const char *file,
 	}
 	pfree(buf);
 	close(fd);
+	if (pagestore_wal_time_index && off == wal_segment_size)
+		pagestore_archive_time_index(seg_start + off);
 	return true;
 }
 
@@ -15226,6 +15230,7 @@ typedef struct OnlineWalScan
 {
 	XLogRecPtr	archive_end;	/* time scans only */
 	uint64		page_reads;
+	PageStoreIndexReadAhead *prefetch;
 } OnlineWalScan;
 
 static int
@@ -15240,6 +15245,23 @@ pagestore_online_wal_page_read(XLogReaderState *state, XLogRecPtr page,
 	if (scan->archive_end && page >= scan->archive_end)
 		return -1;
 	scan->page_reads++;
+	if (scan->prefetch)
+	{
+		PageStoreIndexReadAhead *cache = scan->prefetch;
+
+		/* Read ahead only for the archiver, and require every byte of
+		 * the window. A short WAL_READ may contain interior gaps. */
+		if (page < cache->start || page - cache->start >= (uint64) cache->length)
+		{
+			cache->start = page;
+			cache->length = Min(scan->archive_end - page, sizeof(cache->data));
+			if (pagestore_localsvc_wal_read(pagestore_localsvc_timeline(),
+											page, cache->length, cache->data) != cache->length)
+				ereport(ERROR, (errmsg("incomplete WAL window for archive time index")));
+		}
+		memcpy(buf, cache->data + (page - cache->start), XLOG_BLCKSZ);
+		return XLOG_BLCKSZ;
+	}
 	n = pagestore_localsvc_wal_read(pagestore_localsvc_timeline(), page, XLOG_BLCKSZ, buf);
 	if (scan->archive_end && n != XLOG_BLCKSZ)
 		ereport(ERROR, (errmsg("missing archived WAL page during timestamp resolution")));
@@ -15256,13 +15278,16 @@ pagestore_online_wal_page_read(XLogReaderState *state, XLogRecPtr page,
  */
 static XLogRecPtr
 pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
-						  XLogRecPtr target, const TimestampTz *stop_time)
+						  XLogRecPtr target, const TimestampTz *stop_time,
+						  bool archiving)
 {
 	XLogReaderState *reader;
 	XLogRecPtr	result = InvalidXLogRecPtr;
 	char	   *errm = NULL;
-	OnlineWalScan scan = {stop_time ? target : InvalidXLogRecPtr, 0};
+	OnlineWalScan scan = {stop_time ? target : InvalidXLogRecPtr, 0, NULL};
 
+	if (archiving)
+		scan.prefetch = palloc0(sizeof(*scan.prefetch));
 	reader = XLogReaderAllocate(wal_segment_size, NULL,
 								XL_ROUTINE(.page_read = &pagestore_online_wal_page_read),
 								&scan);
@@ -15309,7 +15334,7 @@ pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 					point.fork_lsn = fork_lsn;
 					point.end_lsn = target;
 					point.max_time = stop_time ? *stop_time : PG_INT64_MAX;
-					if (pagestore_localsvc_wal_time_point(&point, false))
+					if (pagestore_localsvc_wal_time_point(&point, PS_OP_WAL_TIME_LOOKUP))
 					{
 						elog(DEBUG1, "pagestore WAL time index resume at %X/%X",
 							 LSN_FORMAT_ARGS(point.start_lsn));
@@ -15363,7 +15388,7 @@ pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 				point.end_lsn = previous_end;
 				if (previous_end - published >= 1024 * 1024)
 				{
-					(void) pagestore_localsvc_wal_time_point(&point, true);
+					(void) pagestore_localsvc_wal_time_point(&point, PS_OP_WAL_TIME_ADD);
 					published = previous_end;
 				}
 			}
@@ -15380,12 +15405,16 @@ pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 			ereport(ERROR, (errmsg("could not verify archived WAL for branch timestamp"),
 							errdetail_internal("%s", errm ? errm : "Missing snapshot switch.")));
 		if (use_index && point.end_lsn > published && !errm)
-			(void) pagestore_localsvc_wal_time_point(&point, true);
+			(void) pagestore_localsvc_wal_time_point(&point, PS_OP_WAL_TIME_ADD);
+		if (use_index && saw_switch && !errm)
+			(void) pagestore_localsvc_wal_time_point(&point, PS_OP_WAL_TIME_FLUSH);
 		elog(DEBUG1, "pagestore branch WAL page reads: " UINT64_FORMAT, scan.page_reads);
 	}
 	PG_FINALLY();
 	{
 		XLogReaderFree(reader);
+		if (scan.prefetch)
+			pfree(scan.prefetch);
 	}
 	PG_END_TRY();
 	if (!stop_time && XLogRecPtrIsInvalid(result))
@@ -15393,11 +15422,43 @@ pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 	return result;
 }
 
+/* WAL_APPEND has completed. Indexing the verified suffix is best effort:
+ * an unsupported branch record or unavailable cache must never prevent
+ * archival. A later segment can complete a record crossing this boundary. */
+static void
+pagestore_archive_time_index(XLogRecPtr end)
+{
+	MemoryContext oldcontext = CurrentMemoryContext;
+	PsWalTimePoint base = {0};
+	TimestampTz	unbounded = PG_INT64_MAX;
+
+	PG_TRY();
+	{
+		base.system_id = GetSystemIdentifier();
+		base.end_lsn = end;
+		if (pagestore_localsvc_wal_time_point(&base, PS_OP_WAL_TIME_SOURCE) &&
+			base.fork_lsn % wal_segment_size == 0)
+			(void) pagestore_scan_online_wal(base.switch_lsn, base.fork_lsn,
+											 end, &unbounded, true);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(oldcontext);
+		edata = CopyErrorData();
+		FlushErrorState();
+		ereport(LOG, (errmsg("pagestore archive time index skipped: %s", edata->message)));
+		FreeErrorData(edata);
+	}
+	PG_END_TRY();
+}
+
 static XLogRecPtr
 pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 								 XLogRecPtr target)
 {
-	return pagestore_scan_online_wal(checkpoint, fork_lsn, target, NULL);
+	return pagestore_scan_online_wal(checkpoint, fork_lsn, target, NULL, false);
 }
 
 /* A missing later transaction is not proof of an exact cut. The controller
@@ -15429,7 +15490,7 @@ pagestore_branch_lsn_at_time(PG_FUNCTION_ARGS)
 	if (end < fork_lsn)
 		ereport(ERROR, (errmsg("branch snapshot exceeds archived or flushed WAL")));
 	end -= end % wal_segment_size;
-	result = pagestore_scan_online_wal(recovery, fork_lsn, end, &target);
+	result = pagestore_scan_online_wal(recovery, fork_lsn, end, &target, false);
 	if (XLogRecPtrIsInvalid(result))
 		PG_RETURN_NULL();
 	PG_RETURN_LSN(result);
@@ -15926,7 +15987,10 @@ pagestore_prepare_branch_from_control_impl(FunctionCallInfo fcinfo, PsBranchSour
 		TupleDesc	desc;
 		Datum		values[2] = {Int64GetDatum(seeded), LSNGetDatum(recovery_lsn)};
 		bool		nulls[2] = {false, false};
+		PsWalTimePoint point = {h.system_identifier, recovery_lsn, fork_lsn, 0, 0, 0};
 
+		if (pagestore_wal_time_index)
+			(void) pagestore_localsvc_wal_time_point(&point, PS_OP_WAL_TIME_TRACK);
 		if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
 			elog(ERROR, "return type must be a row type");
 		PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls)));
