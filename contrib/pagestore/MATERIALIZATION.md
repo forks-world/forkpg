@@ -255,7 +255,7 @@ until a higher controller generation takes over.
 
 Use the installed controller with the same schema-2 configuration as the
 serialized flow below. Install the matching library and controller, upgrade
-the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.8'`, and
+the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.9'`, and
 let the materializer replay the upgrade before invoking the controller.
 
 ```sh
@@ -358,10 +358,44 @@ on the child, use both extra fields from the new receipt.
 
 All online topology restrictions still apply. The suffix must stay on the
 same PostgreSQL timeline and exclude database and tablespace lifecycle
-changes, WAL parameter changes and two-phase prepare. This mode requires a
-prior online base for each child. It cannot rewind an existing child.
+changes, WAL parameter changes and two-phase prepare. This mode cannot
+rewind an existing child.
 `mvp_golden_test.sh BUILD --at-lsn` covers the complete sequence including
 multi-segment WAL, concurrent transactions, crash retry and child restart.
+
+### Reuse one online snapshot for multiple targets
+
+With the 1.9 extension and a daemon advertising `PS_FRONTEND_CAP_REUSE_BASE`,
+keep the completed online preparation as a base. The following example
+assumes `branch.json` prepared timeline 1 and timelines 2 and 3 are unused.
+Pick two flushed WAL record ends on the **original parent** after the
+physical `fork_lsn`. Each child needs a fresh identity and an empty prepared
+directory outside PostgreSQL data directories and the source bundle.
+
+```sh
+jq '.new_timeline=2 | .new_incarnation=1 | .prepared_dir="/var/tmp/branch-2"' branch.json >child2.json
+jq '.new_timeline=3 | .new_incarnation=1 | .prepared_dir="/var/tmp/branch-3"' branch.json >child3.json
+pagestore_branch_prepare --from-base branch.json --config child2.json --at-lsn "$early"
+pagestore_branch_prepare --from-base branch.json --config child3.json --at-lsn "$late"
+```
+
+The source timeline must still be live when creating a sibling. It can
+already be serving writes. Its own recovery target may be earlier or later
+than either requested end. The daemon gives each sibling the original
+parent, fork LSN and admission sequence. The controller copies the original
+SLRUs and relation maps, binds the bootstrap to the new child and stages
+that child's WAL interval. No new base checkpoint or replay pause is needed.
+Only the frozen page history is shared. Each child stores its own bootstrap
+and WAL suffix, including any overlapping WAL.
+
+Keep the base's configuration, prepared directory, parent control image
+and WAL history available for as long as you want to create siblings.
+Retry an interrupted clone with the same three arguments. The destination
+journal records the source identity and requested end before creation.
+Boot each child using its own completed receipt, timeline and incarnation
+as in the previous section. The children have independent parent edges and
+can run without the source compute. The controller still serializes preparation
+for one writer.
 
 ## Local serialized branch prepare
 

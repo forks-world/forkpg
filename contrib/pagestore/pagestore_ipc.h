@@ -373,6 +373,10 @@ typedef struct PsWalIndexEntry
 #define PS_BRANCH_REFUSE_UNPROVEN_RETRY (1u << 2)
 /* Exact magic, never a reused boolean is_redo value. */
 #define PS_BRANCH_R2_PROVEN UINT32_C(0x52325042)
+/* CREATE_BRANCH with the frozen edge of a live sibling. blocknum names
+ * the sibling and req_floor_lsn supplies its exact incarnation. */
+#define PS_BRANCH_REUSE_BASE UINT32_C(0x52425553)
+#define PS_FRONTEND_CAP_REUSE_BASE (UINT32_C(1) << 10)
 #define PS_FRONTEND_CAP_BRANCH_SEQ (UINT32_C(1) << 1)
 #define PS_FRONTEND_CAP_ATOMIC_PINS (UINT32_C(1) << 2)
 #define PS_FRONTEND_CAP_FSM_RESET (UINT32_C(1) << 3)

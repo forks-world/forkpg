@@ -15291,6 +15291,91 @@ pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 	return result;
 }
 
+/* Keep the exact, CRC-checked snapshot horizons and relation maps. Only the
+ * two child identifiers change. Both fields are unsigned decimal tokens in
+ * the current manifest format. */
+static char *
+pagestore_rebind_manifest_number(const char *manifest, const char *key,
+								 uint64 value)
+{
+	const char *field = pagestore_manifest_find_unique_field(manifest, key);
+	size_t		len;
+
+	if (!field || (len = strspn(field, "0123456789")) == 0 ||
+		!pagestore_manifest_value_delimited(field + len))
+		ereport(ERROR, (errmsg("invalid reusable branch manifest field %s", key)));
+	return psprintf("%.*s" UINT64_FORMAT "%s", (int) (field - manifest),
+					manifest, value, field + len);
+}
+
+/*
+ * Clone only the prepared snapshot. The source compute may have promoted
+ * and written private WAL and pages since this bundle was published.
+ */
+static void
+pagestore_copy_branch_base(const char *src, const char *dst,
+						   char *manifest, PagestoreBranchBootstrapHeader *header,
+						   uint64 source_inc, uint64 parent_inc,
+						   int32 child, int64 token, bool check_only)
+{
+	char	   *existing;
+	bool		commit_ts;
+	pg_crc32c	crc;
+	struct stat st;
+	char		path[MAXPGPATH];
+	int			len;
+
+	pagestore_localsvc_require_reusable_base();
+	if (child <= 0 || token <= 0 || (uint32) child == header->new_timeline ||
+		(uint32) child == header->parent_timeline)
+		ereport(ERROR, (errmsg("invalid sibling branch identity")));
+	pagestore_require_disjoint_install_dirs(src, dst);
+	pagestore_require_real_directory(dst, "sibling branch target");
+	len = snprintf(path, sizeof(path), "%s/PG_VERSION", dst);
+	PS_CHECK_PATH_FORMAT(len, path);
+	if (lstat(path, &st) == 0 || errno != ENOENT)
+		ereport(ERROR, (errmsg("cannot prepare a sibling inside a PostgreSQL data directory")));
+	pagestore_require_prepared_artifact(src, "pg_xact", true);
+	pagestore_require_prepared_artifact(src, "pg_multixact/offsets", true);
+	pagestore_require_prepared_artifact(src, "pg_multixact/members", true);
+	pagestore_require_prepared_artifact(src, "pg_multixact", true);
+	if (!pagestore_manifest_get_commit_ts_required(manifest, &commit_ts))
+		ereport(ERROR, (errmsg("invalid commit timestamp horizons in branch base")));
+	if (commit_ts)
+		pagestore_require_prepared_artifact(src, "pg_commit_ts", true);
+	manifest = pagestore_rebind_manifest_number(manifest, "new_timeline", child);
+	manifest = pagestore_rebind_manifest_number(manifest, "incarnation", token);
+	existing = pagestore_read_branch_manifest(dst);
+	if (existing && (check_only || strcmp(existing, manifest) != 0))
+		ereport(ERROR, (errmsg("sibling target already contains another branch manifest")));
+	if (check_only)
+	{
+		pagestore_localsvc_check_branch(child, header->parent_timeline,
+										header->fork_lsn, token, parent_inc);
+		return;
+	}
+
+	pagestore_localsvc_reuse_base(child, header->parent_timeline, header->fork_lsn,
+								 token, parent_inc, header->new_timeline, source_inc);
+	if (existing)
+		return;					/* manifest was published last */
+	pagestore_install_prepared_dir(src, dst, "pg_xact", true);
+	if (commit_ts)
+		pagestore_install_prepared_dir(src, dst, "pg_commit_ts", true);
+	pagestore_install_prepared_dir(src, dst, "pg_multixact", true);
+	header->new_timeline = child;
+	header->manifest_crc = pagestore_branch_manifest_crc(manifest);
+	header->crc = 0;
+	INIT_CRC32C(crc);
+	COMP_CRC32C(crc, (char *) header, (Size) header->artifact_size);
+	FIN_CRC32C(crc);
+	header->crc = crc;
+	pagestore_publish_artifact(dst, PAGESTORE_BRANCH_BOOTSTRAP_FILE,
+							   "branch bootstrap", (char *) header, (int) header->artifact_size);
+	pagestore_publish_artifact(dst, "pagestore_branch.manifest",
+							   "branch manifest", manifest, strlen(manifest));
+}
+
 /*
  * Extend an offline, never-started online branch with a private WAL prefix.
  * Do not change the page ancestry cutoff: replay, not later parent pages,
@@ -15298,9 +15383,8 @@ pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
  * the controller intent.  Re-sending after a crash uses WAL_APPEND's
  * byte-for-byte overlap check, including the last partial chunk.
  */
-PG_FUNCTION_INFO_V1(pagestore_stage_branch_wal);
-Datum
-pagestore_stage_branch_wal(PG_FUNCTION_ARGS)
+static Datum
+pagestore_stage_branch_wal_impl(FunctionCallInfo fcinfo, bool clone)
 {
 	char	   *dir = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	int32		child = PG_GETARG_INT32(1);
@@ -15345,6 +15429,18 @@ pagestore_stage_branch_wal(PG_FUNCTION_ARGS)
 		!pagestore_localsvc_branch_is_finite(child, inc))
 		ereport(ERROR, (errmsg("branch staging requires a matching finite online bootstrap")));
 	pagestore_localsvc_require_branch(child, parent, base, inc, parent_inc);
+	if (clone)
+	{
+		/* Do not require the source to be unused. Only its original edge
+		 * and the immutable prepared files contribute to the sibling. */
+		record = pagestore_online_recovery_target(recovery, base, target);
+		if (expected && expected != record)
+			ereport(ERROR, (errmsg("branch target record differs from controller intent")));
+		pagestore_copy_branch_base(dir, text_to_cstring(PG_GETARG_TEXT_PP(9)),
+								   manifest, header, inc, parent_inc,
+								   PG_GETARG_INT32(10), PG_GETARG_INT64(11), !expected);
+		PG_RETURN_LSN(record);
+	}
 	child_end = pagestore_localsvc_wal_end_for(child, inc, 0);
 	if (!expected || child_end == 0)
 		pagestore_localsvc_check_branch(child, parent, base, inc, parent_inc);
@@ -15371,6 +15467,20 @@ pagestore_stage_branch_wal(PG_FUNCTION_ARGS)
 	if (pagestore_localsvc_wal_end_for(child, inc, 0) != target)
 		ereport(ERROR, (errmsg("staged branch WAL end differs from target")));
 	PG_RETURN_LSN(record);
+}
+
+PG_FUNCTION_INFO_V1(pagestore_stage_branch_wal);
+Datum
+pagestore_stage_branch_wal(PG_FUNCTION_ARGS)
+{
+	return pagestore_stage_branch_wal_impl(fcinfo, false);
+}
+
+PG_FUNCTION_INFO_V1(pagestore_clone_branch_base);
+Datum
+pagestore_clone_branch_base(PG_FUNCTION_ARGS)
+{
+	return pagestore_stage_branch_wal_impl(fcinfo, true);
 }
 
 /* The checkpoint can precede both XID allocation and multixact creation.

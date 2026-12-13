@@ -9,6 +9,16 @@ Its restartpoint flush provides G3-ii and CREATE samples the same finite S.
 The writer-side shutdown and post-fork WAL checks remain in force for the
 serialized path.
 
+**Reusable online base amendment.** For a sibling, CREATE takes the existing
+finite `(L, S)` from the source branch's edge to the same parent. The source
+must be live at the supplied incarnation. The daemon checks the original
+parent incarnation and L under the same locks used to persist the new edge.
+It refuses an unbounded source and a retry with a different S. A later
+admission sequence could expose a rewrite at an unchanged page LSN.
+The sibling persists its own edge in the existing timeline event format.
+Parent WAL after L is replayed only up to the requested target. The source
+branch's local versions never participate in that replay.
+
 **Status:** **Design frozen for implementation (2026-09-25), revision 9.** Changes made during implementation are recorded as amendments in the phase PRs. Items that code review must confirm are listed in §10.
 - Rev 9 (final) addresses round 7 (4101392015/4101392022/4101392030/4101392035/4101392043/4101392050); adds §10 and the detailed P1 scope (§9.3).
 - Rev 2 addressed PR #297 Codex round 1 and PR #296 comment 4100769750.

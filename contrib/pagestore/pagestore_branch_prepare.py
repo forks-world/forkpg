@@ -39,7 +39,7 @@ JOURNAL_STATES = {
     "started", "preflight_complete", "base_captured", "writer_stopped",
     "writer_restricted", "window_opened", "checkpoint_selected", "checkpoint_archived",
     "fork_captured", "branch_prepared", "prepared", "materializer_resumed",
-    "writer_restored", "complete", "staging_wal", "r2_cleanup", "r2_failed",
+    "writer_restored", "complete", "cloning_base", "staging_wal", "r2_cleanup", "r2_failed",
 }
 JOURNAL_KEYS = set(artifact_schema.BRANCH_JOURNAL_KEYS)
 SAFE_POSTGRES_OPTION_PATH = re.compile(r"^[A-Za-z0-9_./-]+$")
@@ -504,8 +504,10 @@ class BranchPreparer:
             if not isinstance(value[field], bool):
                 raise BranchPrepareError(f"branch journal {field} is invalid")
         if ("target_lsn" in value or "target_record_lsn" in value
-                or value["state"] == "staging_wal"):
-            if (not self.online or value["state"] not in {"staging_wal", "complete"}
+                or "source_identity" in value or value["state"] in {"cloning_base", "staging_wal"}):
+            if (not self.online or value["state"] not in {"cloning_base", "staging_wal", "complete"}
+                    or (value["state"] == "cloning_base" and "source_identity" not in value)
+                    or ("source_identity" in value and not isinstance(value["source_identity"], dict))
                     or not (parse_lsn(value["fork_lsn"])
                             < parse_lsn(value.get("target_record_lsn"))
                             < parse_lsn(value.get("target_lsn")))):
@@ -516,7 +518,7 @@ class BranchPreparer:
                     or value["state"] in {"writer_stopped", "writer_restricted", "window_opened"}):
                 raise BranchPrepareError("online journal cannot own the writer")
             if value["state"] in {"branch_prepared", "prepared", "materializer_resumed",
-                                  "writer_restored", "staging_wal", "complete"}:
+                                  "writer_restored", "cloning_base", "staging_wal", "complete"}:
                 if not (parse_lsn(value["checkpoint_end_lsn"]) <= parse_lsn(value.get("recovery_lsn"))
                         < parse_lsn(value["fork_lsn"])):
                     raise BranchPrepareError("invalid online recovery target")
@@ -986,12 +988,7 @@ class BranchPreparer:
             raise BranchPrepareError("materializer failed the recovery-role health check")
         if self.online:
             self.check_online_source()
-            state = self.extension_function(self.writer_extension_schema, "pagestore_timeline_state(")
-            if last_output_line(self.writer_sql(
-                f"SELECT incarnation IS NULL OR (state = 'deleted' AND incarnation < "
-                f"{self.config.new_incarnation}) FROM {state}{self.config.new_timeline})"
-            )) != "t":
-                raise BranchPrepareError("online branch requires a fresh timeline incarnation")
+            self.require_fresh_timeline()
             if any((self.config.prepared_dir / name).exists() for name in
                    ("pagestore_branch.manifest", "pagestore_branch.bootstrap")):
                 raise BranchPrepareError("online branch requires a fresh prepared directory")
@@ -1003,6 +1000,14 @@ class BranchPreparer:
             raise BranchPrepareError(
                 f"materializer pause is already externally owned ({pause_state})"
             )
+
+    def require_fresh_timeline(self) -> None:
+        state = self.extension_function(self.writer_extension_schema, "pagestore_timeline_state(")
+        if last_output_line(self.writer_sql(
+            f"SELECT incarnation IS NULL OR (state = 'deleted' AND incarnation < "
+            f"{self.config.new_incarnation}) FROM {state}{self.config.new_timeline})"
+        )) != "t":
+            raise BranchPrepareError("online branch requires a fresh timeline incarnation")
 
     def check_online_source(self) -> None:
         # Only the paused recovery worker may publish relation versions.
@@ -1878,8 +1883,48 @@ class BranchPreparer:
                 errors.append(f"could not restore normal writer: {error}")
         return errors
 
-    def stage_target(self, existing: dict[str, Any], requested: str) -> dict[str, Any]:
-        """Bind one exact WAL record end to a completed, offline online branch."""
+    def reuse_base(self, source: Config, existing: dict[str, Any] | None,
+                   requested: str) -> dict[str, Any]:
+        """Prepare a sibling from the source's physical fork, even after it has booted."""
+        base = BranchPreparer(source, online=True)
+        identity = base.config_identity()
+        child_fields = {"new_timeline", "new_incarnation", "prepared_dir"}
+        if any(value != identity[key] for key, value in self.config_identity().items()
+               if key not in child_fields):
+            raise BranchPrepareError("base belongs to a different parent or service configuration")
+        src, dst = source.prepared_dir.resolve(), self.config.prepared_dir.resolve()
+        if (source.new_timeline == self.config.new_timeline or src == dst
+                or src in dst.parents or dst in src.parents):
+            raise BranchPrepareError("reusing a base requires a distinct child and disjoint directories")
+        if existing:
+            if existing.get("source_identity") != identity:
+                raise BranchPrepareError("branch is bound to another base")
+            if existing["state"] in {"complete", "staging_wal"}:
+                return self.stage_target(existing, requested)
+        elif any(p != self.config.prepared_lock_file for p in self.config.prepared_dir.iterdir()):
+            raise BranchPrepareError("reusing a base requires an empty destination directory")
+        with OwnerLock(source.prepared_lock_file, "source prepared artifact directory"):
+            receipt = base.read_journal()
+            if not receipt or receipt["state"] != "complete":
+                raise BranchPrepareError("reusable base requires a completed online receipt")
+            if existing:
+                if existing["state"] != "cloning_base" or any(
+                        receipt[k] != existing[k] for k in ("checkpoint_redo_lsn", "recovery_lsn", "fork_lsn")):
+                    raise BranchPrepareError("original snapshot changed during base reuse")
+            else:
+                # Carry only physical snapshot metadata. Never inherit a staged
+                # target or the source controller's service ownership.
+                existing = self.new_journal()
+                for key in ("base_lsn", "checkpoint_redo_lsn", "checkpoint_end_lsn",
+                            "switch_lsn", "archived_through_lsn", "fork_lsn",
+                            "recovery_lsn", "seeded_slru_pages"):
+                    existing[key] = receipt[key]
+                existing["source_identity"] = identity
+            return self.stage_target(existing, requested, source)
+
+    def stage_target(self, existing: dict[str, Any], requested: str,
+                     source: Config | None = None) -> dict[str, Any]:
+        """Bind one exact WAL record end to a completed online snapshot."""
         if not re.fullmatch(r"[a-fA-F0-9]{1,8}/[a-fA-F0-9]{1,8}", requested):
             raise BranchPrepareError("expected --at-lsn X/Y")
         target = parse_lsn(requested)
@@ -1890,8 +1935,15 @@ class BranchPreparer:
         if target <= parse_lsn(fork):
             raise BranchPrepareError("target must follow the online fork LSN")
         self.require_fork_on_segment_boundary(fork)
-        self.validate_completed_materialization(fork)
-        if existing["state"] == "complete" and "target_lsn" in existing:
+        first_attempt = "target_lsn" not in existing
+        if source:
+            self.writer_extension_schema = self.extension_schema(self.writer_sql, "writer")
+            self.validate_recovery_writer(private=False)
+            if first_attempt:
+                self.require_fresh_timeline()
+        else:
+            self.validate_completed_materialization(fork)
+        if existing["state"] == "complete" and not first_attempt:
             return existing
         self.materializer_extension_schema = self.extension_schema(
             self.materializer_sql, "materializer")
@@ -1904,33 +1956,51 @@ class BranchPreparer:
         if target > parse_lsn(last_output_line(self.writer_sql("SELECT " + shipped))):
             self.archive_checkpoint(private=False)
 
-        def stage(record: str) -> str:
-            function = self.extension_function(self.writer_extension_schema,
-                                               "pagestore_stage_branch_wal")
-            args = [sql_literal(str(self.config.prepared_dir)), str(self.config.new_timeline),
-                    str(self.config.parent_timeline), str(self.config.new_incarnation),
+        def stage(record: str, clone: Config | None = None) -> str:
+            origin = clone or self.config
+            function = self.extension_function(
+                self.writer_extension_schema,
+                "pagestore_clone_branch_base" if clone else "pagestore_stage_branch_wal")
+            args = [sql_literal(str(origin.prepared_dir)), str(origin.new_timeline),
+                    str(origin.parent_timeline), str(origin.new_incarnation),
                     sql_literal(existing["checkpoint_redo_lsn"]), sql_literal(existing["recovery_lsn"]),
                     sql_literal(fork), sql_literal(requested), sql_literal(record)]
+            if clone:
+                args.extend([sql_literal(str(self.config.prepared_dir)), str(self.config.new_timeline),
+                             str(self.config.new_incarnation)])
             return last_output_line(self.writer_sql(
                 f"SET pagestore.redo_wal_from_store = on; SELECT {function}({', '.join(args)})"))
 
         self.journal = existing
-        if existing["state"] == "complete":
-            record = stage("0/0")
+        if first_attempt:
+            record = stage("0/0", source)
             if not parse_lsn(fork) < parse_lsn(record) < target:
                 raise BranchPrepareError("unexpected WAL target record")
-            self.journal_update("staging_wal", "stage_wal", target_lsn=requested,
-                                target_record_lsn=record)
+            self.journal_update("cloning_base" if source else "staging_wal",
+                                "clone_base" if source else "stage_wal",
+                                target_lsn=requested, target_record_lsn=record)
         else:
             record = existing["target_record_lsn"]
+        if source:
+            if stage(record, source) != record:
+                raise BranchPrepareError("cloned base WAL target changed")
+            self.fault("branch_prepare.after_prepared_receipt")
+            self.journal_update("staging_wal", "stage_wal")
         if stage(record) != record:
             raise BranchPrepareError("staged WAL target changed")
         self.fault("branch_prepare.before_prepared_receipt")
         self.journal_update("complete")
         return dict(self.journal)
 
-    def execute(self, at_lsn: str | None = None) -> dict[str, Any]:
+    def execute(self, at_lsn: str | None = None,
+                source: Config | None = None) -> dict[str, Any]:
         existing = self.read_journal()
+        if source:
+            if not self.online or not at_lsn or self.verify_seed_against_materializer:
+                raise BranchPrepareError("--from-base requires --at-lsn without seed verification")
+            return self.reuse_base(source, existing, at_lsn)
+        if existing and existing["state"] == "cloning_base":
+            raise BranchPrepareError("retry with the original --from-base and --at-lsn")
         if at_lsn is not None:
             if (not self.online or not existing or existing["state"] not in {"complete", "staging_wal"}
                     or self.verify_seed_against_materializer):
@@ -2067,6 +2137,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--check-config", action="store_true")
+    parser.add_argument("--from-base", type=Path, metavar="SOURCE_CONFIG",
+                        help="reuse a completed online snapshot on a new timeline with --at-lsn")
     parser.add_argument("--at-lsn",
                         help="stage WAL through a record end on an unused completed online branch")
     parser.add_argument("--online", action="store_true",
@@ -2083,6 +2155,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv or sys.argv[1:])
     try:
         config = Config.load(args.config)
+        source = Config.load(args.from_base) if args.from_base else None
+        if source and not args.at_lsn:
+            raise BranchPrepareError("--from-base requires --at-lsn")
         if args.check_config:
             print("ok")
             return 0
@@ -2095,7 +2170,8 @@ def main(argv: list[str] | None = None) -> int:
                             "materializer supervisor or branch prepare",
                         ):
                             preparer = BranchPreparer(
-                                config, args.verify_seed_against_materializer, online=args.online or args.at_lsn is not None
+                                config, args.verify_seed_against_materializer,
+                                online=args.online or args.at_lsn is not None
                             )
 
                             def cancel(signum: int, _frame: object) -> None:
@@ -2103,7 +2179,7 @@ def main(argv: list[str] | None = None) -> int:
 
                             signal.signal(signal.SIGINT, cancel)
                             signal.signal(signal.SIGTERM, cancel)
-                            receipt = preparer.execute(args.at_lsn)
+                            receipt = preparer.execute(args.at_lsn, source)
                             print(json.dumps(receipt, sort_keys=True))
                             return 0
                     except OwnershipError as error:
