@@ -15488,6 +15488,43 @@ pagestore_stage_branch_wal(PG_FUNCTION_ARGS)
 	return pagestore_stage_branch_wal_impl(fcinfo, false, false);
 }
 
+PG_FUNCTION_INFO_V1(pagestore_retire_history_snapshot);
+Datum
+pagestore_retire_history_snapshot(PG_FUNCTION_ARGS)
+{
+	char	   *dir = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	int32		child = PG_GETARG_INT32(1);
+	int32		parent = PG_GETARG_INT32(2);
+	int64		token = PG_GETARG_INT64(3);
+	XLogRecPtr	redo = PG_GETARG_LSN(4);
+	XLogRecPtr	recovery = PG_GETARG_LSN(5);
+	XLogRecPtr	base = PG_GETARG_LSN(6);
+	PagestoreBranchBootstrapHeader *header;
+	char	   *manifest;
+	uint32		child_tl, parent_tl;
+	uint64		inc, parent_inc;
+	XLogRecPtr	fork;
+
+	pagestore_require_timeline_control(child);
+	if (RecoveryInProgress() || pagestore_localsvc_read_lsn() != 0 ||
+		child == 0 || child == parent || parent < 0 || token <= 0 ||
+		(uint32) parent != pagestore_localsvc_timeline())
+		ereport(ERROR, (errmsg("history retirement requires the original writer")));
+	manifest = pagestore_read_branch_manifest(dir);
+	if (!manifest ||
+		!pagestore_manifest_get_branch_identity(manifest, &child_tl, &parent_tl,
+											   &fork, &inc, &parent_inc) ||
+		child_tl != (uint32) child || parent_tl != (uint32) parent ||
+		fork != base || inc != (uint64) token ||
+		parent_inc != pagestore_localsvc_expected_incarnation())
+		ereport(ERROR, (errmsg("history snapshot manifest identity mismatch")));
+	(void) pagestore_load_branch_bootstrap(dir, child, parent, redo, recovery, base, &header);
+	if (header->system_identifier != GetSystemIdentifier() ||
+		!EQ_CRC32C(header->manifest_crc, pagestore_branch_manifest_crc(manifest)))
+		ereport(ERROR, (errmsg("history snapshot bootstrap identity mismatch")));
+	PG_RETURN_BOOL(pagestore_localsvc_retire_history(child, inc, parent_inc, fork));
+}
+
 PG_FUNCTION_INFO_V1(pagestore_share_branch_wal);
 Datum
 pagestore_share_branch_wal(PG_FUNCTION_ARGS)

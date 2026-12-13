@@ -105,7 +105,8 @@ ARTIFACTS: dict[str, ArtifactSpec] = {
         schema=3, accepted=frozenset({3}), refused=frozenset({1, 2}), crc_from=2,
         required=BRANCH_JOURNAL_KEYS, closed=True,
         optional=frozenset({"recovery_lsn", "target_lsn", "target_record_lsn",
-                            "source_identity", "shared_wal", "history_ready_at"})),
+                            "source_identity", "shared_wal", "history_ready_at",
+                            "history_pending"})),
     # the controller's own retention generation authority; schema 1 had no
     # checksum and is read as legacy
     "branch_retention_generation": ArtifactSpec(
