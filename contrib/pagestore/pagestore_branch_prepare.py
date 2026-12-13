@@ -2324,6 +2324,7 @@ class History:
     interval: int
     timelines: tuple[int, ...]
     retention_seconds: int | None = None
+    wal_interval_bytes: int | None = None
 
     @classmethod
     def load(cls, path: Path) -> History:
@@ -2332,7 +2333,11 @@ class History:
         except (OSError, ValueError) as error:
             raise ConfigError(f"cannot load history configuration: {error}") from error
         if (not isinstance(value, dict)
-                or set(value) - {"retention_seconds"} != {"schema", "template", "interval_seconds", "timelines"}
+                or set(value) - {"retention_seconds", "wal_interval_bytes"} !=
+                   {"schema", "template", "interval_seconds", "timelines"}
+                or ("wal_interval_bytes" in value and
+                    (type(value["wal_interval_bytes"]) is not int or
+                     not 0 < value["wal_interval_bytes"] < 1 << 64))
                 or ("retention_seconds" in value and
                     (type(value["retention_seconds"]) is not int or value["retention_seconds"] < 1
                      or not isinstance(value["timelines"], list) or len(value["timelines"]) < 2))
@@ -2347,7 +2352,7 @@ class History:
         if template.parent_timeline in value["timelines"]:
             raise ConfigError("history pool must exclude its parent")
         return cls(template, value["interval_seconds"], tuple(value["timelines"]),
-                   value.get("retention_seconds"))
+                   value.get("retention_seconds"), value.get("wal_interval_bytes"))
 
     def bases(self):
         for timeline in self.timelines:
@@ -2563,25 +2568,47 @@ class History:
                 OwnerLock(self.template.lock_file, "branch prepare"):
             return self.prune_locked()
 
-    def next_capture(self) -> tuple[Config | None, int]:
+    def next_capture(self) -> tuple[Config | None, int, int]:
         available = None
         latest = 0
+        latest_fork = 0
         for config in self.bases():
             receipt = BranchPreparer(config, online=True).read_journal()
             if not receipt:
                 available = available or config
             elif "history_ready_at" in receipt:
                 latest = max(latest, receipt["history_ready_at"])
+                latest_fork = max(latest_fork, parse_lsn(receipt["fork_lsn"]))
             else:
                 # Finish the interrupted operation before moving to another slot.
-                return config, 0
-        return available, latest + self.interval if latest else 0
+                return config, 0, 0
+        return available, latest + self.interval if latest else 0, latest_fork
+
+    def capture_delay(self, due: int, latest_fork: int) -> float:
+        # WAL activity can bring a capture forward. Use the physical fork
+        # so the WAL switches required to create it do not count again.
+        now = time.time()
+        delay = min(due, now + 86400) - now
+        if delay <= 0 or self.wal_interval_bytes is None:
+            return delay
+        writer = BranchPreparer(self.template, online=True)
+        flush = last_output_line(writer.writer_sql(
+            "SELECT pg_current_wal_flush_lsn() WHERE NOT pg_is_in_recovery()"
+            " AND current_setting('pagestore.timeline')::integer = "
+            + str(self.template.parent_timeline)
+            + " AND current_setting('data_directory') = "
+            + sql_literal(str(self.template.writer_data_dir))))
+        if not re.fullmatch(r"[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}", flush):
+            raise BranchPrepareError("invalid writer WAL position for history capture")
+        if parse_lsn(flush) - latest_fork >= self.wal_interval_bytes:
+            return 0
+        return min(delay, 1.0)
 
     def capture_due(self, watch: bool) -> float | None:
         with OwnerLock(self.template.retention_authority_lock_file, "retention owner authority"), \
                 OwnerLock(self.template.lock_file, "branch prepare"):
             self.prune_locked()
-            config, due = self.next_capture()
+            config, due, latest_fork = self.next_capture()
             if not config:
                 if watch and self.retention_seconds is not None:
                     return min(self.interval, 60)
@@ -2589,9 +2616,7 @@ class History:
                     print("history pool exhausted", file=sys.stderr)
                     return None
                 raise BranchPrepareError("history pool exhausted")
-            # Recheck long waits daily, including after clock adjustments.
-            now = time.time()
-            delay = min(due, now + 86400) - now if watch else 0
+            delay = self.capture_delay(due, latest_fork) if watch else 0
             if delay > 0:
                 return delay
             config.prepared_dir.mkdir(mode=0o700, exist_ok=True)

@@ -146,9 +146,12 @@ class BranchPrepareTests(unittest.TestCase):
         history = MODULE.History.load(path)
         self.assertEqual([c.new_timeline for c in history.bases()], [10, 11])
         self.assertIsNone(history.retention_seconds)
-        path.write_text(json.dumps(dict(value, retention_seconds=86400)))
+        path.write_text(json.dumps(dict(value, retention_seconds=86400, wal_interval_bytes=4096)))
         self.assertEqual(MODULE.History.load(path).retention_seconds, 86400)
+        self.assertEqual(MODULE.History.load(path).wal_interval_bytes, 4096)
         for override in (dict(schema=True), dict(timelines=[]), dict(timelines=[1, 1]),
+                         dict(wal_interval_bytes=True), dict(wal_interval_bytes=None),
+                         dict(wal_interval_bytes=0), dict(wal_interval_bytes=1 << 64),
                          dict(retention_seconds=True), dict(retention_seconds=None),
                          dict(retention_seconds=0), dict(retention_seconds=-5),
                          dict(retention_seconds=60, timelines=[1]),
@@ -254,6 +257,23 @@ class BranchPrepareTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.BranchPrepareError, "WAL mode"):
             child.reuse_base(first.config, prior, "0/90")
 
+    def test_history_wal_interval_uses_latest_fork_and_keeps_timer(self):
+        history, (first, second, unused), _ = self.history_fixture()
+        history = MODULE.replace(history, wal_interval_bytes=32)
+        self.history_receipt(first, "1/FFFFFFF0", history_ready_at=100)
+        self.history_receipt(second, "0/60", history_ready_at=110)
+        fork = MODULE.parse_lsn("1/FFFFFFF0")
+        self.assertEqual(history.next_capture(), (unused.config, 170, fork))
+        with mock.patch.object(MODULE.time, "time", return_value=125), \
+                mock.patch.object(MODULE.BranchPreparer, "writer_sql",
+                                  side_effect=["2/F", "2/10", "bad"]) as sql:
+            self.assertEqual(history.capture_delay(170, fork), 1)
+            self.assertEqual(history.capture_delay(170, fork), 0)
+            with self.assertRaisesRegex(MODULE.BranchPrepareError, "WAL position"):
+                history.capture_delay(170, fork)
+            self.assertEqual(history.capture_delay(125, fork), 0)
+            self.assertEqual(sql.call_count, 3)
+
     def test_history_resume_unpublished_snapshot_before_empty_slot(self):
         history, (first, unused, interrupted), _ = self.history_fixture()
         self.history_receipt(first, history_ready_at=100)
@@ -264,12 +284,12 @@ class BranchPrepareTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.BranchPrepareError, "lost reply"):
             interrupted.capture_history()
         self.assertNotIn("history_ready_at", interrupted.read_journal())
-        self.assertEqual(history.next_capture(), (interrupted.config, 0))
+        self.assertEqual(history.next_capture(), (interrupted.config, 0, 0))
         interrupted.bind_shared_wal.side_effect = None
         interrupted.writer_sql = mock.Mock(return_value="1970-01-01T00:03:19.900000Z")
         with mock.patch.object(MODULE.time, "time", return_value=200):
             interrupted.capture_history()
-        self.assertEqual(history.next_capture(), (unused.config, 260))
+        self.assertEqual(history.next_capture(), (unused.config, 260, 0x60))
 
     def test_history_watch_defers_busy_capture_and_exits_on_exhaustion(self):
         history, (first, _, _), _ = self.history_fixture()
@@ -307,7 +327,8 @@ class BranchPrepareTests(unittest.TestCase):
         self.assertIsNone(first.read_journal())
         self.assertTrue(boundary.read_journal())
         self.assertTrue(recent.read_journal())
-        recycled, due = history.next_capture()
+        recycled, due, latest = history.next_capture()
+        self.assertEqual(latest, 0x50)
         self.assertEqual((recycled.new_timeline, recycled.new_incarnation, due), (10, 2, 280))
         first.config.retired_file.write_text("{}")
         with self.assertRaises(MODULE.BranchPrepareError):

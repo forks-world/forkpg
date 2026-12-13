@@ -778,7 +778,7 @@ if [ -n "$AT_LSN" ]; then
 	if [ -n "$HISTORY" ]; then
 		history="$TMPROOT/history.json"
 		sed "s|$PREPARED|$TMPROOT/history|" "$BRANCH_CONFIG" >"$TMPROOT/template.json"
-		echo '{"schema":1,"interval_seconds":1,"timelines":[10,11],"template":"template.json"}' >"$history"
+		echo '{"schema":1,"interval_seconds":3600,"wal_interval_bytes":1024,"timelines":[10,11],"template":"template.json"}' >"$history"
 		"$BRANCHPREP" --history "$history" --snapshot >"$TMPROOT/first.json" ||
 			fail "initial history snapshot failed"
 	fi
@@ -797,8 +797,8 @@ ON CONFLICT (id) DO UPDATE SET note = excluded.note;
 SQL
 	early_lsn=$("${WP[@]}" -c "SELECT pg_current_wal_flush_lsn()")
 	if [ -n "$HISTORY" ]; then
-		"$BRANCHPREP" --history "$history" --watch >"$TMPROOT/second.json" ||
-			fail "periodic history capture failed"
+		timeout 120 "$BRANCHPREP" --history "$history" --watch >"$TMPROOT/second.json" ||
+			fail "WAL-triggered history capture failed"
 		if "$BRANCHPREP" --history "$history" --snapshot >/dev/null 2>&1; then
 			fail "history overwrote a reserved base"
 		fi
