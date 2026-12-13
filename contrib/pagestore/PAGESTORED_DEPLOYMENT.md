@@ -144,6 +144,13 @@ then publishes a sibling with the original fork LSN and admission sequence.
 Sampling a new sequence could expose a same-LSN rewrite. Following the source
 child's current timeline could expose its private writes.
 
+The [local compute launcher](MATERIALIZATION.md#start-a-writable-online-child)
+binds a completed receipt to one private PostgreSQL installation. Control
+restore and WAL recovery go through pagestored. The local directory lock
+and publication markers coordinate retries on that host. A distributed
+vendor must fence concurrent writers at the storage authority across hosts,
+including during recovery and after a compute is replaced.
+
 The local daemon serializes this operation against timeline changes and
 reclamation. A distributed vendor must enforce the same checks at the
 metadata authority, protect the original history through publication and
