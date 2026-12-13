@@ -255,7 +255,7 @@ until a higher controller generation takes over.
 
 Use the installed controller with the same schema-2 configuration as the
 serialized flow below. Install the matching library and controller, upgrade
-the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.9'`, and
+the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.10'`, and
 let the materializer replay the upgrade before invoking the controller.
 
 ```sh
@@ -396,6 +396,68 @@ Boot each child using its own completed receipt, timeline and incarnation
 as in the previous section. The children have independent parent edges and
 can run without the source compute. The controller still serializes preparation
 for one writer.
+
+### Managed snapshot history
+
+Use the 1.10 controller and extension with a POSIX daemon advertising
+`PS_FRONTEND_CAP_REUSE_BASE` and `PS_FRONTEND_CAP_SHARED_WAL`. Upgrade
+the daemon first. **Once a shared interval has been recorded, older daemons
+will refuse to open the store**, even after the timeline is retired.
+The online topology and WAL replay restrictions above still apply.
+
+Start with a working schema-2 online configuration. Give the pool a dedicated
+directory, reserve unused timeline IDs and keep them separate from compute
+timelines. The controller replaces the template's `new_timeline` for each
+snapshot and uses its `new_incarnation` for all slots. The template path
+is relative to the history file.
+
+```sh
+jq '.prepared_dir="/var/tmp/branch-history"' branch.json >template.json
+cat >history.json <<'JSON'
+{"schema":1,"template":"template.json","interval_seconds":3600,"timelines":[10,11,12]}
+JSON
+pagestore_branch_prepare --history history.json --snapshot
+pagestore_branch_prepare --history history.json --watch
+```
+
+`--snapshot` takes one snapshot immediately. `--watch` runs in the foreground
+and starts immediately on an empty pool. Subsequent captures wait for the
+configured interval after the last completion. The process releases the
+controller locks while sleeping and retries busy locks. Run the continuous
+materializer without a supervisor holding its lock during captures. Both
+commands try to finish an interrupted slot first. If recovery cannot prove
+the original cut, resolve that journal before continuing. When full, the
+watcher reports exhaustion and exits successfully. A one-shot capture
+fails. Add fresh IDs to the configuration and restart to extend the pool.
+
+In another shell, select a flushed record end on the same writer. Use a
+fresh child timeline and a prepared directory outside the pool.
+
+```sh
+target=$(psql "$WRITER_DSN" -XAtc 'SELECT pg_current_wal_flush_lsn()')
+jq '.new_timeline=4 | .new_incarnation=1 | .prepared_dir="/var/tmp/branch-4"' branch.json >child.json
+pagestore_branch_prepare --history history.json --config child.json --at-lsn "$target"
+```
+
+Each `snapshot-<timeline>/pagestore_branch.prepare.json` becomes eligible
+only after the daemon has protected its WAL and the controller has written
+`history_ready_at`. The controller chooses the greatest live `fork_lsn` at
+or before the target, checking the recorded incarnation. An older target
+requires an older retained snapshot. A retry stays bound to the original
+source and target. Keep the source in the configuration through retries.
+Boot the child from its own complete receipt using `--end-lsn` and
+`target_record_lsn` as described above, including when the target equals
+the snapshot's fork.
+
+Each snapshot and child independently protects parent WAL from the segment
+containing checkpoint redo. The daemon reads the shared prefix through the
+child's target. Promotion can archive an overlapping segment only if its
+prefix matches. The controller still copies the small bootstrap files.
+Retained history can grow even after the pool fills. Monitor capacity and
+retire unused timelines explicitly with `pagestore_delete_branch` and the
+correct incarnation after outstanding preparations finish. Deleting a
+snapshot leaves completed siblings' retention in place. The controller
+never deletes snapshots or reuses their directories automatically.
 
 ## Local serialized branch prepare
 

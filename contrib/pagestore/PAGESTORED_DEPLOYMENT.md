@@ -148,10 +148,25 @@ The local daemon serializes this operation against timeline changes and
 reclamation. A distributed vendor must enforce the same checks at the
 metadata authority, protect the original history through publication and
 reject stale owners. A daemon can advertise `PS_FRONTEND_CAP_REUSE_BASE`
-only when its vendor provides those guarantees. The current implementation
-copies each child's WAL interval over existing local IPC. A future vendor
-could share immutable ranges if it preserves independent retention and
-exact end-of-WAL checks.
+only when its vendor provides those guarantees. Explicit `--from-base`
+requests copy each child's WAL suffix over existing local IPC.
+
+[Managed history](MATERIALIZATION.md#managed-snapshot-history) also requires
+`PS_FRONTEND_CAP_SHARED_WAL`. The POSIX daemon persists a checksummed V3
+timeline event with a retained WAL floor and an exclusive WAL end. The
+page fork LSN and admission sequence remain fixed. A child can replay a
+later parent commit without seeing the parent's later page versions.
+The controller publishes a usable receipt only after the daemon confirms
+the immutable interval. A lost reply permits an exact retry.
+
+A distributed vendor advertising this capability must verify continuous
+coverage, fence the parent and child incarnations, and durably protect the
+interval against concurrent reclamation before acknowledging it. Bound
+parent reads at the recorded end, verify any overlap on child archive, and
+keep each dependency through deletion until the timeline reaches DELETED.
+The authority must restore these bounds and dependencies before serving
+reads or starting GC after failover. Scheduling and selecting a snapshot
+do not require a separate forkpg transport.
 
 ## Review checklist for a new feature
 

@@ -1907,6 +1907,8 @@ main(int argc, char **argv)
 		PS_FRONTEND_CAP_ATOMIC_PINS |
 		PS_FRONTEND_CAP_FSM_RESET | PS_FRONTEND_CAP_WAL_BASE |
 		PS_FRONTEND_CAP_WAL_BASE_STATE | PS_FRONTEND_CAP_BRANCH_REDO_READ;
+	if (ps_storage == &PsStoragePosix)
+		hdr->frontend_capabilities |= PS_FRONTEND_CAP_SHARED_WAL;
 	if (archive_progress_registry_ready)
 		hdr->frontend_capabilities |= PS_FRONTEND_CAP_ARCHIVE_PROGRESS_SNAPSHOT |
 			PS_FRONTEND_CAP_ARCHIVE_PROGRESS_COORDINATION;

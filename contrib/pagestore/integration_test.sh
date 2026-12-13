@@ -679,19 +679,24 @@ assert "$($P -c "SELECT pagestore_retention_drop(0,1,9006,1);")" "0" \
 # With pagestore.redo_wal_from_store on, redo_page_asof reads its WAL records from
 # the daemon's shipped per-timeline log instead of local files -- so a compute with
 # no local WAL (a fresh branch) can materialize a page.  Ship the segment first.
-sw0=$($P -c "SELECT pg_current_wal_lsn();")
 $P -c "CREATE TABLE swal(id int, v text) WITH (autovacuum_enabled=off);
        INSERT INTO swal VALUES (1,'sw_base');
        CHECKPOINT;" >/dev/null
 $P -c "UPDATE swal SET v='sw_fpi' WHERE id=1;" >/dev/null   # FPI of block 0 after the checkpoint
 $P -c "INSERT INTO swal VALUES (2,'sw_delta');" >/dev/null  # a delta on block 0
 sw1=$($P -c "SELECT pg_current_wal_lsn();")
+# As in the preceding as-of checks, retain the requested index and WAL
+# before the switch lets the background indexer and GC advance past it.
+assert "$($P -c "SELECT pagestore_retention_set(0,1,9007,1,7,'$sw1');")" "0" \
+	"pin the store-backed redo horizon"
 $P -c "SELECT pg_switch_wal();" >/dev/null                  # complete the segment -> shipped to the store
 wait_walidx_visible swal || true
 sw_store=$($P -c "SET pagestore.redo_wal_from_store = on;
   SELECT position('sw_fpi'::bytea   in pagestore_redo_page_asof('swal',0,0,'$sw1')) > 0
      AND position('sw_delta'::bytea in pagestore_redo_page_asof('swal',0,0,'$sw1')) > 0;" | tail -1)
 assert "$sw_store" "t" "redo_page_asof replays base+deltas read from the store's shipped WAL (store-backed reader)"
+assert "$($P -c "SELECT pagestore_retention_drop(0,1,9007,1);")" "0" \
+	"release the store-backed redo horizon"
 
 # --- 15. daemon crash recovery: segment-log recovery of un-flushed writes -------
 # Restart the daemon with a flush threshold so high the rows below can never be

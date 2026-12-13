@@ -376,6 +376,11 @@ typedef struct PsWalIndexEntry
 /* CREATE_BRANCH with the frozen edge of a live sibling. blocknum names
  * the sibling and req_floor_lsn supplies its exact incarnation. */
 #define PS_BRANCH_REUSE_BASE UINT32_C(0x52425553)
+/* Seal an existing finite branch to an immutable parent WAL interval.
+ * req_lsn is the physical fork, req_floor_lsn the retained segment start,
+ * and data contains the exclusive uint64_t end. */
+#define PS_BRANCH_SHARE_WAL UINT32_C(0x5348574c)
+#define PS_FRONTEND_CAP_SHARED_WAL (UINT32_C(1) << 11)
 #define PS_FRONTEND_CAP_REUSE_BASE (UINT32_C(1) << 10)
 #define PS_FRONTEND_CAP_BRANCH_SEQ (UINT32_C(1) << 1)
 #define PS_FRONTEND_CAP_ATOMIC_PINS (UINT32_C(1) << 2)

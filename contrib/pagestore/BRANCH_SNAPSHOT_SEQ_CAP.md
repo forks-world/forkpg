@@ -19,6 +19,14 @@ The sibling persists its own edge in the existing timeline event format.
 Parent WAL after L is replayed only up to the requested target. The source
 branch's local versions never participate in that replay.
 
+**Managed history amendment.** A V3 `TIMELINE_META_EVENT_SHARED_WAL`
+record on a finite edge stores the exclusive WAL end T in the LSN slot
+and the first required segment F in the sequence slot, with F ≤ L ≤ T.
+F is a WAL position and never advances the admission sequence. Replay
+checks the original incarnations and restores the WAL dependency before
+GC. Only raw WAL read-through uses T. Page and indexed ancestor lookups
+continue to use the original (L, S). Each child holds its own dependency.
+
 **Status:** **Design frozen for implementation (2026-09-25), revision 9.** Changes made during implementation are recorded as amendments in the phase PRs. Items that code review must confirm are listed in §10.
 - Rev 9 (final) addresses round 7 (4101392015/4101392022/4101392030/4101392035/4101392043/4101392050); adds §10 and the detailed P1 scope (§9.3).
 - Rev 2 addressed PR #297 Codex round 1 and PR #296 comment 4100769750.

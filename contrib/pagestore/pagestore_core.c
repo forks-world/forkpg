@@ -6692,10 +6692,26 @@ typedef struct TimelineMeta
 	uint64_t	incarnation;		/* nonzero fencing generation */
 	uint64_t	parent_incarnation;	/* immutable generation of parent, or 1 for root */
 	uint64_t	branch_seq;		/* durable edge cap; unbounded until activation */
+	uint64_t	shared_wal_floor; /* first required parent archive segment */
+	uint64_t	shared_wal_end; /* exclusive, published last; zero for ordinary edges */
 } TimelineMeta;
 
 static TimelineMeta timelines[MAX_TIMELINES];
 static int branch_caps_active;
+
+static inline uint64_t
+timeline_shared_end(uint32_t tl)
+{
+	return __atomic_load_n(&timelines[tl].shared_wal_end, __ATOMIC_ACQUIRE);
+}
+
+static inline uint64_t
+timeline_wal_cap(uint32_t tl)
+{
+	uint64_t	end = timeline_shared_end(tl);
+
+	return end ? end : timelines[tl].branch_lsn;
+}
 
 /* Legacy edges stay unbounded; checked creates persist a finite edge cap. */
 static inline uint64_t
@@ -11208,6 +11224,8 @@ timeline_define_incarnation(uint32_t id, int parent, uint64_t branch_lsn,
 		return;
 	timelines[id].parent = parent;
 	timelines[id].branch_lsn = branch_lsn;
+	timelines[id].shared_wal_floor = 0;
+	__atomic_store_n(&timelines[id].shared_wal_end, 0, __ATOMIC_RELEASE);
 	timelines[id].branch_seq = PS_SEQ_UNBOUNDED;
 	timelines[id].parent_incarnation = parent_incarnation;
 	__atomic_store_n(&timelines[id].incarnation, incarnation, __ATOMIC_RELEASE);
@@ -11260,7 +11278,7 @@ wal_reclaim_frontier_level_allows(uint32_t timeline, uint64_t lsn)
 		return 1;
 	return timeline < MAX_TIMELINES && timelines[timeline].defined &&
 		timelines[timeline].parent >= 0 &&
-		lsn <= timelines[timeline].branch_lsn;
+		lsn <= timeline_wal_cap(timeline);
 }
 
 /* Check every local history level, applying the same branch cap used by
@@ -11289,8 +11307,8 @@ wal_reclaim_frontier_ancestry_allows(uint32_t timeline, uint64_t lsn)
 		if (timelines[current].parent >= MAX_TIMELINES ||
 			!timelines[timelines[current].parent].defined)
 			return 0;
-		if (timelines[current].branch_lsn < cap)
-			cap = timelines[current].branch_lsn;
+		if (timeline_wal_cap(current) < cap)
+			cap = timeline_wal_cap(current);
 		current = (uint32_t) timelines[current].parent;
 	}
 	return 0;
@@ -11717,7 +11735,7 @@ branch_create_request_ok(uint32_t new_tl, int parent, uint64_t branch_lsn,
 		if (timelines[new_tl].parent != parent ||
 			timelines[new_tl].branch_lsn != branch_lsn ||
 			timelines[new_tl].parent_incarnation != parent_current ||
-			timeline_is_used(new_tl) || wal_end_read(new_tl) != 0 ||
+			timeline_shared_end(new_tl) || timeline_is_used(new_tl) || wal_end_read(new_tl) != 0 ||
 			((current > 1 && target_incarnation != current) ||
 			 (current == 1 && target_incarnation != 0 &&
 			  target_incarnation != current)))
@@ -12343,6 +12361,9 @@ typedef struct TimelineRecEventV2
 #define TIMELINE_META_EVENT_CAP_ACTIVATION 3U
 /* Durable semantic upgrade: finite index views may replace FPI chains. */
 #define TIMELINE_META_EVENT_INDEX_BASES 4U
+/* A V3 shared-WAL event follows CREATE. Its branch_lsn and branch_seq
+ * slots hold the WAL end and floor. Older daemons reject this event. */
+#define TIMELINE_META_EVENT_SHARED_WAL 5U
 typedef struct TimelineRecEventV3
 {
 	uint32_t magic;
@@ -15462,6 +15483,21 @@ load_timelines(void)
 					if (rec.branch_seq != PS_SEQ_UNBOUNDED)
 						admission_seq_observe(rec.branch_seq);
 				}
+				else if (rec.kind == TIMELINE_META_EVENT_SHARED_WAL)
+				{
+					TimelineMeta *edge = &timelines[rec.id];
+
+					if (rec_len != sizeof(rec) || rec.state != PS_TIMELINE_LIVE ||
+						!timeline_has_parent(rec.id) || edge->state != PS_TIMELINE_LIVE ||
+						edge->parent != rec.parent || edge->incarnation != rec.incarnation ||
+						edge->parent_incarnation != rec.parent_incarnation ||
+						edge->branch_seq == PS_SEQ_UNBOUNDED || edge->shared_wal_end ||
+						rec.branch_seq > edge->branch_lsn || rec.branch_lsn < edge->branch_lsn ||
+						rec.branch_lsn == UINT64_MAX)
+						return -1;
+					edge->shared_wal_floor = rec.branch_seq;
+					edge->shared_wal_end = rec.branch_lsn;
+				}
 				else if (rec.kind == TIMELINE_META_EVENT_STATE)
 				{
 					uint32_t old_state;
@@ -15881,6 +15917,8 @@ wal_append_locked(uint32_t tl, uint64_t start_lsn,
 	return wal_segment_sync(tl);
 }
 
+static int64_t wal_read(uint32_t tl, uint64_t start, uint32_t len, unsigned char *out);
+
 static int
 wal_append(uint32_t tl, uint64_t start_lsn, const unsigned char *data,
 		   uint32_t len)
@@ -15888,8 +15926,25 @@ wal_append(uint32_t tl, uint64_t start_lsn, const unsigned char *data,
 	pthread_rwlock_t *lock = wal_log_lock_for(tl);
 	int rc;
 
-	if (lock == NULL)
+	if (lock == NULL || start_lsn + len < start_lsn)
 		return -1;
+	/* On promotion the first archived segment can overlap the inherited
+	 * prefix. Compare it before accepting a child-local suffix. Do not hold
+	 * a child WAL lock while reading the parent. */
+	if (len && start_lsn < timeline_shared_end(tl))
+	{
+		uint64_t	overlap = timeline_shared_end(tl) - start_lsn;
+		uint32_t	n = overlap < len ? (uint32_t) overlap : len;
+		unsigned char *buf = malloc(n);
+
+		if (!buf)
+			return -1;
+		rc = wal_read(timelines[tl].parent, start_lsn, n, buf) == n &&
+			memcmp(buf, data, n) == 0;
+		free(buf);
+		if (!rc)
+			return -1;
+	}
 	pthread_rwlock_wrlock(lock);
 	rc = wal_append_locked(tl, start_lsn, data, len);
 	pthread_rwlock_unlock(lock);
@@ -16360,7 +16415,8 @@ wal_segment_sync(uint32_t tl)
  * the parent may not have shipped yet.  Each hop therefore serves from its
  * own contiguous log coverage [log_start, ...) up to 'cap', and the next
  * (ancestor) hop's cap becomes min(cap, fork LSN, this hop's log_start):
- * the fork bound keeps ancestor-future records out of the branch's history,
+ * the fork bound (the sealed WAL end for a shared edge) keeps ancestor-future
+ * records out of the branch's history,
  * and the log_start bound keeps the byte count exact -- whatever the child
  * already served below the fork, the parent must not serve again.  Timeline
  * metadata is write-once after definition (see timeline_define), so the
@@ -16404,6 +16460,10 @@ wal_read_locked(uint32_t tl, uint64_t start, uint32_t len,
 		}
 		ls = wal_log_start(tl);
 
+		/* Even a partially re-archived first child segment cannot hide
+		 * shared bytes which are still authoritative on the parent. */
+		if (ls < timeline_shared_end(tl))
+			ls = timeline_shared_end(tl);
 		if (ls != UINT64_MAX && start + len > ls && start < cap)
 		{
 			uint64_t	ws = start > ls ? start : ls;
@@ -16423,8 +16483,8 @@ wal_read_locked(uint32_t tl, uint64_t start, uint32_t len,
 		/* everything below min(cap, fork, own coverage) is the parent's */
 		if (!timeline_has_parent(tl))
 			break;
-		if (timelines[tl].branch_lsn < cap)
-			cap = timelines[tl].branch_lsn;
+		if (timeline_wal_cap(tl) < cap)
+			cap = timeline_wal_cap(tl);
 		if (ls < cap)
 			cap = ls;
 		if (start >= cap)
@@ -27363,6 +27423,10 @@ retention_effective_floor_internal(uint32_t timeline, uint32_t resource,
 			retention_floor_add(cap, &floor);
 		if (resource == PS_RETENTION_RESOURCE_WAL)
 		{
+			/* The segment containing checkpoint redo can precede the
+			 * physical fork. Keep it through the DELETING transition. */
+			if (candidate != timeline && timeline_shared_end(candidate))
+				retention_floor_add(timelines[candidate].shared_wal_floor, &floor);
 			controls[ncontrols].timeline = candidate;
 			controls[ncontrols].cap = cap;
 			ncontrols++;
@@ -29261,6 +29325,60 @@ ps_request_payload_fits(const PsChannel *ch)
 	}
 }
 
+/* CREATE admission excludes reclamation and concurrent writers. The
+ * shared interval is immutable for one child incarnation. Never move the
+ * page edge or extend the interval on a retry. */
+static int
+timeline_share_wal(PsChannel *ch)
+{
+	uint32_t	tl = ch->timeline;
+	uint32_t	parent = ch->parent_timeline;
+	uint64_t	floor = ch->req_floor_lsn;
+	uint64_t	end;
+	TimelineRecEventV3 rec = {0};
+
+	if (ps_storage != &PsStoragePosix ||
+		ch->datalen != sizeof(end) || tl == 0 || tl >= MAX_TIMELINES ||
+		parent >= MAX_TIMELINES || !ch->incarnation || !ch->req_seq ||
+		!branch_parent_token_ok(tl, ch->incarnation) ||
+		!branch_parent_token_ok(parent, ch->req_seq) ||
+		!branch_exists_with_metadata(tl, (int) parent, ch->req_lsn) ||
+		timelines[tl].parent_incarnation != ch->req_seq ||
+		timeline_branch_seq(tl) == PS_SEQ_UNBOUNDED)
+		return -1;
+	memcpy(&end, ch->data, sizeof(end));
+	if (!floor || floor > ch->req_lsn || end < ch->req_lsn || end == UINT64_MAX)
+		return -1;
+	if (timeline_shared_end(tl))
+		return timelines[tl].shared_wal_floor == floor &&
+			timeline_shared_end(tl) == end ? 0 : -1;
+	/* A cold flat-log coverage cursor starts at the first chunk, which can
+	 * precede the requested floor. Advance it from that known boundary. */
+	if (timeline_is_used(tl) || wal_end_read(tl) ||
+		!wal_reclaim_frontier_ancestry_allows(parent, floor) ||
+		wal_log_start(parent) > floor || wal_end_read(parent) < end ||
+		!wal_coverage_advance(parent, wal_log_start(parent), end))
+		return -1;
+
+	rec.magic = TIMELINE_META_V2_MAGIC;
+	rec.rec_len = sizeof(rec);
+	rec.kind = TIMELINE_META_EVENT_SHARED_WAL;
+	rec.id = tl;
+	rec.parent = parent;
+	rec.state = PS_TIMELINE_LIVE;
+	rec.incarnation = ch->incarnation;
+	rec.parent_incarnation = ch->req_seq;
+	rec.branch_lsn = end;
+	rec.branch_seq = floor;
+	rec.crc = timeline_event_v3_crc(&rec);
+	if (timeline_meta_append(&rec, sizeof(rec)) != 0)
+		return -1;
+	timelines[tl].shared_wal_floor = floor;
+	__atomic_store_n(&timelines[tl].shared_wal_end, end, __ATOMIC_RELEASE);
+	wal_reclaim_proof_changed();
+	return 0;
+}
+
 int
 ps_handle_meta(PsChannel *ch)
 {
@@ -29586,6 +29704,14 @@ ps_handle_meta(PsChannel *ch)
 				bool proven = reuse || ch->is_redo == PS_BRANCH_R2_PROVEN;
 
 				ch->result = 0;
+				if (ch->is_redo == PS_BRANCH_SHARE_WAL)
+				{
+					if (timeline_share_wal(ch) != 0)
+						ch->status = PS_STATUS_ERROR;
+					else
+						ch->result = PS_BRANCH_RESULT_FINITE;
+					break;
+				}
 
 				if (!branch_create_request_ok(ch->timeline,
 										(int) ch->parent_timeline, ch->req_lsn,
@@ -29745,7 +29871,9 @@ ps_handle_meta(PsChannel *ch)
 			break;
 
 		case PS_OP_WAL_SIZE:
-			ch->req_lsn = wal_end_read(tl);	/* output: end LSN of this timeline's WAL */
+			ch->req_lsn = wal_end_read(tl);
+			if (ch->req_lsn < timeline_shared_end(tl))
+				ch->req_lsn = timeline_shared_end(tl);
 			break;
 
 		case PS_OP_WAL_READ:
