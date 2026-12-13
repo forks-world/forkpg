@@ -336,7 +336,7 @@ static void inspection_metrics_changed(void);
 static void inspection_timeline_cache_changed(void);
 static void publish_inspection_metrics(int force);
 static uint64_t inspection_now_ns(void);
-static int branch_frontiers_allow(int parent, uint64_t branch_lsn);
+static int branch_frontiers_allow(int parent, uint64_t branch_lsn, uint32_t reader);
 static uint64_t fork_meta_snapshot_cutoff_lsn;
 static uint64_t fork_meta_snapshot_cutoff_seq;
 static int page_prune_fences(uint32_t timeline, PsHistoryFence **fences_out,
@@ -11696,11 +11696,16 @@ branch_parent_token_ok(int parent, uint64_t expected_incarnation)
  * separate from req_seq: req_seq is already the parent token for this op,
  * while all other requests use it for admission/read fencing. */
 static int
-branch_create_request_ok(uint32_t new_tl, int parent, uint64_t branch_lsn,
-						 uint64_t target_incarnation,
-						 uint64_t parent_incarnation,
-						 uint64_t *new_incarnation)
+branch_create_request_ok(const PsChannel *ch, uint64_t *new_incarnation,
+						 uint64_t *source_seq)
 {
+	uint32_t new_tl = ch->timeline;
+	int parent = (int) ch->parent_timeline;
+	uint64_t branch_lsn = ch->req_lsn;
+	uint64_t target_incarnation = ch->incarnation;
+	uint64_t parent_incarnation = ch->req_seq;
+	uint32_t reader = ch->parent_timeline;
+	uint64_t seq = PS_SEQ_UNBOUNDED;
 	uint64_t current;
 	uint64_t parent_current;
 
@@ -11714,12 +11719,33 @@ branch_create_request_ok(uint32_t new_tl, int parent, uint64_t branch_lsn,
 		return 0;
 	if (!branch_parent_chain_ok(new_tl, parent))
 		return 0;
+	/* Both CHECK and CREATE must prove the same live finite source. Only
+	 * a sibling inheriting its exact (LSN, sequence) may use the structural
+	 * page fence that kept this view through parent compaction. */
+	if (ch->is_redo == PS_BRANCH_REUSE_BASE)
+	{
+		uint32_t source = ch->blocknum;
+
+		if (!source || source >= MAX_TIMELINES || source == new_tl ||
+			!target_incarnation || parent_incarnation != parent_current ||
+			!ch->req_floor_lsn || !branch_parent_token_ok(source, ch->req_floor_lsn) ||
+			timelines[source].parent != parent ||
+			timelines[source].branch_lsn != branch_lsn ||
+			timelines[source].parent_incarnation != parent_current)
+			return 0;
+		seq = timeline_branch_seq(source);
+		if (!seq || seq == PS_SEQ_UNBOUNDED)
+			return 0;
+		reader = source;
+		if (source_seq)
+			*source_seq = seq;
+	}
 	if (!timelines[new_tl].defined)
 	{
 		if (target_incarnation != 0 && target_incarnation != 1)
 			return 0;
 		if (!branch_request_ok(new_tl, parent, branch_lsn) ||
-			!branch_frontiers_allow(parent, branch_lsn))
+			!branch_frontiers_allow(parent, branch_lsn, reader))
 			return 0;
 		if (new_incarnation)
 			*new_incarnation = 1;
@@ -11734,6 +11760,7 @@ branch_create_request_ok(uint32_t new_tl, int parent, uint64_t branch_lsn,
 		/* Exact metadata retries are the explicitly idempotent case. */
 		if (timelines[new_tl].parent != parent ||
 			timelines[new_tl].branch_lsn != branch_lsn ||
+			(seq != PS_SEQ_UNBOUNDED && timeline_branch_seq(new_tl) != seq) ||
 			timelines[new_tl].parent_incarnation != parent_current ||
 			timeline_shared_end(new_tl) || timeline_is_used(new_tl) || wal_end_read(new_tl) != 0 ||
 			((current > 1 && target_incarnation != current) ||
@@ -11747,7 +11774,7 @@ branch_create_request_ok(uint32_t new_tl, int parent, uint64_t branch_lsn,
 	if (__atomic_load_n(&timelines[new_tl].state, __ATOMIC_ACQUIRE) !=
 		PS_TIMELINE_DELETED || current == UINT64_MAX ||
 		target_incarnation == 0 || target_incarnation != current + 1 ||
-		!branch_frontiers_allow(parent, branch_lsn))
+		!branch_frontiers_allow(parent, branch_lsn, reader))
 		return 0;
 	if (new_incarnation)
 		*new_incarnation = target_incarnation;
@@ -11757,7 +11784,7 @@ branch_create_request_ok(uint32_t new_tl, int parent, uint64_t branch_lsn,
 /* Project a requested branch horizon through every ancestor cap and reject
  * any ancestor whose durable reclamation frontier has already passed it. */
 static int
-branch_frontiers_allow(int parent, uint64_t branch_lsn)
+branch_frontiers_allow(int parent, uint64_t branch_lsn, uint32_t reader)
 {
 	uint64_t cap = branch_lsn;
 
@@ -11767,7 +11794,7 @@ branch_frontiers_allow(int parent, uint64_t branch_lsn)
 			!wal_reclaim_frontier_ancestry_allows((uint32_t) t, cap) ||
 			walidx_frontier_publication_pending((uint32_t) t) ||
 			(cap < page_frontier_current((uint32_t) t).lsn &&
-			 !page_frontier_structural_fence_active((uint32_t) parent, (uint32_t) t, cap)) ||
+			 !page_frontier_structural_fence_active(reader, (uint32_t) t, cap)) ||
 			(cap < walidx_frontier_current((uint32_t) t) &&
 			 !walidx_frontier_exception_active((uint32_t) t, cap)))
 			return 0;
@@ -29726,10 +29753,7 @@ ps_handle_meta(PsChannel *ch)
 					break;
 				}
 
-				if (!branch_create_request_ok(ch->timeline,
-										(int) ch->parent_timeline, ch->req_lsn,
-										ch->incarnation, ch->req_seq,
-										&new_incarnation))
+				if (!branch_create_request_ok(ch, &new_incarnation, &branch_seq))
 				{
 					ch->status = PS_STATUS_ERROR;
 					break;
@@ -29742,35 +29766,10 @@ ps_handle_meta(PsChannel *ch)
 					ch->status = PS_STATUS_ERROR;
 					break;
 				}
-				/* CREATE holds all shards and the timeline map exclusively.
-				 * Copy the original parent edge, never the sibling's own
-				 * versions or the parent's current admission sequence. */
-				if (reuse)
-				{
-					uint32_t source = ch->blocknum;
-
-					if (source == 0 || source == tl || ch->incarnation == 0 ||
-						ch->req_seq != parent_incarnation || ch->req_floor_lsn == 0 ||
-						!branch_exists_with_metadata(source, (int) ch->parent_timeline,
-													 ch->req_lsn) ||
-						!branch_parent_token_ok(source, ch->req_floor_lsn) ||
-						timelines[source].parent_incarnation != parent_incarnation ||
-						(branch_seq = timeline_branch_seq(source)) == PS_SEQ_UNBOUNDED ||
-						branch_seq == 0)
-					{
-						ch->status = PS_STATUS_ERROR;
-						break;
-					}
-				}
 				if (timelines[ch->timeline].defined &&
 					__atomic_load_n(&timelines[ch->timeline].state,
 												__ATOMIC_ACQUIRE) == PS_TIMELINE_LIVE)
 				{
-					if (reuse && timeline_branch_seq(tl) != branch_seq)
-					{
-						ch->status = PS_STATUS_ERROR;
-						break;
-					}
 					if (timeline_branch_seq(ch->timeline) != PS_SEQ_UNBOUNDED)
 					{
 						if (!proven)
@@ -29818,13 +29817,7 @@ ps_handle_meta(PsChannel *ch)
 			 * This keeps prepare/retry paths deterministic: invalid requests are
 			 * rejected in-place before any SLRU directory mutation.
 			 */
-			if (branch_create_request_ok(ch->timeline,
-										(int) ch->parent_timeline, ch->req_lsn,
-										ch->incarnation, ch->req_seq, NULL))
-			{
-				/* valid */
-			}
-			else
+			if (!branch_create_request_ok(ch, NULL, NULL))
 				ch->status = PS_STATUS_ERROR;
 			break;
 		case PS_OP_REQUIRE_BRANCH:

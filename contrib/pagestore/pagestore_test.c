@@ -6872,11 +6872,11 @@ run_shared_wal_suite(const char *daemon_path, const char *tmpbase)
 }
 
 static int
-op_reuse_base(uint32_t child, uint32_t source, uint64_t token, uint64_t fork)
+op_reuse_request(uint32_t child, uint32_t source, uint64_t token, uint64_t fork, int check_only)
 {
 	PsChannel  *ch = ps_channel(cl_shm, cl_chan);
 
-	ch->opcode = PS_OP_CREATE_BRANCH;
+	ch->opcode = check_only ? PS_OP_CHECK_BRANCH : PS_OP_CREATE_BRANCH;
 	ch->timeline = child;
 	ch->parent_timeline = 0;
 	ch->req_lsn = fork;
@@ -6889,6 +6889,12 @@ op_reuse_base(uint32_t child, uint32_t source, uint64_t token, uint64_t fork)
 	ch->is_redo = 0;
 	ch->req_floor_lsn = 0;
 	return ch->status;
+}
+
+static int
+op_reuse_base(uint32_t child, uint32_t source, uint64_t token, uint64_t fork)
+{
+	return op_reuse_request(child, source, token, fork, 0);
 }
 
 static void
@@ -7138,6 +7144,16 @@ run_bugb_suite(const char *daemon_path, const char *tmpbase)
 	check(page_has_tag(rb, ps, 0x30), "parent newest retains the rewrite bytes and ordering");
 	check_bugb_state(ps, rb);
 	fprintf(stderr, "  (reverified after forced page compaction)\n");
+	check(op_check_branch_status(6, 0, 1500) == PS_STATUS_ERROR,
+		  "ordinary branch cannot borrow a snapshot's page fence");
+	check(op_reuse_request(6, 1, 2, 1500, 1) == PS_STATUS_ERROR,
+		  "snapshot preflight rejects a stale source after compaction");
+	check(op_reuse_request(6, 1, 1, 1500, 1) == PS_STATUS_OK,
+		  "snapshot preflight uses the retained source after compaction");
+	check(op_reuse_base(6, 1, 1, 1500) == PS_STATUS_OK,
+		  "can still fork from a retained snapshot below the page frontier");
+	op_read_tl(6, 103, 0, 0, rb);
+	check(page_has_tag(rb, ps, 0x10), "late sibling retains the frozen pre-rewrite page");
 
 
 	client_detach();

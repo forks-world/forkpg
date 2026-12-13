@@ -187,7 +187,8 @@ extern int pagestore_localsvc_wal_base_read(const PageStoreRelKey *key,
 extern void pagestore_localsvc_check_branch(uint32 new_tl, uint32 parent_tl,
 										   uint64 branch_lsn,
 										   uint64 target_incarnation,
-										   uint64 parent_incarnation);
+										   uint64 parent_incarnation,
+										   uint32 source, uint64 source_incarnation);
 extern void pagestore_localsvc_require_branch(uint32 new_tl, uint32 parent_tl,
 											 uint64 branch_lsn,
 											 uint64 target_incarnation,

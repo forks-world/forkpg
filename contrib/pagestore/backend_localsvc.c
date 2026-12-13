@@ -1365,11 +1365,15 @@ pagestore_localsvc_require_branch_seq(void)
 void
 pagestore_localsvc_check_branch(uint32 new_tl, uint32 parent_tl,
 								uint64 branch_lsn, uint64 target_incarnation,
-								uint64 parent_incarnation)
+								uint64 parent_incarnation,
+								uint32 source, uint64 source_incarnation)
 {
 	PsChannel  *ch = ls_chan();
 
 	ch->opcode = PS_OP_CHECK_BRANCH;
+	ch->is_redo = source ? PS_BRANCH_REUSE_BASE : 0;
+	ch->blocknum = source;
+	ch->req_floor_lsn = source_incarnation;
 	ch->timeline = new_tl;
 	ch->parent_timeline = parent_tl;
 	ch->req_lsn = branch_lsn;

@@ -14837,7 +14837,7 @@ pagestore_prepare_branch_impl(const char *target_dir, int32 new_tl,
 				(errmsg("target LSN precedes the base cutoff")));
 
 	pagestore_localsvc_check_branch((uint32) new_tl, (uint32) parent_tl,
-									(uint64) target, incarnation, parent_incarnation);
+									(uint64) target, incarnation, parent_incarnation, 0, 0);
 
 	/*
 	 * Normalize the commit-ts horizons BEFORE the idempotency check and
@@ -15351,7 +15351,8 @@ pagestore_copy_branch_base(const char *src, const char *dst,
 	if (check_only)
 	{
 		pagestore_localsvc_check_branch(child, header->parent_timeline,
-										header->fork_lsn, token, parent_inc);
+										header->fork_lsn, token, parent_inc,
+										header->new_timeline, source_inc);
 		return;
 	}
 
@@ -15455,7 +15456,7 @@ pagestore_stage_branch_wal_impl(FunctionCallInfo fcinfo, bool clone, bool share)
 	}
 	child_end = pagestore_localsvc_wal_end_for(child, inc, 0);
 	if (!expected || child_end == 0)
-		pagestore_localsvc_check_branch(child, parent, base, inc, parent_inc);
+		pagestore_localsvc_check_branch(child, parent, base, inc, parent_inc, 0, 0);
 	else if (child_end > target)
 		ereport(ERROR, (errmsg("child WAL already extends past the requested target")));
 
