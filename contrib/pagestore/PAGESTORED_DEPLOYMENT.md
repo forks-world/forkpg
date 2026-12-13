@@ -210,13 +210,23 @@ also support incremental indexing and checkpoint recovery.
 | `WAL_TIME_SOURCE` | Return the active switch only for the matching system and live incarnation with a newer completed segment to index. |
 | `WAL_TIME_FLUSH` | Checkpoint the matching active index. Ignore stale publications for a different snapshot. |
 
-Online snapshot preparation registers the switch. The PostgreSQL archiver
-requests the source and checkpoints progress after shipping a complete
-segment, independently of the optional per-page WAL index worker.
+Online snapshot preparation registers the switch. A dedicated PostgreSQL
+worker polls the owner for completed segments and checkpoints progress.
+The archive callback only ships WAL. The worker can restart or catch up
+without requiring an additional archive event. Its read rate is controlled
+by the writer and applies independently of the optional page index worker.
 The POSIX owner publishes a checksummed file by atomic replacement.
 On restart it validates the surviving WAL prefix before serving a hit.
-An older owner can continue to serve the original lookup and add operations.
-The SQL and controller interfaces remain unchanged.
+
+`PS_FRONTEND_CAP_WAL_TIME_STATUS` adds `WAL_TIME_STATUS`. The current
+owner must return a consistent snapshot of the shipped end, active fork,
+verified end and saved end for one parent incarnation. A missing or
+reclaimed snapshot exposes only the shipped end. PostgreSQL rounds it
+down to a completed segment before computing lag. The worker retries a
+pending checkpoint even when WAL shipment is idle. Owners with only the
+archive capability can continue to serve `WAL_TIME_SOURCE`; SQL reports
+`supported = false` for status in that configuration. The controller
+requires no changes.
 
 A distributed owner advertising this capability must accept summaries
 only from a trusted decoder of its immutable WAL. Fence publication and

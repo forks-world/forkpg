@@ -2243,6 +2243,40 @@ pagestore_localsvc_walidx_commit(uint64 start_lsn, uint64 end_lsn)
 	ls_exec(ch);
 }
 
+/* One owner snapshot. A zero fork means there is no retained active base.
+ * A false return identifies an older owner without progress reporting. */
+bool
+pagestore_localsvc_wal_time_status(PsWalTimePoint *point, uint64 *shipped, uint64 *saved)
+{
+	PsChannel  *ch = ls_chan();
+	uint64		system_id = point->system_id;
+
+	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_WAL_TIME_STATUS))
+		return false;
+	ch->opcode = PS_OP_WAL_TIME_STATUS;
+	ch->timeline = (uint32) localsvc_timeline;
+	ch->incarnation = ls_expected_incarnation(ch->timeline);
+	ch->datalen = sizeof(*point);
+	memcpy(ch->data, point, sizeof(*point));
+	ls_exec(ch);
+	*shipped = ch->req_lsn;
+	*saved = ch->req_seq;
+	if (ch->result == 0)
+	{
+		memset(point, 0, sizeof(*point));
+		return true;
+	}
+	if (ch->result != 1 || ch->datalen != sizeof(*point))
+		elog(ERROR, "invalid WAL time index status response");
+	memcpy(point, ch->data, sizeof(*point));
+	if (point->system_id != system_id || !point->switch_lsn ||
+		point->switch_lsn >= point->fork_lsn || point->fork_lsn > point->end_lsn ||
+		point->end_lsn > *shipped ||
+		(*saved && (*saved < point->fork_lsn || *saved > point->end_lsn)))
+		elog(ERROR, "invalid WAL time index horizons");
+	return true;
+}
+
 /* An older owner or an unavailable cache just costs a sequential scan. */
 bool
 pagestore_localsvc_wal_time_point(PsWalTimePoint *point, PsOpcode op)

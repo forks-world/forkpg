@@ -255,7 +255,7 @@ until a higher controller generation takes over.
 
 Use the installed controller with the same schema-2 configuration as the
 serialized flow below. Install the matching library and controller, upgrade
-the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.12'`, and
+the writer extension with `ALTER EXTENSION pagestore UPDATE TO '1.13'`, and
 let the materializer replay the upgrade before invoking the controller.
 
 ```sh
@@ -461,7 +461,7 @@ and reuse require an explicit retention policy.
 
 ### Branch at a timestamp
 
-Install the matching daemon, controller and 1.12 extension. On the original
+Install the matching daemon, controller and 1.13 extension. On the original
 writer, update the extension and let the materializer replay the change.
 Use a managed history pool and an unused child configuration.
 
@@ -492,14 +492,19 @@ transactions can finish out of timestamp order, so this selects a WAL
 prefix. It requires no commit timestamp tracking.
 
 With `pagestore.wal_time_index` enabled (the default), online preparation
-registers the verified switch with pagestored. After shipping each complete
-WAL segment, the writer's archive module asks for the latest registered
-snapshot and indexes the verified suffix through the last complete record.
-A record spanning segments is retried when the next segment arrives.
-This adds decoding and index checkpoint I/O to the archive callback.
-Indexing errors leave the shipped WAL available for sequential verification.
+registers the verified switch with pagestored. A dedicated PostgreSQL
+background worker on the WAL-only writer polls the owner every 500 ms
+when idle. It catches up from the active snapshot through complete archive
+segments, including WAL shipped while the worker was offline. The archive
+callback can acknowledge shipment immediately. Branch queries can scan
+the unindexed suffix while the worker is paused or behind.
 
-The archiver, timestamp resolver and exact LSN staging code use the same
+Allow one additional `max_worker_processes` slot on an unpinned localsvc
+writer with archiving enabled and both routing options off. Restart the
+writer after installing the library to register the worker. It runs after
+recovery and is independent of `pagestore.auto_wal_index`.
+
+The worker, timestamp resolver and exact LSN staging code use the same
 decoder. They publish verified record boundaries roughly every MiB and
 at the scan tail. Each boundary stores the greatest local commit or abort
 time seen since the snapshot switch. The transaction that stops a time scan is
@@ -516,7 +521,7 @@ the later transaction required to prove a time cut.
 The POSIX owner keeps up to 512 points (about 24 KiB) per index and
 widens the spacing for long intervals. It checkpoints the active snapshot
 per parent timeline and keeps a second, volatile index for older queries.
-A historical query cannot move the archiver back to an older snapshot.
+A historical query cannot move the worker back to an older snapshot.
 The index creates no retention pin.
 
 At registration and after a scan changes the active index, pagestored
@@ -535,6 +540,41 @@ To compare the paths, run the same lookup with
 `SET client_min_messages = debug1` and toggle `pagestore.wal_time_index`
 as a superuser. The messages report the resume LSN on a hit and the
 number of archived WAL page reads.
+
+#### Monitor and throttle background time indexing
+
+On the writer, query the extension in its installed schema. The following
+example uses the default search path.
+
+```sql
+SELECT * FROM pagestore_wal_time_index_status();
+ALTER SYSTEM SET pagestore.wal_time_index_rate_mb = 16;
+SELECT pg_reload_conf();
+```
+
+The default limit is 64 MiB/s of background WAL reads. Set the rate to
+zero and reload to pause. Restore a positive rate and reload to resume.
+The worker charges the actual read-ahead bytes, including resume checks.
+Switch padding contributes to LSN distance but may require very little
+I/O. The worker finishes a complete record after roughly 16 MiB per batch.
+It waits for another complete segment when the last record is incomplete.
+Foreground scans and WAL shipping have independent throughput.
+
+| Field | Meaning |
+|---|---|
+| `supported` | The owner advertises time index status reporting. |
+| `fork_lsn` | Physical fork of the active retained snapshot. |
+| `archived_lsn` | Shipped WAL end rounded down to a complete segment. |
+| `indexed_lsn` | Last verified record end, initially the fork. |
+| `persisted_lsn` | Last successfully checkpointed index end. A restart can lose newer points. |
+| `lag_bytes` | Distance from the indexed end to the complete archive end. A partial record can leave a nonzero lag. |
+| `rate_limit_mb` | Configured background read limit in MiB/s. |
+
+Missing horizons and their dependent lag are NULL. An idle writer without
+a registered snapshot still reports the archive boundary when supported.
+Progress includes foreground scans. A configured rate does not certify
+worker liveness. Check the PostgreSQL log for deferred scans or worker
+registration failures. The function is revoked from PUBLIC by default.
 
 If the archive lacks a later transaction, the controller allocates one XID
 in an empty transaction on the writer, switches WAL and waits for archival.

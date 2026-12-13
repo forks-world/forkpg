@@ -268,6 +268,9 @@ listen_addresses = '127.0.0.1'
 port = $WPORT
 track_commit_timestamp = on
 EOF
+if [ -n "$HISTORY" ]; then
+	echo 'pagestore.wal_time_index_rate_mb = 0' >>"$WRITER/postgresql.conf"
+fi
 
 "$BIN/pg_ctl" -D "$WRITER" -l "$WRITER/writer.log" -w start >/dev/null 2>&1 ||
 	fail "WAL-only writer did not start"
@@ -321,9 +324,11 @@ assert_eq "$api_count" "9" "1.6 exposes the branch, retention and timeline lifec
 assert_eq "$("${WP[@]}" -c "SELECT extversion FROM pg_extension WHERE extname = 'pagestore';")" "1.6" \
 	"fresh extension install uses version 1.6"
 if [ "$ONLINE" = --online ]; then
-	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.12';
+	"${WP[@]}" -c "ALTER EXTENSION pagestore UPDATE TO '1.13';
 		CREATE TABLE online_stream(id int PRIMARY KEY, before_lsn pg_lsn);" >/dev/null ||
 		fail "could not upgrade to the online branch API"
+	assert_eq "$("${WP[@]}" -c "SELECT supported AND fork_lsn IS NULL AND lag_bytes IS NULL
+		FROM pagestore_ext.pagestore_wal_time_index_status()")" t "time index status before first snapshot"
 fi
 "${WP[@]}" -c "CREATE FUNCTION pagestore_read_at(regclass, int, int, pg_lsn) RETURNS bytea
  AS 'pagestore','pagestore_read_at' LANGUAGE C STRICT;
@@ -817,9 +822,30 @@ ROLLBACK;
 CREATE INDEX cut_idx ON cut_data(payload) WHERE id < 1000;
 SQL
 	if [ -n "$HISTORY" ]; then
-		# End a segment before the requested cuts. The first lookup must
-		# already be able to resume from this archive-built prefix.
+		# Archive real payload while background indexing is paused. The
+		# archiver must acknowledge the switch without building the index.
+		"${WP[@]}" -c "BEGIN; INSERT INTO cut_data VALUES (2000, repeat('x', 1700000)); ROLLBACK;" >/dev/null ||
+			fail "time index backlog workload"
 		archive_current_wal || fail "time index prefix did not reach pagestore"
+		index_status=pagestore_ext.pagestore_wal_time_index_status
+		assert_eq "$("${WP[@]}" -c "SELECT rate_limit_mb = 0 AND indexed_lsn = fork_lsn
+			AND persisted_lsn = fork_lsn AND archived_lsn > indexed_lsn
+			AND lag_bytes = archived_lsn - indexed_lsn FROM $index_status()")" t \
+			"archival succeeds while the background time index is paused"
+		"${WP[@]}" -c "ALTER SYSTEM SET pagestore.wal_time_index_rate_mb = 2" >/dev/null ||
+			fail "configure background time index rate"
+		rate_started=$(python3 -c 'import time; print(time.monotonic())')
+		"${WP[@]}" -c 'SELECT pg_reload_conf()' >/dev/null || fail "reload time index rate"
+		for _ in $(seq 1 300); do
+			caught_up=$("${WP[@]}" -c "SELECT rate_limit_mb = 2 AND lag_bytes = 0
+				AND persisted_lsn = archived_lsn FROM $index_status()") || fail "query time index progress"
+			[ "$caught_up" = t ] && break
+			sleep 0.1
+		done
+		assert_eq "$caught_up" t "worker catches up and checkpoints without another archive event"
+		# The uncompressed payload alone takes over 800 ms at 2 MiB/s.
+		python3 -c 'import sys,time; sys.exit(time.monotonic() - float(sys.argv[1]) < 0.65)' "$rate_started" ||
+			fail "worker exceeded the configured read rate"
 		abort_time=$("${WP[@]}" -q -c "BEGIN; UPDATE cut_data SET payload='discard' WHERE id=1;
 			SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"');
 			ROLLBACK;") || fail "could not capture time before abort"

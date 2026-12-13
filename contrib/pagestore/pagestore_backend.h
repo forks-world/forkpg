@@ -240,6 +240,8 @@ extern int	pagestore_localsvc_walidx_get(const PageStoreRelKey *key,
 extern uint64 pagestore_localsvc_walidx_progress(void);
 extern void pagestore_localsvc_walidx_commit(uint64 start_lsn, uint64 end_lsn);
 extern bool pagestore_localsvc_wal_time_point(PsWalTimePoint *point, PsOpcode op);
+extern bool pagestore_localsvc_wal_time_status(PsWalTimePoint *point, uint64 *shipped,
+											   uint64 *saved);
 extern bool pagestore_localsvc_timeline_parent(uint32 timeline,
 											 uint32 *parent_timeline,
 											 uint64 *branch_lsn);

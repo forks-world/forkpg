@@ -107,6 +107,7 @@ install_data(
   'pagestore--1.9--1.10.sql',
   'pagestore--1.10--1.11.sql',
   'pagestore--1.11--1.12.sql',
+  'pagestore--1.12--1.13.sql',
   kwargs: contrib_data_args,
 )
 

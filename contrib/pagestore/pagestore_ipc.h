@@ -207,6 +207,7 @@ typedef enum PsOpcode
 	PS_OP_WAL_TIME_TRACK,		/* register a verified online snapshot */
 	PS_OP_WAL_TIME_SOURCE,		/* active switch for the segment archiver */
 	PS_OP_WAL_TIME_FLUSH,		/* checkpoint the sparse index after a scan */
+	PS_OP_WAL_TIME_STATUS,		/* active prefix and checkpoint horizons */
 } PsOpcode;
 
 typedef enum PsTimelineState
@@ -392,6 +393,7 @@ typedef struct PsWalIndexEntry
 #define PS_FRONTEND_CAP_RETIRE_HISTORY (UINT32_C(1) << 12)
 #define PS_FRONTEND_CAP_WAL_TIME_INDEX (UINT32_C(1) << 13)
 #define PS_FRONTEND_CAP_WAL_TIME_ARCHIVE (UINT32_C(1) << 14)
+#define PS_FRONTEND_CAP_WAL_TIME_STATUS (UINT32_C(1) << 15)
 #define PS_FRONTEND_CAP_REUSE_BASE (UINT32_C(1) << 10)
 #define PS_FRONTEND_CAP_BRANCH_SEQ (UINT32_C(1) << 1)
 #define PS_FRONTEND_CAP_ATOMIC_PINS (UINT32_C(1) << 2)
@@ -411,7 +413,10 @@ typedef struct PsWalIndexEntry
  * TRACK and FLUSH use only system_id, switch_lsn and fork_lsn. SOURCE
  * supplies system_id and the completed segment end and returns the
  * tracked switch and fork if there is work. All three are optional under
- * WAL_TIME_ARCHIVE. Times are signed microseconds since the PostgreSQL epoch.
+ * WAL_TIME_ARCHIVE. STATUS takes system_id and returns the raw shipped end in
+ * req_lsn and the saved end in req_seq (zero if unsaved). If result is 1,
+ * data names the retained base and its indexed end, initially the fork.
+ * Times are signed microseconds since the PostgreSQL epoch.
  */
 typedef struct PsWalTimePoint
 {

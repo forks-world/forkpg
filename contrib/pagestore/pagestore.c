@@ -194,6 +194,7 @@ PGDLLEXPORT void pagestore_reader_snapshot_worker_main(Datum main_arg);
 PGDLLEXPORT void pagestore_reader_artifact_launcher_main(Datum main_arg);
 PGDLLEXPORT void pagestore_reader_artifact_database_main(Datum main_arg);
 PGDLLEXPORT void pagestore_wal_index_worker_main(Datum main_arg);
+PGDLLEXPORT void pagestore_wal_time_worker_main(Datum main_arg);
 PGDLLEXPORT void pagestore_archive_progress_worker_main(Datum main_arg);
 
 /* GUC state */
@@ -208,6 +209,7 @@ static bool pagestore_auto_reader_artifacts = false;
 static int	pagestore_reader_artifact_interval = 5;
 static bool pagestore_auto_wal_index = false;
 static bool pagestore_wal_time_index = true;
+static int	pagestore_wal_time_index_rate_mb = 64;
 static bool pagestore_materializer = false;
 static char *pagestore_retention_owner_id_str = NULL;
 static char *pagestore_retention_owner_generation_str = NULL;
@@ -3436,8 +3438,6 @@ pagestore_archive_defer(bool materializer)
 #endif
 }
 
-static void pagestore_archive_time_index(XLogRecPtr end);
-
 static bool
 pagestore_archive_file(ArchiveModuleState *state, const char *file,
 					   const char *path)
@@ -3612,8 +3612,6 @@ pagestore_archive_file(ArchiveModuleState *state, const char *file,
 	}
 	pfree(buf);
 	close(fd);
-	if (pagestore_wal_time_index && off == wal_segment_size)
-		pagestore_archive_time_index(seg_start + off);
 	return true;
 }
 
@@ -15231,7 +15229,39 @@ typedef struct OnlineWalScan
 	XLogRecPtr	archive_end;	/* time scans only */
 	uint64		page_reads;
 	PageStoreIndexReadAhead *prefetch;
+	uint64		prefetched;
+	instr_time	started;
 } OnlineWalScan;
+
+/* Charge real read-ahead traffic, including revalidation and records that
+ * span segments. WAL address deltas can include an entire switch gap.
+ * The worker holds no owner lock or IPC request while waiting. */
+static bool
+pagestore_time_worker_throttle(OnlineWalScan *scan, int bytes)
+{
+	uint64		rate = (uint64) pagestore_wal_time_index_rate_mb * 1024 * 1024;
+	int64		due;
+
+	scan->prefetched += bytes;
+	due = (int64) (scan->prefetched * USECS_PER_SEC / rate);
+	for (;;)
+	{
+		instr_time	now;
+		int64		left;
+
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		if (ShutdownRequestPending || ConfigReloadPending)
+			return false;
+		INSTR_TIME_SET_CURRENT(now);
+		INSTR_TIME_SUBTRACT(now, scan->started);
+		left = due - INSTR_TIME_GET_MICROSEC(now);
+		if (left <= 0)
+			return true;
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 (long) ((left + 999) / 1000), PG_WAIT_EXTENSION);
+	}
+}
 
 static int
 pagestore_online_wal_page_read(XLogReaderState *state, XLogRecPtr page,
@@ -15249,12 +15279,14 @@ pagestore_online_wal_page_read(XLogReaderState *state, XLogRecPtr page,
 	{
 		PageStoreIndexReadAhead *cache = scan->prefetch;
 
-		/* Read ahead only for the archiver, and require every byte of
+		/* Read ahead only for the worker, and require every byte of
 		 * the window. A short WAL_READ may contain interior gaps. */
 		if (page < cache->start || page - cache->start >= (uint64) cache->length)
 		{
 			cache->start = page;
 			cache->length = Min(scan->archive_end - page, sizeof(cache->data));
+			if (!pagestore_time_worker_throttle(scan, cache->length))
+				return -1;
 			if (pagestore_localsvc_wal_read(pagestore_localsvc_timeline(),
 											page, cache->length, cache->data) != cache->length)
 				ereport(ERROR, (errmsg("incomplete WAL window for archive time index")));
@@ -15275,19 +15307,27 @@ pagestore_online_wal_page_read(XLogReaderState *state, XLogRecPtr page,
  * an intact chain through the switch at the physical fork and, for staged
  * recovery, up to the exact requested record end. In time mode target
  * bounds the archive scan and the result is the preceding record END.
+ * The worker passes a batch flag and receives the last complete end.
+ * A true flag means the read budget stopped this batch before the tail.
  */
 static XLogRecPtr
 pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 						  XLogRecPtr target, const TimestampTz *stop_time,
-						  bool archiving)
+						  bool *more)
 {
 	XLogReaderState *reader;
 	XLogRecPtr	result = InvalidXLogRecPtr;
 	char	   *errm = NULL;
-	OnlineWalScan scan = {stop_time ? target : InvalidXLogRecPtr, 0, NULL};
+	OnlineWalScan scan = {0};
+	bool		background = more != NULL;
 
-	if (archiving)
+	scan.archive_end = stop_time ? target : InvalidXLogRecPtr;
+	if (background)
+	{
+		*more = false;
+		INSTR_TIME_SET_CURRENT(scan.started);
 		scan.prefetch = palloc0(sizeof(*scan.prefetch));
+	}
 	reader = XLogReaderAllocate(wal_segment_size, NULL,
 								XL_ROUTINE(.page_read = &pagestore_online_wal_page_read),
 								&scan);
@@ -15300,6 +15340,7 @@ pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 		bool		use_index = pagestore_wal_time_index && target > fork_lsn;
 		PsWalTimePoint point = {0};
 		XLogRecPtr	published = fork_lsn;
+		XLogRecPtr	resume_end = fork_lsn;
 		bool		resuming = false;
 
 		reader->system_identifier = GetSystemIdentifier();
@@ -15338,7 +15379,7 @@ pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 					{
 						elog(DEBUG1, "pagestore WAL time index resume at %X/%X",
 							 LSN_FORMAT_ARGS(point.start_lsn));
-						published = point.end_lsn;
+						resume_end = published = point.end_lsn;
 						resuming = true;
 						XLogBeginRead(reader, point.start_lsn);
 						continue;
@@ -15398,7 +15439,17 @@ pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 					result = reader->ReadRecPtr;
 				break;
 			}
+			/* Finish at a record boundary. A large resume record alone
+			 * must not exhaust the batch before we make progress. */
+			if (background && previous_end > resume_end &&
+				scan.prefetched >= PAGESTORE_WAL_INDEX_SCAN_BYTES)
+			{
+				*more = true;
+				break;
+			}
 		}
+		if (background)
+			result = previous_end;
 		if (resuming)
 			ereport(ERROR, (errmsg("could not read branch WAL time index record")));
 		if (stop_time && (!saw_switch || errm))
@@ -15422,43 +15473,156 @@ pagestore_scan_online_wal(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 	return result;
 }
 
-/* WAL_APPEND has completed. Indexing the verified suffix is best effort:
- * an unsupported branch record or unavailable cache must never prevent
- * archival. A later segment can complete a record crossing this boundary. */
-static void
-pagestore_archive_time_index(XLogRecPtr end)
+/* Poll the owner, so even WAL shipped while this process was offline can
+ * be indexed. No notification or index work is required from pgarch. */
+static bool
+pagestore_time_worker_step(void)
 {
-	MemoryContext oldcontext = CurrentMemoryContext;
+	static XLogRecPtr partial_fork, partial_end, partial_indexed;
 	PsWalTimePoint base = {0};
 	TimestampTz	unbounded = PG_INT64_MAX;
+	uint64		end, saved;
+	XLogRecPtr	advanced;
+	bool		status;
+	bool		more;
 
-	PG_TRY();
+	if (!pagestore_wal_time_index || !pagestore_wal_time_index_rate_mb)
+		return false;
+	base.system_id = GetSystemIdentifier();
+	status = pagestore_localsvc_wal_time_status(&base, &end, &saved);
+	if (!status)
 	{
-		base.system_id = GetSystemIdentifier();
-		base.end_lsn = end;
-		if (pagestore_localsvc_wal_time_point(&base, PS_OP_WAL_TIME_SOURCE) &&
-			base.fork_lsn % wal_segment_size == 0)
-			(void) pagestore_scan_online_wal(base.switch_lsn, base.fork_lsn,
-											 end, &unbounded, true);
+		/* Owners predating STATUS may still support archive indexing. */
+		end = pagestore_localsvc_wal_end();
+		base.end_lsn = end - end % wal_segment_size;
+		if (!pagestore_localsvc_wal_time_point(&base, PS_OP_WAL_TIME_SOURCE))
+			return false;
 	}
-	PG_CATCH();
+	if (!base.fork_lsn || base.fork_lsn % wal_segment_size != 0)
+		return false;
+	if (status && saved < base.end_lsn)
+		(void) pagestore_localsvc_wal_time_point(&base, PS_OP_WAL_TIME_FLUSH);
+	end -= end % wal_segment_size;
+	if (end <= base.fork_lsn || end <= base.end_lsn)
+		return false;
+	/* Don't reread a partial record until a new full segment arrives. */
+	if (partial_fork == base.fork_lsn && partial_end == end &&
+		(!status || partial_indexed == base.end_lsn))
+		return false;
+	advanced = pagestore_scan_online_wal(base.switch_lsn, base.fork_lsn,
+										 end, &unbounded, &more);
+	if (!more && advanced < end &&
+		!ConfigReloadPending && !ShutdownRequestPending)
 	{
-		ErrorData  *edata;
+		partial_fork = base.fork_lsn;
+		partial_end = end;
+		partial_indexed = advanced;
+	}
+	return more && advanced > base.end_lsn;
+}
 
-		MemoryContextSwitchTo(oldcontext);
-		edata = CopyErrorData();
-		FlushErrorState();
-		ereport(LOG, (errmsg("pagestore archive time index skipped: %s", edata->message)));
-		FreeErrorData(edata);
+void
+pagestore_wal_time_worker_main(Datum main_arg)
+{
+	MemoryContext work_context;
+
+	(void) main_arg;
+	pqsignal(SIGHUP, SignalHandlerForConfigReload);
+	pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
+	BackgroundWorkerUnblockSignals();
+	work_context = AllocSetContextCreate(TopMemoryContext,
+										 "pagestore WAL time index worker",
+										 ALLOCSET_DEFAULT_SIZES);
+	while (!ShutdownRequestPending)
+	{
+		MemoryContext old_context = MemoryContextSwitchTo(work_context);
+		volatile long delay = 500;
+
+		ResetLatch(MyLatch);
+		PG_TRY();
+		{
+			if (ConfigReloadPending)
+			{
+				ConfigReloadPending = false;
+				ProcessConfigFile(PGC_SIGHUP);
+			}
+			if (pagestore_time_worker_step())
+				delay = 0;
+		}
+		PG_CATCH();
+		{
+			ErrorData  *edata;
+
+			MemoryContextSwitchTo(old_context);
+			edata = CopyErrorData();
+			if (edata->sqlerrcode == ERRCODE_QUERY_CANCELED ||
+				edata->sqlerrcode == ERRCODE_ADMIN_SHUTDOWN)
+				PG_RE_THROW();
+			FlushErrorState();
+			if (!ShutdownRequestPending && !ConfigReloadPending)
+				ereport(LOG, (errmsg("pagestore WAL time index worker deferred scan: %s",
+									 edata->message)));
+			FreeErrorData(edata);
+			delay = 10000;
+		}
+		PG_END_TRY();
+		MemoryContextSwitchTo(old_context);
+		MemoryContextReset(work_context);
+		if (delay && !ShutdownRequestPending && !ConfigReloadPending)
+			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+							 delay, PG_WAIT_EXTENSION);
+		CHECK_FOR_INTERRUPTS();
 	}
-	PG_END_TRY();
+	proc_exit(0);
+}
+
+PG_FUNCTION_INFO_V1(pagestore_wal_time_index_status);
+Datum
+pagestore_wal_time_index_status(PG_FUNCTION_ARGS)
+{
+	PsWalTimePoint base = {0};
+	TupleDesc	desc;
+	Datum		values[7] = {0};
+	bool		nulls[7] = {false};
+	uint64		end, saved;
+	bool		supported;
+
+	pagestore_require_localsvc_monitoring();
+	if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+	base.system_id = GetSystemIdentifier();
+	supported = pagestore_localsvc_wal_time_status(&base, &end, &saved);
+	values[0] = BoolGetDatum(supported);
+	values[6] = Int32GetDatum(pagestore_wal_time_index_rate_mb);
+	nulls[2] = !supported;
+	if (supported)
+	{
+		end -= end % wal_segment_size;
+		values[2] = LSNGetDatum(end);
+	}
+	if (!supported || !base.fork_lsn)
+		nulls[1] = nulls[3] = nulls[4] = nulls[5] = true;
+	else
+	{
+		uint64		lag = end > base.end_lsn ? end - base.end_lsn : 0;
+
+		if (lag > PG_INT64_MAX)
+			ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+							errmsg("pagestore WAL time index lag exceeds bigint range")));
+		values[1] = LSNGetDatum(base.fork_lsn);
+		values[3] = LSNGetDatum(base.end_lsn);
+		nulls[4] = saved == 0;
+		values[4] = LSNGetDatum(saved);
+		values[5] = Int64GetDatum((int64) lag);
+	}
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls)));
 }
 
 static XLogRecPtr
 pagestore_online_recovery_target(XLogRecPtr checkpoint, XLogRecPtr fork_lsn,
 								 XLogRecPtr target)
 {
-	return pagestore_scan_online_wal(checkpoint, fork_lsn, target, NULL, false);
+	return pagestore_scan_online_wal(checkpoint, fork_lsn, target, NULL, NULL);
 }
 
 /* A missing later transaction is not proof of an exact cut. The controller
@@ -15490,7 +15654,7 @@ pagestore_branch_lsn_at_time(PG_FUNCTION_ARGS)
 	if (end < fork_lsn)
 		ereport(ERROR, (errmsg("branch snapshot exceeds archived or flushed WAL")));
 	end -= end % wal_segment_size;
-	result = pagestore_scan_online_wal(recovery, fork_lsn, end, &target, false);
+	result = pagestore_scan_online_wal(recovery, fork_lsn, end, &target, NULL);
 	if (XLogRecPtrIsInvalid(result))
 		PG_RETURN_NULL();
 	PG_RETURN_LSN(result);
@@ -16557,6 +16721,12 @@ _PG_init(void)
 							 NULL, &pagestore_wal_time_index, true,
 							 PGC_SUSET, 0, NULL, NULL, NULL);
 
+	DefineCustomIntVariable("pagestore.wal_time_index_rate_mb",
+							"Limit background branch time index reads in MiB per second.",
+							"Zero pauses background indexing. Foreground branch scans remain available.",
+							&pagestore_wal_time_index_rate_mb, 64, 0, 65536,
+							PGC_SIGHUP, 0, NULL, NULL, NULL);
+
 	DefineCustomBoolVariable("pagestore.redo_wal_from_store",
 							 "Read redo_page_asof's WAL records from the store's shipped WAL, not local files.",
 							 "Ancestor-timeline records always come from the store; this forces it for "
@@ -16825,6 +16995,22 @@ _PG_init(void)
 				 "pagestore reader artifact launcher");
 		snprintf(worker.bgw_type, BGW_MAXLEN,
 				 "pagestore reader artifact launcher");
+		RegisterBackgroundWorker(&worker);
+	}
+	if (pagestore_backend_name && strcmp(pagestore_backend_name, "localsvc") == 0 &&
+		!pagestore_materializer && !pagestore_route_all && !pagestore_route_user_tablespaces &&
+		pagestore_localsvc_read_lsn() == 0 && XLogArchivingActive())
+	{
+		BackgroundWorker worker;
+
+		memset(&worker, 0, sizeof(worker));
+		worker.bgw_flags = BGWORKER_SHMEM_ACCESS;
+		worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+		worker.bgw_restart_time = 10;
+		snprintf(worker.bgw_library_name, BGW_MAXLEN, "pagestore");
+		snprintf(worker.bgw_function_name, BGW_MAXLEN, "pagestore_wal_time_worker_main");
+		snprintf(worker.bgw_name, BGW_MAXLEN, "pagestore WAL time index worker");
+		snprintf(worker.bgw_type, BGW_MAXLEN, "pagestore WAL time index worker");
 		RegisterBackgroundWorker(&worker);
 	}
 	if (pagestore_auto_wal_index &&
