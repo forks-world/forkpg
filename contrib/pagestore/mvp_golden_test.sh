@@ -71,6 +71,10 @@ RWP=("$BIN/psql" -h "$PRIVATE_SOCKET" -p "$PRIVATE_PORT" -U postgres -tA -v ON_E
 
 cleanup()
 {
+	if [ -n "${supervisor_pid:-}" ]; then
+		kill "$supervisor_pid" 2>/dev/null || true
+		wait "$supervisor_pid" 2>/dev/null || true
+	fi
 	for sibling in "$TMPROOT"/sibling-*/data/postmaster.pid "$TMPROOT"/compute/data/postmaster.pid; do
 		[ ! -f "$sibling" ] || "$BIN/pg_ctl" -D "${sibling%/*}" -m immediate -w stop >/dev/null 2>&1 || true
 	done
@@ -291,6 +295,7 @@ pagestore.route_all = on
 pagestore.materializer = on
 pagestore.retention_owner_id = '1'
 pagestore.retention_owner_generation = '1'
+unix_socket_directories = '$TMPROOT'
 archive_mode = off
 listen_addresses = '127.0.0.1'
 port = $MPORT
@@ -433,7 +438,54 @@ cat > "$BRANCH_CONFIG" <<EOF
   "command_timeout_seconds": 60
 }
 EOF
+wait_supervisor()
+{
+	python3 - "$TMPROOT/supervisor/status.json" "$supervisor_pid" "$1" <<'PY'
+import json, os, sys, time
+path, pid, expected = sys.argv[1:]
+for _ in range(200):
+    os.kill(int(pid), 0)
+    try:
+        with open(path) as f:
+            status = json.load(f)
+    except FileNotFoundError:
+        status = {}
+    if (status.get("owner_pid") == int(pid) and status.get("progress")
+            and status["worker_generation"] == status["retention_generation"] == 1
+            and (status["state"] == "replay_paused") == (expected == "paused")):
+        break
+    time.sleep(0.05)
+else:
+    sys.exit(f"supervisor did not report {expected}: {status}")
+PY
+}
+
+stop_supervisor()
+{
+	kill "$supervisor_pid" && wait "$supervisor_pid" || fail "materializer supervisor exited early"
+	unset supervisor_pid
+}
+
 if [ "$ONLINE" = --online ]; then
+	cat >"$TMPROOT/supervisor.json" <<EOF
+{
+  "schema": 4,
+  "pg_ctl": "$BIN/pg_ctl",
+  "psql": "$BIN/psql",
+  "data_dir": "$MATERIALIZER",
+  "socket_dir": "$TMPROOT",
+  "port": $MPORT,
+  "log_file": "$MATERIALIZER/materializer.log",
+  "state_dir": "$TMPROOT/supervisor",
+  "retention_authority_dir": "$TMPROOT/controller-authority",
+  "retention_owner_id": 1,
+  "controller_instance_id": "mvp-golden",
+  "poll_interval_ms": 100
+}
+EOF
+	"$BIN/pagestore_materializer_supervisor" --config "$TMPROOT/supervisor.json" &
+	supervisor_pid=$!
+	wait_supervisor active || fail "supervisor could not adopt the materializer"
 	# Keep a transaction with an assigned XID open across the cut, and a
 	# separate connection committing rows throughout the entire preparation.
 	mkfifo "$TMPROOT/session"
@@ -484,6 +536,10 @@ branch_crash_status=$?
 [ "$branch_crash_status" = 88 ] || cat "$TMPROOT/branch-crash.stderr" >&2
 assert_eq "$branch_crash_status" "88" \
 	"installed branch controller aborts with the canonical crash status"
+if [ "$ONLINE" = --online ]; then
+	wait_supervisor paused || fail "supervisor lost the crashed controller's replay pause"
+	echo "ok   - live supervisor preserves the interrupted online cut"
+fi
 # The seeders' replay of (C, L] onto the base snapshot is compared, page by
 # page, with the SLRUs PostgreSQL recovery itself produced through L in the
 # paused materializer -- the independent oracle for appliers that mirror
@@ -546,6 +602,9 @@ if [ "$ONLINE" = --online ]; then
 	read -r checkpoint_redo checkpoint_lsn fork_lsn seeded < <(
 		python3 -c 'import json,sys; j=json.load(sys.stdin); print(j["checkpoint_redo_lsn"],j["recovery_lsn"],j["fork_lsn"],j["seeded_slru_pages"])' <"$TMPROOT/online.json")
 	assert_eq "$("${MP[@]}" -c "SELECT pg_get_wal_replay_pause_state()")" "not paused" "online retry resumed replay"
+	wait_supervisor active || fail "supervisor did not resume progress checks"
+	echo "ok   - supervision continues on the same worker and generation"
+	[ -n "$HISTORY" ] || stop_supervisor
 	parent_rows=$("${WP[@]}" -c "SELECT count(*) FROM online_stream")
 	# The switch may race one insert. Bound the exact prefix independently
 	# using a WAL position before each insert and a flush after its commit.
@@ -926,6 +985,8 @@ if [ -n "$HISTORY" ]; then
 	[ "$warm_reads" -lt "$sequential_reads" ] || fail "time index did not reduce WAL page reads"
 	echo "ok   - time lookup read $warm_reads WAL pages with the index and $sequential_reads sequentially"
 	assert_eq "$(resolve_time on "$abort_time")" "$abort_cut" "earlier time ignores later indexed commits"
+	wait_supervisor active || fail "supervisor did not survive history capture"
+	stop_supervisor
 	"$BIN/pg_ctl" -D "$MATERIALIZER" -m fast -w stop >/dev/null 2>&1 || fail "stop materializer for index restart"
 	"$BIN/pg_ctl" -D "$WRITER" -m fast -w stop >/dev/null 2>&1 || fail "stop writer for index restart"
 	stop_daemon && start_daemon || fail "restart daemon with saved time index"
