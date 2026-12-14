@@ -325,6 +325,7 @@ extern void pagestore_slru_mirror_init(bool localsvc_active);
 extern void pagestore_slru_mirror_drain(void);
 extern void pagestore_slru_note_checkpoint_redo(XLogRecPtr redo);
 struct ControlFileData;
+extern bool pagestore_note_skipped_reader_fence(void);
 extern void pagestore_publish_checkpoint_reader_snapshot(
 	const struct ControlFileData *control);
 extern uint32 pagestore_slru_klass_id(const char *name);

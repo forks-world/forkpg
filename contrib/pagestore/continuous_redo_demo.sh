@@ -342,6 +342,8 @@ fi
 "$BIN/pg_ctl" -D "$REDO" -m fast -w stop >/dev/null 2>&1 ||
 	fail "could not stop the materializer for backpressure testing"
 blocked_target=
+pauses_before=$(grep -c 'LOG:  pagestore archive paused: materializer is' "$WRITER/writer.log")
+resumes_before=$(grep -c 'pagestore archive resumed past' "$WRITER/writer.log")
 $WP -c "CREATE TABLE materializer_backpressure_test(i int);" >/dev/null ||
 	fail "could not create the materializer backpressure test relation"
 $WP -c "INSERT INTO materializer_backpressure_test VALUES (1); CHECKPOINT;" \
@@ -358,7 +360,7 @@ for i in 2 3 4 5 6; do
 done
 backpressure_seen=0
 for _ in $(seq 1 300); do
-	if grep -q "archive paused: materializer" "$WRITER/writer.log"; then
+	if [ "$(grep -c 'LOG:  pagestore archive paused: materializer is' "$WRITER/writer.log")" -gt "$pauses_before" ]; then
 		backpressure_seen=1
 		break
 	fi
@@ -437,6 +439,8 @@ for _ in $(seq 1 600); do
 done
 [ -f "$WRITER/pg_wal/archive_status/$release_target.done" ] ||
 	fail "archiver did not reload the expanded materializer limit"
+[ "$(grep -c 'pagestore archive resumed past' "$WRITER/writer.log")" -gt "$resumes_before" ] ||
+	fail "archiver did not report progress beyond the blocked WAL position"
 [ "$( $WP -c "SELECT pg_postmaster_start_time();" )" = "$writer_started" ] ||
 	fail "writer restarted while expanding archive backpressure"
 $WP -c "ALTER SYSTEM SET pagestore.materializer_max_lag_mb = '1';" >/dev/null ||

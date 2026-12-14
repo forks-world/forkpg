@@ -8,6 +8,54 @@
 #include <stdint.h>
 #include "pagestore_artifact_format.h"
 
+/* One archiver-local episode. Retries resending an already shipped prefix
+ * are not progress. Use monotonic milliseconds, independent of wall time. */
+typedef enum PsArchivePauseReason
+{
+	PS_PAUSE_NONE,
+	PS_PAUSE_LAG,
+	PS_PAUSE_NO_WATERMARK,
+	PS_PAUSE_REJECTED
+} PsArchivePauseReason;
+
+typedef struct PsArchivePause
+{
+	PsArchivePauseReason reason;
+	uint64_t	blocked_lsn;
+	uint64_t	start_ms;
+	uint64_t	report_ms;
+	uint64_t	deferrals;
+	uint64_t	peak_lag;
+} PsArchivePause;
+
+/* Report entry and changed causes immediately, then at most once a minute. */
+static inline bool
+ps_archive_pause_note(PsArchivePause *pause, PsArchivePauseReason reason,
+					  uint64_t lsn, uint64_t lag, uint64_t now_ms)
+{
+	bool		report = pause->reason != reason ||
+		now_ms - pause->report_ms >= 60000;
+
+	if (pause->reason == PS_PAUSE_NONE)
+	{
+		pause->blocked_lsn = lsn;
+		pause->start_ms = now_ms;
+	}
+	pause->reason = reason;
+	pause->deferrals++;
+	if (lag > pause->peak_lag)
+		pause->peak_lag = lag;
+	if (report)
+		pause->report_ms = now_ms;
+	return report;
+}
+
+static inline bool
+ps_archive_pause_passed(const PsArchivePause *pause, uint64_t appended_end)
+{
+	return pause->reason != PS_PAUSE_NONE && appended_end > pause->blocked_lsn;
+}
+
 static inline bool
 ps_materializer_rejection_matches(const PsMaterializerRejectedFormat *hint,
 								  uint32_t timeline, uint64_t marker,

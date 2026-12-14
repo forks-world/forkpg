@@ -285,8 +285,8 @@ reconstruction.
    fails closed when the reader's prepared maps differ, rather than combining a
    boot-time mapped relfilenumber with newer catalog pages.  Advancing readers force
    non-parallel planning because worker transaction state does not yet carry
-   this extension's view identity.  Checkpoint completion only replaces a
-   shared latest-job slot; a dedicated worker reconstructs and publishes the
+   this extension's view identity.  The checkpoint queue holds one active job
+   and the newest pending job. A dedicated worker publishes the
    database-independent exact-R running-XID snapshot as a staging artifact.
    The worker scans current CLOG once for transactions still running, samples
    and flushes its WAL endpoint, then makes one pass over `(R, endpoint]` to
@@ -338,6 +338,44 @@ reconstruction.
    R covers the token.  A false result tells the session router to retry in a
    new transaction; the API never changes snapshots in the middle of a
    transaction.
+
+## Monitoring checkpoint reader snapshots
+
+On a localsvc compute, install the new preloaded library, restart the
+postmaster and upgrade the monitoring extension in the database you query.
+
+```sql
+ALTER EXTENSION pagestore UPDATE TO '1.14';
+SELECT * FROM pagestore_reader_snapshot_status();
+```
+
+The function is restricted by default. Its shared counters and positions
+cover this postmaster lifetime. A NULL position means no current job or no
+publication observed since startup. Use these observations for diagnostics
+only. Reader adoption still validates the durable artifacts.
+
+- `active_lsn` and `pending_lsn` identify the worker's current and next jobs.
+  The launcher reserves `reserved_lsn` under the same lock used to retire a
+  job. Only the launcher can release that reservation.
+- `last_ready_lsn` advances after the worker syncs the staged snapshot.
+  `last_barrier_lsn` tracks publication of the complete database barrier.
+  The latter can remain NULL on a writer with automatic publication disabled.
+- `failures_since_ready` counts unsuccessful builds since the last READY,
+  including page-history refusals. `recycled_jobs` counts local scans skipped
+  before starting. `skipped_fences` counts checkpoint fences skipped because
+  the WAL index has already advanced past their redo.
+
+The worker flushes to the end of reserved WAL. At a page boundary the next
+insertion address includes a header that may not yet exist. Before scanning
+local WAL the worker can retire an unreserved job if PostgreSQL has recycled
+its starting segment and a checkpoint on the same timeline is pending in a
+later segment. The replacement runs immediately. Store-backed scans, reserved
+targets and actual read errors retain the normal validation and error path.
+
+An isolated skip is logged at LOG. Repeated skips before a READY are reported
+at WARNING on counts 2, 4, 8 and subsequent powers of two. With automatic
+reader publication enabled each skip is a WARNING. Monitor progress toward
+a requested barrier independently of the warning count.
 
 ## Non-goals
 

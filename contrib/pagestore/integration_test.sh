@@ -285,7 +285,9 @@ assert "$($P -c 'SELECT count(*) FROM t;')" "20000" "row count after restart"
 # stale generation into success.  Keep owner 9001 live across the later daemon
 # crash/reconnect test; it is released immediately after recovery there.
 "$BIN/psql" -h "$MAIN_SOCK" -p "$PORT" -U postgres -d template1 \
-	-c "CREATE EXTENSION pagestore; SELECT pagestore_retention_owner_lsn(0, 1, 1, 1);" \
+	-v ON_ERROR_STOP=1 -c "CREATE EXTENSION pagestore VERSION '1.13';
+		ALTER EXTENSION pagestore UPDATE TO '1.14';
+		SELECT pagestore_retention_owner_lsn(0, 1, 1, 1);" \
 	>/dev/null
 $P -c "CREATE FUNCTION pagestore_retention_set(int,int,bigint,bigint,int,pg_lsn) RETURNS int
         AS 'pagestore','pagestore_retention_set' LANGUAGE C STRICT;
@@ -1798,6 +1800,9 @@ $P -c "CREATE FUNCTION pagestore_test_control_error(regclass) RETURNS boolean
        CREATE FUNCTION pagestore_test_control_reclaimed() RETURNS boolean
        AS '$BUILD/contrib/pagestore/pagestore_mirror_error_test',
           'pagestore_test_control_reclaimed' LANGUAGE C STRICT;
+       CREATE FUNCTION pagestore_test_snapshot_queue() RETURNS boolean
+         AS '$BUILD/contrib/pagestore/pagestore_mirror_error_test',
+          'pagestore_test_snapshot_queue' LANGUAGE C STRICT;
        CREATE FUNCTION pagestore_test_slru_error(regclass) RETURNS boolean
        AS '$BUILD/contrib/pagestore/pagestore_mirror_error_test',
           'pagestore_test_slru_error' LANGUAGE C STRICT;
@@ -1814,6 +1819,8 @@ assert "$($P -c "SELECT pagestore_test_control_error('pg_class');")" "t" \
     "control mirror failure preserves buffer-lock interrupt holdoffs and queued image"
 assert "$($P -c "SELECT pagestore_test_control_reclaimed();")" "t" \
     "reclaimed checkpoint releases its gate without a reader fence; transient errors retain it"
+assert "$($P -c "SELECT pagestore_test_snapshot_queue();")" "t" \
+    "only recycled unreserved snapshot jobs with a newer local checkpoint can be skipped"
 assert "$($P -c "SELECT pagestore_test_slru_error('pg_class');")" "t" \
     "SLRU mirror failure preserves buffer-lock interrupt holdoffs and staged image"
 
@@ -2037,6 +2044,11 @@ for ((i = 0; i < 120; i++)); do
 done
 assert "$supersedePassed" "yes" "a newer checkpoint moves the durable page frontier past the held generation"
 supersedeNewestR=$($P -c "SELECT redo_lsn FROM pg_control_checkpoint();")
+# Keep the worker held across a segment switch. The pending generation
+# must flush the previous record end, not the next long page header.
+$P -c "SELECT pg_switch_wal();" >/dev/null
+assert "$($P -c "SELECT pg_current_wal_insert_lsn() > pg_current_wal_flush_lsn();")" "t" \
+	"the queued checkpoint sees a segment boundary with an unwritten header"
 rm -f "$supersedeHold"
 supersedeOutcome=none
 for ((i = 0; i < 600; i++)); do
@@ -2055,13 +2067,19 @@ assert "$(grep -c 'artifact .* refused' "$DATA/daemon.log" 2>/dev/null || true)"
 	"skipping the superseded generation provokes no artifact refusal"
 supersedeNewestPublished=no
 for ((i = 0; i < 600; i++)); do
-	if $P -c "SELECT ps_it_validate_auto_snapshot('$supersedeNewestR');" >/dev/null 2>&1; then
+	if $P -c "SELECT ps_it_validate_auto_snapshot('$supersedeNewestR');" >/dev/null 2>&1 &&
+		[ "$($P -d template1 -c "SELECT last_ready_lsn = '$supersedeNewestR'
+			FROM pagestore_reader_snapshot_status();")" = t ]; then
 		supersedeNewestPublished=yes
 		break
 	fi
 	sleep 0.1
 done
 assert "$supersedeNewestPublished" "yes" "the newest checkpoint's automatic snapshot still publishes"
+assert "$($P -d template1 -c "SELECT last_ready_lsn = '$supersedeNewestR' AND
+	last_barrier_lsn IS NULL AND failures_since_ready = 0
+	FROM pagestore_reader_snapshot_status();")" "t" \
+	"the pending snapshot reached READY across a WAL switch without a database barrier"
 $P -c "DROP FUNCTION ps_it_validate_auto_snapshot(pg_lsn);" >/dev/null
 "$BIN/pg_ctl" -D "$DATA" -w stop >/dev/null 2>&1
 "$BIN/pg_ctl" -D "$DATA" -l "$DATA/server.log" -w start >/dev/null 2>&1
@@ -2715,6 +2733,9 @@ assert "$($P -c "SELECT pagestore_retention_owner_lsn(0, 1, 8001, 1) = '$readerA
 	"advancing reader moves its durable pin before serving the new view"
 assert "$($PR -c "SELECT pagestore_reader_handoff_ready('$readerHandoffToken');")" "t" \
 	"advancing reader accepts the writer handoff after reaching its token"
+assert "$($P -d template1 -c "SELECT last_barrier_lsn >= '$readerAutoR' AND
+	last_ready_lsn >= last_barrier_lsn FROM pagestore_reader_snapshot_status();")" "t" \
+	"the writer reports the published database barrier separately from READY"
 assert "$($PR -c "SELECT pg_visible_in_snapshot('$readerV2Xid'::xid8, pg_current_snapshot());")" "t" \
 	"the adopted exact-R snapshot treats the v2 transaction as committed"
 assert "$($PR -c "SELECT v FROM reader_t WHERE id = 1;")" "v2" \
