@@ -136,7 +136,7 @@ Byte offset:   0         1..15
 | **MySQL / InnoDB** | `0x01` | `space_id(4B) \|\| sub_flags(1B) \|\| 0x00...(10B)` | Covers `ibdata1` (`space_id=0`), `mysql.ibd`, `undo_*`, and all user `.ibd` tablespaces uniformly |
 
 Non-page control and bootstrap state does **not** overload `SpaceKey`; it lives
-in `BlobService` (§3.3).
+in `BlobService` (§3.4).
 
 ### 2.3 Dual version coordinate `(lsn, seq)` and finite branch cuts
 
@@ -148,12 +148,37 @@ Every page write, space-size mutation, and blob commit is stamped with
 - `seq` is a per-timeline strictly monotonic admission sequence assigned by the
   storage owner.
 - A WAL-less or non-logged page rewrite passes `page_lsn = 0` plus a causal
-  `floor_lsn`; the owner stamps it at `(max(floor_lsn, current_lsn), ++seq)`.
-- A branch records an immutable finite cut `(parent_timeline_id, fork_lsn,
-  fork_seq)`. Reads on the child see ancestor versions strictly satisfying
-  `(v.lsn, v.seq) <= (fork_lsn, fork_seq)`, preventing same-LSN post-fork
-  rewrites from leaking into the child (carrying forward the
-  `BRANCH_SNAPSHOT_SEQ_CAP.md` invariant across both engines).
+  `floor_lsn`; the owner stamps it at `(max(floor_lsn, current_lsn), ++seq)`
+  once per unique request (after deduplication, §3.2).
+
+A pure lexicographic cutoff `(v.lsn, v.seq) <= (fork_lsn, fork_seq)` is **not**
+safe: a delayed post-fork rewrite at an already-occupied position below
+`fork_lsn` — e.g. `(900, 101)` against `(1000, 100)` — would satisfy the tuple
+inequality and mutate an existing child snapshot.  Instead, this plan preserves
+the exact three-part `ViewCap { lsn: L, seq: S, strict_seq: X }` admissibility
+and composition model from [`BRANCH_SNAPSHOT_SEQ_CAP.md`](BRANCH_SNAPSHOT_SEQ_CAP.md):
+
+- **Branch edge** carries `(L_e = fork_lsn, S_e = fork_seq, X = ∞)`.
+- **Exact-position reader / retention pin** carries `(R, S_r, X = S_r)`.
+- **Composition across ancestor edge `(L_e, S_e)`**:
+  ```text
+  L' = min(L, L_e)
+  S' = min(S, S_e)
+  X' = (L_e < L) ? ∞ : X
+  ```
+- **Admissibility at timeline level `k`** (with level branch LSN `B_k`, `-∞`
+  for the root, and `s_min_k(p)` the minimum admission sequence among versions
+  at position `p` on level `k`):
+  ```text
+  admissible(v) ⟺ v.lsn <= L
+                ∧ (v.lsn < L ∨ v.seq <= X)
+                ∧ (v.seq <= S ∨ (v.lsn > B_k ∧ v.seq == s_min_k(v.lsn)))
+  ```
+  Reads select the admissible version with the greatest `(lsn, seq)`.  This
+  hides post-fork same-position rewrites at *every* position `p <= L`
+  (including `p < L`) while keeping honest late first admissions
+  (`v.lsn > B_k ∧ v.seq == s_min_k(v.lsn)`) visible, and carries the invariant
+  identically across PostgreSQL and MySQL/InnoDB.
 
 ### 2.4 Cross-host fencing
 
@@ -182,17 +207,24 @@ carries `FenceToken`. Both `LogService` and `PageService` reject requests whose
 - **Remote boundary (`pagestored` ↔ cloud services)**: Multiplexed mTLS gRPC
   (HTTP/2) or length-prefixed framed TCP with request pipelining, per-tenant
   rate limiting, and end-to-end CRC32C payload checksums.
-- **Idempotency**: All mutating control and batch RPCs accept a client
-  `idempotency_key` (or are naturally idempotent by `(lsn, seq)` / `log_lsn`
-  offset) so lost replies can be retried safely without duplicating state or
-  corrupting branches.
+- **Idempotency**: Every mutating control and batch RPC (`PutPages`,
+  `ApplySpaceOps`, `PutBlobs`, `CreateBranch`) carries a stable client
+  `idempotency_key` (or `atomic_group_id`), while `StreamAppend` is naturally
+  idempotent by contiguous `(start_lsn, end_lsn)` byte range and payload CRC.
+  The storage owner deduplicates `idempotency_key` (scoped to
+  `(timeline_id, fence.writer_epoch)`) **before** assigning `(lsn, seq)` or
+  applying mutations, persisting the mapping durably for the active epoch so a
+  lost reply can be retried safely without allocating a new sequence or
+  re-stamping WAL-less pages at a newer `current_lsn`.  Retrying an existing
+  `idempotency_key` with a mismatched payload digest fails closed with
+  `INVALID_ARGUMENT`.
 
 ### 3.2 `PageService` — versioned page and space plane
 
 ```protobuf
 service PageService {
-  // Batch read of pages as of (read_lsn, read_seq). read_lsn=0 means latest.
-  // Traverses ancestor chain transparently up to each branch's (fork_lsn, fork_seq).
+  // Batch read of pages under ViewCap (read_lsn, read_seq, read_strict_seq).
+  // read_lsn=0 means latest; traverses ancestor edges with exact cap composition (§2.3).
   rpc GetPages(GetPagesRequest) returns (GetPagesResponse);
 
   // Batch write of pages (PAGE_INGEST writers or LOG_INGEST materializers).
@@ -212,11 +244,12 @@ message PageReadKey {
 }
 
 message GetPagesRequest {
-  string tenant_id   = 1;
-  string timeline_id = 2;
-  uint64 read_lsn    = 3; // 0 = latest
-  uint64 read_seq    = 4; // 0 = unbounded at read_lsn unless pinned
-  repeated PageReadKey keys = 5;
+  string tenant_id       = 1;
+  string timeline_id     = 2;
+  uint64 read_lsn        = 3; // L; 0 = latest (∞)
+  uint64 read_seq        = 4; // S (admission cap); 0 = unbounded (∞)
+  uint64 read_strict_seq = 5; // X (endpoint bound at read_lsn); 0 = unbounded (∞)
+  repeated PageReadKey keys = 6;
 }
 
 message PageReadResult {
@@ -246,11 +279,12 @@ message PageWriteItem {
 }
 
 message PutPagesRequest {
-  string     tenant_id   = 1;
-  string     timeline_id = 2;
-  FenceToken fence       = 3;
-  uint64     floor_lsn   = 4; // lower bound for page_lsn=0 items
-  repeated PageWriteItem pages = 5;
+  string     tenant_id       = 1;
+  string     timeline_id     = 2;
+  FenceToken fence           = 3;
+  string     idempotency_key = 4; // stable per logical batch within (timeline_id, writer_epoch)
+  uint64     floor_lsn       = 5; // lower bound for page_lsn=0 items
+  repeated PageWriteItem pages = 6;
 }
 
 message PutPagesResponse {
@@ -274,10 +308,11 @@ message SpaceOp {
 }
 
 message ApplySpaceOpsRequest {
-  string     tenant_id   = 1;
-  string     timeline_id = 2;
-  FenceToken fence       = 3;
-  repeated SpaceOp ops   = 4;
+  string     tenant_id       = 1;
+  string     timeline_id     = 2;
+  FenceToken fence           = 3;
+  string     idempotency_key = 4; // stable per logical batch within (timeline_id, writer_epoch)
+  repeated SpaceOp ops       = 5;
 }
 
 message ApplySpaceOpsResponse {
@@ -286,12 +321,13 @@ message ApplySpaceOpsResponse {
 }
 
 message GetSpaceSizeRequest {
-  string tenant_id   = 1;
-  string timeline_id = 2;
-  bytes  space_key   = 3;
-  uint64 read_lsn    = 4;
-  uint64 read_seq    = 5;
-  optional uint32 check_block_death_no = 6; // optional: newest truncate/drop <= view
+  string tenant_id       = 1;
+  string timeline_id     = 2;
+  bytes  space_key       = 3;
+  uint64 read_lsn        = 4; // L; 0 = latest (∞)
+  uint64 read_seq        = 5; // S (admission cap); 0 = unbounded (∞)
+  uint64 read_strict_seq = 6; // X (endpoint bound at read_lsn); 0 = unbounded (∞)
+  optional uint32 check_block_death_no = 7; // optional: newest truncate/drop <= view
 }
 
 message GetSpaceSizeResponse {
@@ -374,10 +410,10 @@ service BlobService {
   // All blobs in one request share atomic_group_id and become visible together.
   rpc PutBlobs(PutBlobsRequest) returns (PutBlobsResponse);
 
-  // Read newest version of a blob at or below (read_lsn, read_seq).
+  // Read newest admissible version of a blob under ViewCap (read_lsn, read_seq, read_strict_seq).
   rpc GetBlob(GetBlobRequest) returns (GetBlobResponse);
 
-  // List blobs under a namespace/prefix visible at (read_lsn, read_seq).
+  // List blobs under a namespace/prefix visible under ViewCap (read_lsn, read_seq, read_strict_seq).
   rpc ListBlobs(ListBlobsRequest) returns (ListBlobsResponse);
 }
 
@@ -445,7 +481,7 @@ message BootstrapBundle {
 |---|---|---|
 | `OK` | Operation durably committed under the advertised durability policy | Advance local watermark |
 | `FAILED_PRECONDITION (STALE_WRITER)` | `FenceToken.writer_epoch` superseded by a newer owner | Abort write path / step down immediately; never retry with old token |
-| `FAILED_PRECONDITION (PRUNED)` | Requested `(read_lsn, read_seq)` is below `gc_cutoff_lsn` | Fail closed; do not fall back to newer bytes |
+| `FAILED_PRECONDITION (PRUNED)` | Requested `ViewCap` (`read_lsn`) is below `gc_cutoff_lsn` | Fail closed; do not fall back to newer bytes |
 | `FAILED_PRECONDITION (HAS_DESCENDANTS \| PINNED)` | `DeleteBranch` blocked by live child or retention pin | Surface to control plane / operator |
 | `UNAVAILABLE` / `DEADLINE_EXCEEDED` | Uncertain outcome (network drop or lost reply) | Retry with the same `idempotency_key` / `(lsn, offset)` / `FenceToken`; never assume failure implies unapplied state |
 
@@ -652,9 +688,12 @@ EngineDriver {
 3. **Strict epoch fencing**: A write with `fence.writer_epoch < timeline.epoch`
    is unconditionally rejected by both `LogService` and `PageService` even
    across host partitions and slow network deliveries.
-4. **Finite branch visibility**: Every child branch enforces
-   `(v.lsn, v.seq) <= (fork_lsn, fork_seq)` across page reads, space-size
-   queries, blob reads, and compaction/GC planning.
+4. **Finite branch visibility**: Every child branch and pinned view enforces
+   the `ViewCap (L, S, X)` admissibility rule (§2.3, including admission caps
+   at `v.lsn < L`, strict endpoint bounds at `v.lsn == L`, and the
+   first-admission escape `v.lsn > B_k ∧ v.seq == s_min_k(v.lsn)`) with exact
+   composition across ancestor edges for page reads, space-size queries, blob
+   reads, and compaction/GC planning.
 5. **End-to-end integrity**: Every RPC payload and layer block carries CRC32C;
    local LFC cache corruption triggers transparent re-fetch from object storage
    (`refresh_layer_cache`) rather than serving corrupt bytes.
@@ -665,7 +704,7 @@ EngineDriver {
 |---|---|
 | Compute host crashes mid-transaction | Uncommitted pages/log stay behind committed LSN; new compute acquires higher `writer_epoch`, replays from `LogService` quorum tail, rolls back uncommitted work via PG/InnoDB recovery. |
 | Network partition leaves old compute alive | New compute acquires `writer_epoch + 1`; old compute's next `StreamAppend` / `PutPages` / `PutBlobs` fails with `STALE_WRITER` and steps down immediately. |
-| Lost RPC reply on `CreateBranch` or `PutBlobs` | Client retries with the same `idempotency_key` / `atomic_group_id`; authority returns the existing durable result without creating a duplicate timeline or partial blob group. |
+| Lost RPC reply on `PutPages`, `ApplySpaceOps`, `PutBlobs`, or `CreateBranch` | Client retries with the same `idempotency_key` / `atomic_group_id` and `FenceToken`; the owner deduplicates against its durable per-epoch ledger before assigning `(lsn, seq)` and returns the original durable result without re-stamping WAL-less pages or creating duplicate state. |
 | Storage service crashes after S3 upload, before `index` CAS | New index is never published; old `index` remains authoritative; uploaded objects are cleaned up by orphan reconciliation after TTL. |
 | Local NVMe LFC lost or corrupted | Compute/proxy invalidates cache entry and re-fetches verified compressed block from S3 via `Range GET`. |
 | Parent branch deleted while children exist | `TimelineService.DeleteBranch` either rejects with `HAS_DESCENDANTS` (strict mode) or marks parent logically deleted while preserving inherited layers in S3 until all descendants drop them (reparent/GC mode). |
