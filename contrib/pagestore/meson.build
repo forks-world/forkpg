@@ -61,6 +61,16 @@ pagestore_materializer_marker_test = executable('pagestore_materializer_marker_t
 test('pagestore_materializer_marker', pagestore_materializer_marker_test,
   suite: ['pagestore'], timeout: 30)
 
+if host_system != 'windows'
+  cpgd_wire_test = executable('cpgd_wire_test',
+    files('cpgd_wire_test.c', 'cpgd_wire.c', 'cpgd_client.c'),
+    dependencies: [thread_dep],
+    install: false,
+  )
+  test('cpgd_wire', cpgd_wire_test,
+    suite: ['pagestore'], timeout: 30)
+endif
+
 # Backend-only fault tests use private copies of the real mirror drains.
 pagestore_mirror_error_test = shared_module('pagestore_mirror_error_test',
   files('pagestore_control_error_test.c', 'pagestore_slru_error_test.c',

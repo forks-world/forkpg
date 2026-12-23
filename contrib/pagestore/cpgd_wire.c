@@ -220,8 +220,18 @@ write_all_fd(int fd, const unsigned char *buf, size_t len,
 			errno = EINTR;
 			return -1;
 		}
+#if defined(MSG_NOSIGNAL) || defined(MSG_DONTWAIT)
+		{
+			int			send_flags = 0;
+
 #ifdef MSG_NOSIGNAL
-		n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+			send_flags |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+			send_flags |= MSG_DONTWAIT;
+#endif
+			n = send(fd, buf + off, len - off, send_flags);
+		}
 #else
 		n = write(fd, buf + off, len - off);
 #endif
@@ -260,9 +270,19 @@ cpgd_send_frame(int fd, uint16_t flags, uint32_t msg_type, uint64_t req_id,
 	uint64_t	total_len = (uint64_t) body_len + (uint64_t) extra_len;
 	uint64_t	deadline_ms = timeout_ms > 0 ? wire_now_ms() + (uint64_t) timeout_ms : 0;
 
+	if ((body_len > 0 && body == NULL) || (extra_len > 0 && extra == NULL))
+	{
+		errno = EINVAL;
+		return -1;
+	}
 	if (total_len > CPGD_MAX_FRAME_BODY)
 	{
 		errno = EMSGSIZE;
+		return -1;
+	}
+	if (intr_fn && intr_fn(intr_arg))
+	{
+		errno = EINTR;
 		return -1;
 	}
 
@@ -312,11 +332,17 @@ cpgd_send_frame(int fd, uint16_t flags, uint32_t msg_type, uint64_t req_id,
 		msg.msg_iov = iov;
 		msg.msg_iovlen = (size_t) iovcnt;
 
+		{
+			int			send_flags = 0;
+
 #ifdef MSG_NOSIGNAL
-		n = sendmsg(fd, &msg, MSG_NOSIGNAL);
-#else
-		n = sendmsg(fd, &msg, 0);
+			send_flags |= MSG_NOSIGNAL;
 #endif
+#ifdef MSG_DONTWAIT
+			send_flags |= MSG_DONTWAIT;
+#endif
+			n = sendmsg(fd, &msg, send_flags);
+		}
 		if (n == (ssize_t) total_bytes)
 			return 0;
 		if (n > 0)
@@ -351,7 +377,18 @@ cpgd_send_frame(int fd, uint16_t flags, uint32_t msg_type, uint64_t req_id,
 			}
 			return 0;
 		}
-		if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
+		if (n == 0)
+		{
+			errno = EPIPE;
+			return -1;
+		}
+		if (errno == EAGAIN || errno == EWOULDBLOCK)
+		{
+			if (wait_fd_event(fd, POLLOUT, timeout_ms, deadline_ms,
+							  intr_fn, intr_arg) != 0)
+				return -1;
+		}
+		else if (errno != EINTR)
 			return -1;
 	}
 
@@ -387,6 +424,9 @@ cpgd_recv_exact(int fd, void *buf, size_t len,
 			errno = EINTR;
 			return -1;
 		}
+#ifdef MSG_DONTWAIT
+		n = recv(fd, p + off, len - off, MSG_DONTWAIT);
+#else
 		/* Poll first whenever we have a timeout or interrupt callback so we
 		 * never block unboundedly inside recv() on a blocking socket. */
 		if (timeout_ms > 0 || intr_fn != NULL)
@@ -396,6 +436,7 @@ cpgd_recv_exact(int fd, void *buf, size_t len,
 				return -1;
 		}
 		n = recv(fd, p + off, len - off, 0);
+#endif
 		if (n > 0)
 		{
 			off += (size_t) n;

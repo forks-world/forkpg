@@ -49,7 +49,7 @@
 #       on pagestore) and commit, recording <SHA> in the commit message.
 #       Refuses if the result is not byte-identical to <SHA>'s contrib tree.
 #
-#   scripts/branchdb-sync.sh [--dry-run] verify <branch> <SHA>
+#   scripts/branchdb-sync.sh [--dry-run] verify <branch> <SHA> [--build DIR] [--cpgd-build DIR] [--cpgd-src DIR] [--require-build-match]
 #       The checks a release-branch PR must pass: the branch's base is a
 #       REL_<v>_* upstream tag matching <branch>'s own major (not a moving
 #       branch head, and not some other tag that happens to sit there),
@@ -63,6 +63,9 @@
 #       --check --require-build-match; DIR itself must be a configured
 #       meson build directory for <branch>'s own major, checked against
 #       DIR/src/include/pg_config.h; skipped unless --build is given).
+#       External cpgd binaries and posix-* fixtures are located via
+#       --cpgd-build / $CPGD_BIN_DIR / sibling ../cpgd/build and
+#       --cpgd-src / $CPGD_SRC_DIR / sibling ../cpgd (or ./cpgd-src).
 #
 # --dry-run (any command, before the subcommand or after) prints the git
 # commands a mutating subcommand would run instead of running them; fetch,
@@ -428,15 +431,23 @@ cmd_sync_contrib() {
 cmd_verify() {
   local branch=${1:-} sha=${2:-}
   shift $(( $# < 2 ? $# : 2 )) || true
-  local require_build_match=0 build=""
+  local require_build_match=0 build="" cpgd_build="" cpgd_src=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --require-build-match) require_build_match=1; shift ;;
-      --build) build=${2:-}; shift 2 ;;
+      --build)
+        [[ $# -ge 2 ]] || die "verify: --build requires a directory argument"
+        build=$2; shift 2 ;;
+      --cpgd-build)
+        [[ $# -ge 2 ]] || die "verify: --cpgd-build requires a directory argument"
+        cpgd_build=$2; shift 2 ;;
+      --cpgd-src)
+        [[ $# -ge 2 ]] || die "verify: --cpgd-src requires a directory argument"
+        cpgd_src=$2; shift 2 ;;
       *) die "verify: unknown option '$1'" ;;
     esac
   done
-  [[ -n "$branch" && -n "$sha" ]] || die "usage: $SELF verify <branch> <SHA> [--build DIR] [--require-build-match]"
+  [[ -n "$branch" && -n "$sha" ]] || die "usage: $SELF verify <branch> <SHA> [--build DIR] [--cpgd-build DIR] [--cpgd-src DIR] [--require-build-match]"
   refuse_protected_branch "$branch"
   local v
   v=$(major_of_branch "$branch") || die "verify expects a branchdb_<N>[-rc] branch, not '$branch'"
@@ -523,20 +534,69 @@ cmd_verify() {
   fi
   if [[ -n "$build" ]]; then
     local fixture_check="$REPO_ROOT/contrib/pagestore/harness/pagestore_fixture.py"
-    local -a fixtures=()
-    while IFS= read -r -d '' dir; do
-      fixtures+=("$dir")
-    done < <(find "$(dirname "$fixture_check")/../fixtures" -mindepth 1 -maxdepth 1 -type d -name 'posix-*' -print0 2>/dev/null)
-    if [[ ${#fixtures[@]} -eq 0 ]]; then
-      echo "FAIL - --build given but no contrib/pagestore/fixtures/posix-* directories found"
+    local resolved_cpgd_build="$cpgd_build"
+    if [[ -z "$resolved_cpgd_build" ]]; then
+      if [[ -n "${CPGD_BIN_DIR:-}" ]]; then
+        resolved_cpgd_build="$CPGD_BIN_DIR"
+      elif [[ -d "$build/../cpgd/build" ]]; then
+        resolved_cpgd_build="$build/../cpgd/build"
+      elif [[ -d "$REPO_ROOT/../cpgd/build" ]]; then
+        resolved_cpgd_build="$REPO_ROOT/../cpgd/build"
+      fi
+    fi
+
+    local resolved_cpgd_src="$cpgd_src"
+    if [[ -z "$resolved_cpgd_src" ]]; then
+      if [[ -n "${CPGD_SRC_DIR:-}" ]]; then
+        resolved_cpgd_src="$CPGD_SRC_DIR"
+      elif [[ -d "$REPO_ROOT/../cpgd/fixtures" ]]; then
+        resolved_cpgd_src="$REPO_ROOT/../cpgd"
+      elif [[ -d "$REPO_ROOT/cpgd-src/fixtures" ]]; then
+        resolved_cpgd_src="$REPO_ROOT/cpgd-src"
+      fi
+    fi
+
+    local cpgd_ready=1
+    if [[ -z "$resolved_cpgd_build" ]]; then
+      echo "FAIL - --build given but no external cpgd build directory found (build forks-world/cpgd and pass --cpgd-build DIR or set CPGD_BIN_DIR)"
       failures=$((failures + 1))
+      cpgd_ready=0
     else
+      local bin
+      for bin in cpgd cpgd_gc_crash_client cpgd_inspect cpgd_format_versions; do
+        if [[ ! -x "$resolved_cpgd_build/$bin" ]]; then
+          echo "FAIL - missing executable external cpgd binary '$resolved_cpgd_build/$bin' (build forks-world/cpgd and pass --cpgd-build DIR or set CPGD_BIN_DIR)"
+          failures=$((failures + 1))
+          cpgd_ready=0
+        fi
+      done
+    fi
+
+    if [[ ! -x "$build/contrib/pagestore/pagestore_control_restore" ]]; then
+      echo "FAIL - missing executable '$build/contrib/pagestore/pagestore_control_restore' in --build $build"
+      failures=$((failures + 1))
+      cpgd_ready=0
+    fi
+
+    local -a fixtures=()
+    if [[ -n "$resolved_cpgd_src" && -d "$resolved_cpgd_src/fixtures" ]]; then
+      while IFS= read -r -d '' dir; do
+        fixtures+=("$dir")
+      done < <(find "$resolved_cpgd_src/fixtures" -mindepth 1 -maxdepth 1 -type d -name 'posix-*' -print0 2>/dev/null)
+    fi
+    if [[ ${#fixtures[@]} -eq 0 ]]; then
+      echo "FAIL - --build given but no external cpgd fixtures/posix-* directories found (checkout forks-world/cpgd and pass --cpgd-src DIR or set CPGD_SRC_DIR)"
+      failures=$((failures + 1))
+      cpgd_ready=0
+    fi
+
+    if [[ "$cpgd_ready" == "1" ]]; then
       local -a check_args=(
         python3 "$fixture_check" --check "${fixtures[@]}"
-        --daemon-binary "$build/contrib/pagestore/pagestore_daemon"
-        --client-binary "$build/contrib/pagestore/pagestore_gc_crash_client"
-        --inspect-binary "$build/contrib/pagestore/pagestore_inspect"
-        --format-tool "$build/contrib/pagestore/pagestore_format_versions"
+        --daemon-binary "$resolved_cpgd_build/cpgd"
+        --client-binary "$resolved_cpgd_build/cpgd_gc_crash_client"
+        --inspect-binary "$resolved_cpgd_build/cpgd_inspect"
+        --format-tool "$resolved_cpgd_build/cpgd_format_versions"
         --postgres-payload-identity-tool "$build/contrib/pagestore/pagestore_control_restore"
       )
       [[ "$require_build_match" == "1" ]] && check_args+=(--require-build-match)

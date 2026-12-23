@@ -186,23 +186,34 @@ jobs:
           # matter when its job starts or is rerun.
           ref: ${{ needs.plan.outputs.revision }}
 
-      - name: Compile daemon and soak harness
-        working-directory: contrib/pagestore
+      - name: Checkout forks-world/cpgd
+        uses: actions/checkout@v4
+        with:
+          repository: forks-world/cpgd
+          path: cpgd-src
+
+      - name: Install Meson and Ninja
         run: |
-          cc -O2 -Wall -Wextra -Werror -o pagestore_daemon pagestore_daemon.c pagestore_core.c pagestore_fault.c storage_posix.c pagestore_layer.c pagestore_layer_store.c pagestore_manifest.c pagestore_memtable.c pagestore_pgcache.c pagestore_prune.c pagestore_compaction_prune.c pagestore_retention.c pagestore_wal_store.c pagestore_wal_segment.c pagestore_walidx_prune.c pagestore_walidx_snapshot.c pagestore_forkmeta_prune.c pagestore_forkmeta_snapshot.c pagestore_store_owner.c pagestore_archive_progress_store.c pagestore_archive_progress_txn.c pagestore_archive_progress_authority.c -lrt -lpthread
-          cc -O2 -Wall -Wextra -Werror -o pagestore_soak_test pagestore_soak_test.c -lrt
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
+            \( -name '*microsoft*' -o -name '*azure-cli*' \) -print -delete
+          sudo apt-get update
+          sudo apt-get install -y build-essential meson ninja-build python3
+
+      - name: Build cpgd daemon and soak harness
+        run: |
+          meson setup cpgd-build cpgd-src
+          ninja -C cpgd-build cpgd pagestore_soak_test
 
       - name: Run the long bounded-space soak
-        working-directory: contrib/pagestore
         env:
           PAGESTORE_SOAK_ROUNDS: ${{ needs.plan.outputs.rounds }}
           PAGESTORE_SOAK_SEED: ${{ matrix.seed }}
-          PAGESTORE_SOAK_REPORT: soak-report-${{ matrix.seed }}.json
+          PAGESTORE_SOAK_REPORT: contrib/pagestore/soak-report-${{ matrix.seed }}.json
         run: |
-          ./pagestore_soak_test ./pagestore_daemon
+          ./cpgd-build/pagestore_soak_test ./cpgd-build/cpgd
           # the report is the run's product: a soak that could not write it
           # has nothing to compare across nights
-          test -s "soak-report-${{ matrix.seed }}.json"
+          test -s "contrib/pagestore/soak-report-${{ matrix.seed }}.json"
 
       - name: Summarize the report
         if: always()
@@ -310,21 +321,32 @@ jobs:
         with:
           ref: ${{ matrix.sha }}
 
-      - name: Compile daemon and soak harness
-        working-directory: contrib/pagestore
+      - name: Checkout forks-world/cpgd
+        uses: actions/checkout@v4
+        with:
+          repository: forks-world/cpgd
+          path: cpgd-src
+
+      - name: Install Meson and Ninja
         run: |
-          cc -O2 -Wall -Wextra -Werror -o pagestore_daemon pagestore_daemon.c pagestore_core.c pagestore_fault.c storage_posix.c pagestore_layer.c pagestore_layer_store.c pagestore_manifest.c pagestore_memtable.c pagestore_pgcache.c pagestore_prune.c pagestore_compaction_prune.c pagestore_retention.c pagestore_wal_store.c pagestore_wal_segment.c pagestore_walidx_prune.c pagestore_walidx_snapshot.c pagestore_forkmeta_prune.c pagestore_forkmeta_snapshot.c pagestore_store_owner.c pagestore_archive_progress_store.c pagestore_archive_progress_txn.c pagestore_archive_progress_authority.c -lrt -lpthread
-          cc -O2 -Wall -Wextra -Werror -o pagestore_soak_test pagestore_soak_test.c -lrt
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
+            \( -name '*microsoft*' -o -name '*azure-cli*' \) -print -delete
+          sudo apt-get update
+          sudo apt-get install -y build-essential meson ninja-build python3
+
+      - name: Build cpgd daemon and soak harness
+        run: |
+          meson setup cpgd-build cpgd-src
+          ninja -C cpgd-build cpgd pagestore_soak_test
 
       - name: Run the long bounded-space soak
-        working-directory: contrib/pagestore
         env:
           PAGESTORE_SOAK_ROUNDS: "8000"
           PAGESTORE_SOAK_SEED: ${{ matrix.seed }}
-          PAGESTORE_SOAK_REPORT: soak-report-${{ matrix.branch }}-${{ matrix.seed }}.json
+          PAGESTORE_SOAK_REPORT: contrib/pagestore/soak-report-${{ matrix.branch }}-${{ matrix.seed }}.json
         run: |
-          ./pagestore_soak_test ./pagestore_daemon
-          test -s "soak-report-${{ matrix.branch }}-${{ matrix.seed }}.json"
+          ./cpgd-build/pagestore_soak_test ./cpgd-build/cpgd
+          test -s "contrib/pagestore/soak-report-${{ matrix.branch }}-${{ matrix.seed }}.json"
 
       - name: Summarize the report
         if: always()

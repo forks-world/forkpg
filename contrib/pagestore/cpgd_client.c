@@ -63,8 +63,10 @@ connect_with_timeout(int fd, const struct sockaddr *sa, socklen_t salen,
 	struct timespec ts;
 	uint64_t	deadline_ms = 0;
 
-	if (flags >= 0)
-		(void) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	/* Keep connected sockets nonblocking so cpgd_send_frame()/cpgd_recv_exact()
+	 * never block unboundedly inside sendmsg()/send()/write()/recv(). */
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
+		return -1;
 
 	if (timeout_ms > 0)
 	{
@@ -77,11 +79,7 @@ connect_with_timeout(int fd, const struct sockaddr *sa, socklen_t salen,
 	{
 		rc = connect(fd, sa, salen);
 		if (rc == 0)
-		{
-			if (flags >= 0)
-				(void) fcntl(fd, F_SETFL, flags);
 			return 0;
-		}
 		if (errno == EINTR)
 			continue;
 		/* On Linux AF_UNIX, EAGAIN means the listen backlog is momentarily full
@@ -163,8 +161,6 @@ connect_with_timeout(int fd, const struct sockaddr *sa, socklen_t salen,
 			errno = so_err;
 			return -1;
 		}
-		if (flags >= 0)
-			(void) fcntl(fd, F_SETFL, flags);
 		return 0;
 	}
 }
