@@ -12,7 +12,9 @@ operation, even when the first implementation ships with one vendor.
 `pagestore_daemon` and `pagestore_daemon_spdk`. This decision preserves the
 existing process boundary and does not rename either binary. The distributed
 roles and guarantees below are targets. [MVP status](MVP_STATUS.md) tracks
-what runs today.
+what runs today, and [CLOUD_RPC_OBJECT_STORAGE_PLAN.md](CLOUD_RPC_OBJECT_STORAGE_PLAN.md)
+specifies the engine-agnostic remote RPC contract, object-storage data model,
+and PostgreSQL/MySQL multi-engine evolution plan behind this boundary.
 
 ```text
   compute host
