@@ -2,6 +2,11 @@
 # Real PostgreSQL checks for G3 SQL entry gates and explicit test opt-in.
 set -euo pipefail
 BUILD=${1:?usage: branch_gate_test.sh <meson-build-dir>}
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=cpgd_env.sh
+. "$SCRIPT_DIR/cpgd_env.sh"
+DAEMON=$(cpgd_find_bin cpgd)
+INSPECT=$(cpgd_find_bin cpgd_inspect)
 PGCTL=$(find "$BUILD/tmp_install" -path '*/bin/pg_ctl' -type f | head -1)
 [ -n "$PGCTL" ] || { echo "FAIL - no tmp_install"; exit 1; }
 BIN=$(dirname "$PGCTL")
@@ -20,12 +25,7 @@ cleanup() {
         kill "$DPID" 2>/dev/null || true
         wait "$DPID" 2>/dev/null || true
     fi
-    python3 - "$BUILD/../contrib/pagestore/harness" "$SHM" <<'PYCLEAN' || true
-import sys
-sys.path.insert(0, sys.argv[1])
-from pagestore_harness import remove_shm
-remove_shm(sys.argv[2])
-PYCLEAN
+    cpgd_cleanup_endpoint "$SHM" || true
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -34,11 +34,11 @@ fail() {
     tail -30 "$DATA/server.log" "$WORK/daemon.log" 2>/dev/null || true
     exit 1
 }
-"$BUILD/contrib/pagestore/pagestore_daemon" --shm "$SHM" --store "$WORK/store" > "$WORK/daemon.log" 2>&1 &
+"$DAEMON" --endpoint "$SHM" --store "$WORK/store" > "$WORK/daemon.log" 2>&1 &
 DPID=$!
 ready=false
 for _ in $(seq 1 100); do
-    if "$BUILD/contrib/pagestore/pagestore_inspect" --shm "$SHM" health >/dev/null 2>&1; then
+    if "$INSPECT" --endpoint "$SHM" health >/dev/null 2>&1; then
         ready=true
         break
     fi
@@ -50,7 +50,7 @@ done
 cat >> "$DATA/postgresql.conf" <<EOF
 shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = '$SHM'
+pagestore.endpoint = '$SHM'
 listen_addresses = ''
 unix_socket_directories = '$SOCKET'
 port = 5439

@@ -42,9 +42,12 @@ PGCTL=$(find "$BUILD/tmp_install" -path '*/bin/pg_ctl' -type f 2>/dev/null | hea
 BIN=$(dirname "$PGCTL")
 ROOT=$(dirname "$BIN")
 export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib64"
-DAEMON="$BUILD/contrib/pagestore/pagestore_daemon"
-IMPORT="$BUILD/contrib/pagestore/pagestore_import"
-INSPECT="$BUILD/contrib/pagestore/pagestore_inspect"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=cpgd_env.sh
+. "$SCRIPT_DIR/cpgd_env.sh"
+DAEMON=$(cpgd_find_bin cpgd)
+IMPORT=$(cpgd_find_bin cpgd_import)
+INSPECT=$(cpgd_find_bin cpgd_inspect)
 WALRESTORE="$BUILD/contrib/pagestore/pagestore_walrestore"
 CONTROLRESTORE="$BUILD/contrib/pagestore/pagestore_control_restore"
 BRANCHPREP="$BIN/pagestore_branch_prepare"
@@ -86,7 +89,7 @@ cleanup()
 		wait "$DPID" 2>/dev/null || true
 	fi
 	rm -rf "$TMPROOT"
-	rm -f "/dev/shm$SHM"
+	cpgd_cleanup_endpoint "$SHM"
 }
 trap cleanup EXIT
 
@@ -128,11 +131,11 @@ wal_segment_size()
 
 start_daemon()
 {
-	"$DAEMON" --shm "$SHM" --store "$STORE" >>"$TMPROOT/daemon.log" 2>&1 &
+	"$DAEMON" --endpoint "$SHM" --store "$STORE" >>"$TMPROOT/daemon.log" 2>&1 &
 	DPID=$!
 	for _ in $(seq 1 200); do
 		kill -0 "$DPID" 2>/dev/null || return 1
-		if "$INSPECT" --shm "$SHM" health >/dev/null 2>&1; then
+		if "$INSPECT" --endpoint "$SHM" health >/dev/null 2>&1; then
 			return 0
 		fi
 		sleep 0.05
@@ -256,13 +259,13 @@ mkdir -p "$STORE" "$PREPARED"
 "$BIN/initdb" -D "$WRITER" -U postgres -A trust >/dev/null 2>&1 ||
 	fail "writer initdb failed"
 start_daemon || fail "pagestore daemon did not become ready"
-"$IMPORT" --shm "$SHM" --pgdata "$WRITER" >"$TMPROOT/import.log" 2>&1 ||
+"$IMPORT" --endpoint "$SHM" --pgdata "$WRITER" >"$TMPROOT/import.log" 2>&1 ||
 	fail "could not import the base cluster"
 
 cat >> "$WRITER/postgresql.conf" <<EOF
 shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = '$SHM'
+pagestore.endpoint = '$SHM'
 pagestore.route_all = off
 pagestore.timeline = 0
 io_method = sync
@@ -1091,7 +1094,7 @@ find "$BRANCH/pg_wal" -maxdepth 1 -type f -name '0000000*' -delete ||
 cat >> "$BRANCH/postgresql.conf" <<EOF
 shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = '$SHM'
+pagestore.endpoint = '$SHM'
 pagestore.route_all = on
 pagestore.timeline = $timeline
 pagestore.walredo_datadir = '$BRANCH_SCRATCH'

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
 import os
@@ -48,6 +49,41 @@ SAFE_POSTGRES_OPTION_PATH = re.compile(r"^[A-Za-z0-9_./-]+$")
 WAL_FILE_NAME = re.compile(r"^[0-9A-F]{24}$")
 CONFIG_FIELDS = set(artifact_schema.BRANCH_CONFIG_FIELDS)
 REQUIRED_CONFIG_FIELDS = set(artifact_schema.BRANCH_CONFIG_REQUIRED)
+
+
+def is_valid_endpoint(endpoint: Any) -> bool:
+    """Validate cpgd endpoint syntax matching cpgd_parse_endpoint() without shell/config metacharacters."""
+    if not isinstance(endpoint, str) or not endpoint:
+        return False
+    if endpoint.startswith("tcp://"):
+        rest = endpoint[6:]
+        if rest.startswith("["):
+            match = re.fullmatch(r"\[([0-9A-Fa-f:.]+)\]:([1-9][0-9]{0,4})", rest)
+            if not match:
+                return False
+            host, port_text = match.groups()
+            try:
+                ipaddress.IPv6Address(host)
+            except ValueError:
+                return False
+        else:
+            match = re.fullmatch(r"([A-Za-z0-9_.-]+):([1-9][0-9]{0,4})", rest)
+            if not match:
+                return False
+            host, port_text = match.groups()
+            if not host:
+                return False
+        return 1 <= int(port_text) <= 65535
+    if endpoint.startswith("unix://"):
+        path = endpoint[7:]
+        return bool(path) and bool(re.fullmatch(r"[A-Za-z0-9_.:/-]+", path))
+    if endpoint.startswith("/"):
+        if len(endpoint) <= 1 or not re.fullmatch(r"[A-Za-z0-9_.:/-]+", endpoint):
+            return False
+        if endpoint.count("/") == 1 and ".." in endpoint:
+            return False
+        return True
+    return False
 
 
 class ConfigError(ValueError):
@@ -1032,7 +1068,8 @@ class BranchPreparer:
     def check_online_source(self) -> None:
         # Only the paused recovery worker may publish relation versions.
         # The writer can advance its private buffers and archive WAL throughout.
-        identity = ("current_setting('pagestore.localsvc_shm'), "
+        identity = ("COALESCE(NULLIF(current_setting('pagestore.endpoint', true), ''), "
+                    "current_setting('pagestore.localsvc_shm')), "
                     "(pg_control_system()).system_identifier")
         writer = self.writer_sql(
             f"SELECT {identity} WHERE NOT pg_is_in_recovery()"
@@ -2335,7 +2372,8 @@ class OnlineCompute:
         self.base.validate_completed_materialization(receipt["fork_lsn"])
         settings = json.loads(last_output_line(self.base.writer_sql(
             """SELECT json_build_object(
-                'shm', current_setting('pagestore.localsvc_shm'),
+                'shm', COALESCE(NULLIF(current_setting('pagestore.endpoint', true), ''),
+                                current_setting('pagestore.localsvc_shm')),
                 'system_id', (pg_control_system()).system_identifier::text,
                 'segsize', pg_size_bytes(current_setting('wal_segment_size')),
                 'track_commit_timestamp', current_setting('track_commit_timestamp'),
@@ -2345,7 +2383,8 @@ class OnlineCompute:
                 'max_locks_per_transaction', current_setting('max_locks_per_transaction')::integer)
                WHERE NOT pg_is_in_recovery() AND current_setting('data_directory') = """
             + sql_literal(str(self.config.writer_data_dir)))))
-        if (not re.fullmatch(r"/[A-Za-z0-9_.-]+", settings["shm"])
+        if (not is_valid_endpoint(settings.get("shm"))
+                or not isinstance(settings.get("system_id"), str)
                 or not settings["system_id"].isdigit()
                 or settings["track_commit_timestamp"] not in ("on", "off")
                 or parse_lsn(receipt["fork_lsn"]) % settings["segsize"]):
@@ -2382,7 +2421,7 @@ class OnlineCompute:
             conf.write(f"""
 shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = '{settings["shm"]}'
+pagestore.endpoint = '{settings["shm"]}'
 pagestore.route_all = on
 pagestore.timeline = {cfg.new_timeline}
 pagestore.walredo_datadir = '{self.root / "scratch"}'

@@ -1782,6 +1782,72 @@ class BranchPrepareTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.BranchPrepareError, "checksum"):
             compute.start()
 
+    def test_compute_writer_settings_validates_endpoints(self):
+        config = MODULE.Config.load(self.write_config())
+        prep = MODULE.BranchPreparer(config, online=True)
+        prep.validate_completed_materialization = mock.Mock()
+        compute = MODULE.OnlineCompute(prep, self.root / "compute-ep")
+        receipt = {"fork_lsn": "0/1000000"}
+
+        def payload(endpoint):
+            return json.dumps({
+                "shm": endpoint,
+                "system_id": "1234567890",
+                "segsize": 16 * 1024 * 1024,
+                "track_commit_timestamp": "on",
+                "max_connections": 100,
+                "max_worker_processes": 8,
+                "max_wal_senders": 10,
+                "max_locks_per_transaction": 64,
+            })
+
+        valid_endpoints = (
+            "tcp://[::1]:5432",
+            "tcp://[2001:db8::1]:65535",
+            "tcp://[::ffff:127.0.0.1]:5432",
+            "tcp://127.0.0.1:5432",
+            "tcp://localhost:5432",
+            "unix:///tmp/cpgd.sock",
+            "/ps_test",
+            "/tmp/cpgd-sock-1000/ps_test.sock",
+        )
+        for endpoint in valid_endpoints:
+            with self.subTest(valid_endpoint=endpoint):
+                prep.writer_sql = mock.Mock(return_value=payload(endpoint))
+                settings = compute.writer_settings(receipt)
+                self.assertEqual(settings["shm"], endpoint)
+
+        invalid_endpoints = (
+            "",
+            "/",
+            "/..",
+            "unix://",
+            "tcp://[::1]",
+            "tcp://[]:5432",
+            "tcp://[not-ipv6]:5432",
+            "tcp://[:::1]:5432",
+            "tcp://[127.0.0.1]:5432",
+            "tcp://[::1]:0",
+            "tcp://[::1]:99999",
+            "tcp://[::1]:05432",
+            "tcp://[::1]';x",
+            "tcp://[::1]:5432\n",
+            "tcp://127.0.0.1",
+            "tcp://127.0.0.1:0",
+            "tcp://127.0.0.1:99999",
+            "tcp://127.0.0.1:5432;id",
+            "unix://[::1]",
+            "unix://a[b]",
+            "/a[b]",
+            "unix:///tmp/a b.sock",
+            "http://127.0.0.1:5432",
+        )
+        for endpoint in invalid_endpoints:
+            with self.subTest(invalid_endpoint=endpoint):
+                prep.writer_sql = mock.Mock(return_value=payload(endpoint))
+                with self.assertRaisesRegex(MODULE.BranchPrepareError, "invalid online bootstrap settings"):
+                    compute.writer_settings(receipt)
+
     def test_exact_target_requires_an_unused_online_base_and_valid_bounds(self):
         config = MODULE.Config.load(self.write_config())
         prep = MODULE.BranchPreparer(config, online=True)

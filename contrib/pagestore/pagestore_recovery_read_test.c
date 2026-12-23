@@ -61,10 +61,9 @@ pagestore_test_recovery_read(PG_FUNCTION_ARGS)
 	uint64 metadata_cap;
 	uint64 expected_page;
 	uint64 expected_metadata;
-	PsShmHeader *hdr;
 	PsChannel  *ch;
 	PageStoreRelKey key = {0};
-	void *saved_shm;
+	uint32		saved_caps;
 	bool redo_flag_ok;
 
 
@@ -89,22 +88,19 @@ pagestore_test_recovery_read(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(false);
 	/* The marker is capability-negotiated and must never survive channel reuse
 	 * into a reader, standby backend, ordinary write, or older daemon. */
-	hdr = palloc0(sizeof(*hdr));
 	ch = palloc0(sizeof(*ch));
-	saved_shm = ls_shm;
-	ls_shm = hdr;
-	hdr->frontend_capabilities = PS_FRONTEND_CAP_BRANCH_REDO_READ;
+	saved_caps = ls_client.frontend_capabilities;
+	ls_client.frontend_capabilities = PS_FRONTEND_CAP_BRANCH_REDO_READ;
 	ch->req_lsn = page_cap;
 	ch->req_seq = localsvc_read_lsn ? 1 : 0;
 	ls_read_opcode(ch, &key);
 	redo_flag_ok = (ch->is_redo == PS_READ_BRANCH_REDO) ==
 		(test_recovery && test_startup && localsvc_read_lsn == 0);
-	hdr->frontend_capabilities = 0;
+	ls_client.frontend_capabilities = 0;
 	ch->is_redo = PS_READ_BRANCH_REDO;
 	ls_read_opcode(ch, &key);
 	redo_flag_ok = redo_flag_ok && ch->is_redo == 0;
-	ls_shm = saved_shm;
+	ls_client.frontend_capabilities = saved_caps;
 	pfree(ch);
-	pfree(hdr);
 	PG_RETURN_BOOL(page_cap == expected_page && metadata_cap == expected_metadata && redo_flag_ok);
 }

@@ -54,49 +54,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include "access/xlog_internal.h"
 #include "catalog/pg_control.h"
-#include "pagestore_ipc.h"
-#include "pagestore_shm.h"
-#include "pagestore_channel_owner.h"
+#include "cpgd_client.h"
 
-static void *shm;
-static volatile sig_atomic_t chan = -1;
-static volatile sig_atomic_t request_in_flight;
-
-static void
-restore_signal_exit(int signo)
-{
-	if (__atomic_always_lock_free(sizeof(uint64_t), 0) && shm != NULL && chan >= 0)
-		ps_store_release_u64(&ps_channel(shm, chan)->claimed,
-						 request_in_flight ? 2 : 0);
-	_exit(128 + signo);
-}
+static CpgdClient client;
+static PsChannel *rpc_ch;
 
 static void
 release_channel(void)
 {
-	sigset_t	blockset,
-				oldset;
-
-	sigemptyset(&blockset);
-	sigaddset(&blockset, SIGTERM);
-	sigaddset(&blockset, SIGINT);
-	sigaddset(&blockset, SIGQUIT);
-	sigprocmask(SIG_BLOCK, &blockset, &oldset);
-	if (shm != NULL && chan >= 0)
-	{
-		int			release_chan = (int) chan;
-
-		/* Disarm the signal handler before making the mailbox claimable. */
-		chan = -1;
-		ps_store_release_u64(&ps_channel(shm, release_chan)->claimed,
-						 request_in_flight ? 2 : 0);
-	}
-	sigprocmask(SIG_SETMASK, &oldset, NULL);
+	cpgd_client_close(&client);
+	free(rpc_ch);
+	rpc_ch = NULL;
 }
 
 /* A restore_command also receives .history and .backup archive objects. */
@@ -116,168 +88,45 @@ is_wal_segment_name(const char *name)
 }
 
 static void
-client_attach(const char *shm_name, uint32_t page_size_unused)
+client_attach(const char *endpoint, uint32_t page_size_unused)
 {
-	int			fd = ps_shm_open(shm_name, O_RDWR, 0600);
-	PsShmHeader *hdr;
-	sigset_t	claimset,
-				oldset;
+	char		errbuf[256];
 
 	(void) page_size_unused;
-	if (fd < 0)
+	cpgd_client_init(&client);
+	if (cpgd_client_connect(&client, endpoint, 0, 0,
+							600000, NULL, NULL, errbuf, sizeof(errbuf)) != 0)
 	{
-		perror("shm_open (is the daemon running?)");
+		fprintf(stderr, "pagestore_walrestore: %s\n", errbuf);
 		exit(2);
 	}
-	shm = mmap(NULL, PS_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (shm == MAP_FAILED)
+	rpc_ch = (PsChannel *) calloc(1, sizeof(PsChannel));
+	if (!rpc_ch)
 	{
-		perror("mmap");
+		fprintf(stderr, "pagestore_walrestore: out of memory\n");
+		cpgd_client_close(&client);
 		exit(2);
 	}
-	hdr = (PsShmHeader *) shm;
-
-	/*
-	 * A dead daemon's header stays READY.  Take the shared init lock first
-	 * (so no daemon can be mid-initialization for as long as we hold it --
-	 * see pagestore_shm.h), then validate the header and the lease, then
-	 * release the lock on every path.  Wait out a transient exclusive
-	 * holder (a daemon initializing, or a bounded relation-inspection
-	 * call) rather than failing immediately: restore_command invocations
-	 * during recovery must not spuriously fail just because an operator
-	 * happened to run `pagestore_inspect relation` at the same moment.
-	 */
-	{
-		int held = ps_shm_hold_init_shared_wait(fd, PS_INSPECTION_CLIENT_LOCK_BYTE,
-												PS_INIT_LOCK_WAIT_MS);
-		int ready = -1;
-		int header_ok = 0;
-
-		if (held == 1)
-		{
-			header_ok = (hdr->magic == PS_SHM_MAGIC && hdr->version == PS_SHM_VERSION &&
-						 __atomic_load_n(&hdr->startup_state, __ATOMIC_ACQUIRE) == PS_SHM_READY);
-			if (header_ok)
-				ready = ps_shm_lease_held(fd, PS_INSPECTION_DAEMON_LOCK_BYTE);
-			ps_shm_release_init_shared(fd, PS_INSPECTION_CLIENT_LOCK_BYTE);
-		}
-
-		if (held == 1 && !header_ok)
-		{
-			fprintf(stderr, "bad shm header (magic/version mismatch; daemon and "
-					"walrestore built against different PS_SHM_VERSION?)\n");
-			exit(2);
-		}
-		if (held != 1 || ready != 1)
-		{
-			fprintf(stderr, "no running, initialized daemon owns the shared memory\n");
-			exit(2);
-		}
-	}
-	close(fd);
-
-	/*
-	 * Arm cleanup before claiming, then block terminating signals across the
-	 * CAS-to-chan assignment gap.  A signal during an active request marks the
-	 * mailbox abandoned so it cannot be reused while the daemon may write it.
-	 */
 	atexit(release_channel);
-	signal(SIGTERM, restore_signal_exit);
-	signal(SIGINT, restore_signal_exit);
-	signal(SIGQUIT, restore_signal_exit);
-	sigemptyset(&claimset);
-	sigaddset(&claimset, SIGTERM);
-	sigaddset(&claimset, SIGINT);
-	sigaddset(&claimset, SIGQUIT);
-	sigprocmask(SIG_BLOCK, &claimset, &oldset);
-
-	/*
-	 * Claim a channel of the control key's owner shard: with a sharded
-	 * daemon the channel index selects the serving worker, and the control
-	 * image this tool reads before mapping the segment name lives in that
-	 * shard's index.  Shipped-WAL reads are not sharded and run on any
-	 * channel.  Same stride walk as pagestore_control_restore.
-	 */
-	{
-		PsKey		key;
-		uint32_t	nshards = hdr->nshards ? hdr->nshards : 1;
-		uint32_t	target;
-		uint64_t	my_claim = ps_channel_owner_claim(hdr);
-
-		memset(&key, 0, sizeof(key));
-		key.klass = PS_KLASS_CONTROL;
-		target = ps_key_shard(&key, nshards);
-
-		for (uint32_t i = target; i < hdr->nchannels; i += nshards)
-			if (ps_cas_u64(&ps_channel(shm, i)->claimed, 0, my_claim))
-			{
-				chan = (int) i;
-				ps_channel(shm, chan)->shard = target;
-				sigprocmask(SIG_SETMASK, &oldset, NULL);
-				return;
-			}
-
-		/* Reuse abandoned mailboxes only after no daemon write can still arrive. */
-		for (uint32_t i = target; i < hdr->nchannels; i += nshards)
-			if (ps_cas_u64(&ps_channel(shm, i)->claimed, 2, my_claim))
-			{
-				uint32_t	state = ps_load_acquire(&ps_channel(shm, i)->state);
-
-				if (state == PS_STATE_DONE || state == PS_STATE_IDLE)
-				{
-					chan = (int) i;
-					ps_channel(shm, chan)->shard = target;
-					sigprocmask(SIG_SETMASK, &oldset, NULL);
-					return;
-				}
-				ps_store_release_u64(&ps_channel(shm, i)->claimed, 2);
-			}
-		for (uint32_t i = target; i < hdr->nchannels; i += nshards)
-			if (ps_channel_reclaim_dead(ps_channel(shm, i), my_claim))
-			{
-				chan = (int) i;
-				ps_channel(shm, chan)->shard = target;
-				sigprocmask(SIG_SETMASK, &oldset, NULL);
-				return;
-			}
-	}
-	sigprocmask(SIG_SETMASK, &oldset, NULL);
-	fprintf(stderr, "no free channel\n");
-	exit(2);
 }
 
-/*
- * The WAL segment size and system identifier of the cluster that shipped
- * this timeline's WAL, from the newest control image on the timeline's
- * ancestry (the writer mirrors pg_control at every ship point).  Returns 0
- * when no control image is mirrored, -1 when the store refused the read or
- * the image is not a control file this build can read, else the segment
- * size, with *sysid set.  The size is checked before a segment name is
- * turned into an LSN: a --segsize the cluster was not initialized with maps
- * the name to the wrong range, where the store legitimately has nothing,
- * and an ordinary "no such archive file" would then end recovery quietly.
- */
 static int64_t
 control_wal_segment_size(uint32_t tl, uint64_t incarnation, uint64_t *sysid)
 {
-	PsChannel  *ch = ps_channel(shm, chan);
+	PsChannel  *ch = rpc_ch;
 	ControlFileData control;
 	pg_crc32c	crc;
 
-	memset((void *) &ch->key, 0, sizeof(ch->key));
+	memset(ch, 0, offsetof(PsChannel, data));
 	ch->key.klass = PS_KLASS_CONTROL;
 	ch->timeline = tl;
 	ch->incarnation = incarnation;
 	ch->blocknum = 0;
-	ch->req_lsn = UINT64_MAX;	/* newest */
+	ch->req_lsn = UINT64_MAX;
 	ch->req_seq = 0;
 	ch->opcode = PS_OP_READ_AT;
-	request_in_flight = 1;
-	ps_request_generation_next(ch);
-	ps_store_release(&ch->state, PS_STATE_REQUEST);
-	while (ps_load_acquire(&ch->state) != PS_STATE_DONE)
-		;
-	request_in_flight = 0;
+	if (cpgd_client_rpc(&client, ch, 60000, NULL, NULL) != 0)
+		return -1;
 	if (ch->status != PS_STATUS_OK)
 		return -1;
 	if (ch->result != 1)
@@ -293,30 +142,31 @@ control_wal_segment_size(uint32_t tl, uint64_t incarnation, uint64_t *sysid)
 	return control.xlog_seg_size;
 }
 
-/* Read up to len WAL bytes from start_lsn on a timeline; returns bytes read. */
 static uint32_t got_status;
 
 static int64_t
 wal_read(uint32_t tl, uint64_t incarnation, uint64_t start_lsn,
-			 uint32_t len, void *out)
+		 uint32_t len, void *out)
 {
-	PsChannel  *ch = ps_channel(shm, chan);
+	PsChannel  *ch = rpc_ch;
 
+	memset(ch, 0, offsetof(PsChannel, data));
 	ch->timeline = tl;
 	ch->incarnation = incarnation;
 	ch->opcode = PS_OP_WAL_READ;
 	ch->req_lsn = start_lsn;
 	ch->datalen = len;
-	request_in_flight = 1;
-	ps_request_generation_next(ch);
-	ps_store_release(&ch->state, PS_STATE_REQUEST);
-	while (ps_load_acquire(&ch->state) != PS_STATE_DONE)
-		;
-	request_in_flight = 0;
+	if (cpgd_client_rpc(&client, ch, 60000, NULL, NULL) != 0)
+	{
+		got_status = PS_STATUS_ERROR;
+		return -1;
+	}
 	got_status = ch->status;
 	if (ch->status != PS_STATUS_OK || ch->result > len)
-		return -1;				/* the store refused or returned an invalid size */
-	memcpy(out, ch->data, len);
+		return -1;
+	memcpy(out, ch->data, ch->result);
+	if (ch->result < len)
+		memset((unsigned char *) out + ch->result, 0, len - ch->result);
 	return ch->result;
 }
 
@@ -432,7 +282,9 @@ main(int argc, char **argv)
 
 	for (int i = 1; i < argc; i++)
 	{
-		if (strcmp(argv[i], "--shm") == 0 && i + 1 < argc)
+		if ((strcmp(argv[i], "--endpoint") == 0 ||
+			 strcmp(argv[i], "--socket") == 0 ||
+			 strcmp(argv[i], "--shm") == 0) && i + 1 < argc)
 			shm_name = argv[++i];
 		else if (strcmp(argv[i], "--timeline") == 0 && i + 1 < argc)
 			timeline = (uint32_t) strtoul(argv[++i], NULL, 10);

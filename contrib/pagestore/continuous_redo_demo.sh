@@ -40,9 +40,11 @@ PGCTL=$(find "$BUILD/tmp_install" -path '*/bin/pg_ctl' -type f 2>/dev/null | hea
 BIN=$(dirname "$PGCTL")
 ROOT=$(dirname "$BIN")
 export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib64"
-DAEMON="$BUILD/contrib/pagestore/pagestore_daemon"
-IMPORT="$BUILD/contrib/pagestore/pagestore_import"
-INSPECT="$BUILD/contrib/pagestore/pagestore_inspect"
+# shellcheck source=cpgd_env.sh
+. "$SCRIPT_DIR/cpgd_env.sh"
+DAEMON=$(cpgd_find_bin cpgd)
+IMPORT=$(cpgd_find_bin cpgd_import)
+INSPECT=$(cpgd_find_bin cpgd_inspect)
 WALRESTORE="$BUILD/contrib/pagestore/pagestore_walrestore"
 
 TMPROOT=$(mktemp -d)
@@ -64,7 +66,7 @@ cleanup()
 		wait "$DPID" 2>/dev/null || true
 	fi
 	rm -rf "$TMPROOT"
-	rm -f "/dev/shm$SHM"
+	cpgd_cleanup_endpoint "$SHM"
 }
 trap cleanup EXIT
 
@@ -142,25 +144,25 @@ wait_materializer_caught_up()
 mkdir -p "$STORE"
 "$BIN/initdb" -D "$WRITER" -U postgres -A trust >/dev/null 2>&1 ||
 	fail "initdb failed"
-"$DAEMON" --shm "$SHM" --store "$STORE" >"$TMPROOT/daemon.log" 2>&1 &
+"$DAEMON" --endpoint "$SHM" --store "$STORE" >"$TMPROOT/daemon.log" 2>&1 &
 DPID=$!
 daemon_ready=0
 for _ in $(seq 1 200); do
 	kill -0 "$DPID" 2>/dev/null || fail "pagestore daemon exited during startup"
-	if "$INSPECT" --shm "$SHM" health >/dev/null 2>&1; then
+	if "$INSPECT" --endpoint "$SHM" health >/dev/null 2>&1; then
 		daemon_ready=1
 		break
 	fi
 	sleep 0.05
 done
 [ "$daemon_ready" -eq 1 ] || fail "pagestore daemon did not become ready"
-"$IMPORT" --shm "$SHM" --pgdata "$WRITER" >"$TMPROOT/import.log" 2>&1 ||
+"$IMPORT" --endpoint "$SHM" --pgdata "$WRITER" >"$TMPROOT/import.log" 2>&1 ||
 	fail "could not import the base cluster"
 
 cat >> "$WRITER/postgresql.conf" <<EOF
 shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = '$SHM'
+pagestore.endpoint = '$SHM'
 pagestore.route_all = off
 # Indexing can compact historical index views before recovery starts.  The
 # materializer must still register its raw-WAL owner and advance restartpoints.
@@ -194,7 +196,7 @@ archive_mode = off
 listen_addresses = '127.0.0.1'
 port = $RPORT
 hot_standby = on
-restore_command = '$WALRESTORE --shm $SHM --timeline 0 --incarnation 1 --segsize 16777216 %f %p'
+restore_command = '$WALRESTORE --endpoint $SHM --timeline 0 --incarnation 1 --segsize 16777216 %f %p'
 EOF
 # Standby mode keeps retrying restore_command when it reaches the current end of
 # the archive; recovery.signal alone would promote as soon as WAL is exhausted.

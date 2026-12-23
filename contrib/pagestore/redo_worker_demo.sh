@@ -19,22 +19,16 @@ BUILD=$(CDPATH= cd -- "$BUILD" && pwd) || {
 	exit 1
 }
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-IPC_HEADER="$SCRIPT_DIR/pagestore_ipc.h"
-IPC_VERSION=$(awk '$1 == "#define" && $2 == "PS_SHM_VERSION" { print $3; exit }' \
-	"$IPC_HEADER")
-case "$IPC_VERSION" in
-	''|*[!0-9]*)
-		echo "FAIL - cannot determine PS_SHM_VERSION from $IPC_HEADER"
-		exit 1
-		;;
-esac
+# shellcheck source=cpgd_env.sh
+. "$SCRIPT_DIR/cpgd_env.sh"
 PGCTL=$(find "$BUILD/tmp_install" -path '*/bin/pg_ctl' -type f 2>/dev/null | head -1)
 [ -z "$PGCTL" ] && { echo "FAIL - no tmp_install (run: meson test -C $BUILD --suite setup)"; exit 1; }
 BIN=$(dirname "$PGCTL")
 ROOT=$(dirname "$BIN")
 export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib64"
-DAEMON="$BUILD/contrib/pagestore/pagestore_daemon"
-IMPORT="$BUILD/contrib/pagestore/pagestore_import"
+DAEMON=$(cpgd_find_bin cpgd)
+IMPORT=$(cpgd_find_bin cpgd_import)
+INSPECT=$(cpgd_find_bin cpgd_inspect)
 WALRESTORE="$BUILD/contrib/pagestore/pagestore_walrestore"
 
 D=$(mktemp -d)/pgdata
@@ -45,32 +39,21 @@ PORT=5432
 P="$BIN/psql -h $SOCKDIR -p $PORT -U postgres -tA"
 
 wait_daemon_ready() {
-	local shm_path="/dev/shm$SHM"
-	local magic version page_size io_unit nchannels nshards
 	local i
 
 	for ((i = 0; i < 400; i++)); do
 		if ! kill -0 "$DPID" 2>/dev/null; then
-			echo "FAIL - pagestore daemon exited before publishing shared memory"
+			echo "FAIL - cpgd exited before becoming ready"
 			tail -100 "$D/daemon.log" 2>/dev/null || true
 			exit 1
 		fi
-		if [ -r "$shm_path" ]; then
-			if ! read -r magic version page_size io_unit nchannels nshards < <(
-				od -An -tu4 -N24 -w24 "$shm_path" 2>/dev/null
-			); then
-				sleep 0.05
-				continue
-			fi
-			[ "$magic" = "$((0x50414753))" ] &&
-				[ "$version" = "$IPC_VERSION" ] && [ "$page_size" = 8192 ] &&
-				[ "$io_unit" = $((256 * 1024)) ] && [ "$nchannels" = 128 ] &&
-				[ "$nshards" = 1 ] && return 0
+		if "$INSPECT" --endpoint "$SHM" health >/dev/null 2>&1; then
+			return 0
 		fi
 		sleep 0.05
 	done
 
-	echo "FAIL - pagestore daemon did not publish a ready shared-memory header"
+	echo "FAIL - cpgd did not become ready"
 	tail -100 "$D/daemon.log" 2>/dev/null || true
 	exit 1
 }
@@ -94,22 +77,22 @@ cleanup() {
 		wait "$DPID" 2>/dev/null || true
 	fi
 	rm -rf "$(dirname "$D")" "$(dirname "$S")" "$SOCKDIR"
-	rm -f "/dev/shm$SHM"
+	cpgd_cleanup_endpoint "$SHM"
 }
 trap cleanup EXIT
 
 mkdir -p "$S"
 "$BIN/initdb" -D "$D" -U postgres -A trust >/dev/null 2>&1
-"$DAEMON" --shm "$SHM" --store "$S" >>"$D/daemon.log" 2>&1 &
+"$DAEMON" --endpoint "$SHM" --store "$S" >>"$D/daemon.log" 2>&1 &
 DPID=$!
 wait_daemon_ready
-"$IMPORT" --shm "$SHM" --pgdata "$D" >/dev/null
+"$IMPORT" --endpoint "$SHM" --pgdata "$D" >/dev/null
 
 cat >> "$D/postgresql.conf" <<EOF
 shared_preload_libraries = 'pagestore'
 pagestore.route_all = on
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = '$SHM'
+pagestore.endpoint = '$SHM'
 io_method = sync
 recovery_prefetch = try
 archive_mode = on
@@ -164,7 +147,7 @@ done
 # 2) turn the instance into a redo worker: recover from the store's WAL only
 # (backup_label is already in PGDATA from pg_backup_stop above)
 touch "$D/recovery.signal"
-echo "restore_command = '$WALRESTORE --shm $SHM --timeline 0 --incarnation 1 --segsize 16777216 %f %p'" >> "$D/postgresql.conf"
+echo "restore_command = '$WALRESTORE --endpoint $SHM --timeline 0 --incarnation 1 --segsize 16777216 %f %p'" >> "$D/postgresql.conf"
 rm -f "$D"/pg_wal/0000000*	# remove local WAL: recovery must fetch from the store
 
 if "$BIN/pg_ctl" -D "$D" -l "$D/r.log" -w start >/dev/null 2>&1; then
