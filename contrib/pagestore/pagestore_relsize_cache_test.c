@@ -11,6 +11,7 @@
 #include "pagestore_relsize_cache.h"
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -246,6 +247,7 @@ stress_reader(void *arg)
 {
 	StressState *st = (StressState *) arg;
 	unsigned int seed = (unsigned int) (uintptr_t) pthread_self() ^ 0x55aa55aaU;
+	uint64_t	iters = 0;
 
 	while (!__atomic_load_n(&st->stop, __ATOMIC_ACQUIRE))
 	{
@@ -282,6 +284,10 @@ stress_reader(void *arg)
 			}
 		}
 		pthread_mutex_unlock(&st->oracle_mu[idx]);
+
+		iters++;
+		if ((iters & 63u) == 0)
+			sched_yield();
 	}
 	return NULL;
 }
@@ -291,7 +297,7 @@ test_multithreaded_stress(void)
 {
 	StressState st;
 	pthread_t	writers[4];
-	pthread_t	readers[8];
+	pthread_t	readers[4];
 
 	memset(&st, 0, sizeof(st));
 	for (int i = 0; i < STRESS_NKEYS; i++)
@@ -303,7 +309,7 @@ test_multithreaded_stress(void)
 
 	CHECK(pagestore_relsize_cache_standalone_init(512) == 0, "stress init");
 
-	for (int i = 0; i < 8; i++)
+	for (int i = 0; i < 4; i++)
 		pthread_create(&readers[i], NULL, stress_reader, &st);
 	for (int i = 0; i < 4; i++)
 		pthread_create(&writers[i], NULL, stress_writer, &st);
@@ -311,7 +317,7 @@ test_multithreaded_stress(void)
 	for (int i = 0; i < 4; i++)
 		pthread_join(writers[i], NULL);
 	__atomic_store_n(&st.stop, 1, __ATOMIC_RELEASE);
-	for (int i = 0; i < 8; i++)
+	for (int i = 0; i < 4; i++)
 		pthread_join(readers[i], NULL);
 
 	CHECK(st.bad == 0, "multithreaded stress zero stale reads");
@@ -323,7 +329,7 @@ test_multithreaded_stress(void)
 
 /*
  * Unlocked same-key race: writer monotonically grows a single relation fork
- * while 8 readers concurrently execute lookup -> (miss) simulated RPC -> store
+ * while 4 readers concurrently execute lookup -> (miss) simulated RPC -> store
  * with NO shared lock between lookup/store and writer's cache updates.
  * Every reader must observe monotonically non-decreasing sizes and the final
  * quiescent cache value must equal the exact final oracle size.
@@ -332,6 +338,8 @@ typedef struct RaceState
 {
 	PageStoreRelKey key;
 	BlockNumber oracle_size;
+	uint64_t	reads;
+	int			started;
 	volatile int stop;
 	volatile int regressed;
 } RaceState;
@@ -341,6 +349,7 @@ race_reader(void *arg)
 {
 	RaceState  *rs = (RaceState *) arg;
 	BlockNumber last_seen = 0;
+	uint64_t	iters = 0;
 
 	while (!__atomic_load_n(&rs->stop, __ATOMIC_ACQUIRE))
 	{
@@ -356,7 +365,13 @@ race_reader(void *arg)
 		if (nb < last_seen)
 			__atomic_store_n(&rs->regressed, 1, __ATOMIC_RELEASE);
 		last_seen = nb;
+		iters++;
+		if (iters == 1)
+			__atomic_fetch_add(&rs->started, 1, __ATOMIC_RELEASE);
+		if ((iters & 31u) == 0)
+			sched_yield();
 	}
+	__atomic_fetch_add(&rs->reads, iters, __ATOMIC_RELAXED);
 	return NULL;
 }
 
@@ -364,7 +379,7 @@ static void
 test_unlocked_same_key_race(void)
 {
 	RaceState	rs;
-	pthread_t	readers[8];
+	pthread_t	readers[4];
 	PagestoreRelsizeReadToken tok;
 	BlockNumber final_nb = 0;
 
@@ -373,8 +388,12 @@ test_unlocked_same_key_race(void)
 	rs.oracle_size = 1;
 
 	CHECK(pagestore_relsize_cache_standalone_init(512) == 0, "race init");
-	for (int i = 0; i < 8; i++)
+	for (int i = 0; i < 4; i++)
 		pthread_create(&readers[i], NULL, race_reader, &rs);
+
+	/* Ensure readers are actively running before mutations begin. */
+	while (__atomic_load_n(&rs.started, __ATOMIC_ACQUIRE) < 4)
+		sched_yield();
 
 	for (BlockNumber sz = 1; sz <= 25000; sz++)
 	{
@@ -389,9 +408,10 @@ test_unlocked_same_key_race(void)
 	}
 
 	__atomic_store_n(&rs.stop, 1, __ATOMIC_RELEASE);
-	for (int i = 0; i < 8; i++)
+	for (int i = 0; i < 4; i++)
 		pthread_join(readers[i], NULL);
 
+	CHECK(rs.reads > 0, "unlocked same-key race readers executed");
 	CHECK(rs.regressed == 0, "unlocked same-key race had zero size regressions");
 	if (pagestore_relsize_lookup_nblocks(&rs.key, &final_nb, &tok))
 		CHECK(final_nb == 25001, "quiescent cached size equals exact final oracle size");

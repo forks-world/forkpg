@@ -407,8 +407,33 @@ pagestore_relsize_cache_standalone_init(int num_entries)
 	relsize_shm->sets_mask = sets_per_part - 1u;
 	relsize_shm->total_sets = PAGESTORE_RELSIZE_PARTITIONS * sets_per_part;
 
+	/*
+	 * glibc defaults pthread_rwlock_t to PTHREAD_RWLOCK_PREFER_READER_NP, which
+	 * allows overlapping shared readers to starve concurrent writers under
+	 * tight contention.  Note that glibc declares
+	 * PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP as an enum (not a macro),
+	 * so check both the macro and glibc's POSIX/XOpen feature gate.
+	 */
+#if defined(PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP) || \
+	(defined(__GLIBC__) && !defined(__UCLIBC__) && \
+	 ((defined(_POSIX_C_SOURCE) && (_POSIX_C_SOURCE - 0) >= 200112L) || \
+	  (defined(_XOPEN_SOURCE) && (_XOPEN_SOURCE - 0) >= 500)))
+	{
+		pthread_rwlockattr_t attr;
+		bool		have_attr = (pthread_rwlockattr_init(&attr) == 0);
+
+		if (have_attr)
+			pthread_rwlockattr_setkind_np(&attr,
+										  PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+		for (uint32_t i = 0; i < PAGESTORE_RELSIZE_PARTITIONS; i++)
+			pthread_rwlock_init(&relsize_rwlocks[i], have_attr ? &attr : NULL);
+		if (have_attr)
+			pthread_rwlockattr_destroy(&attr);
+	}
+#else
 	for (uint32_t i = 0; i < PAGESTORE_RELSIZE_PARTITIONS; i++)
 		pthread_rwlock_init(&relsize_rwlocks[i], NULL);
+#endif
 	relsize_rwlocks_inited = true;
 	return 0;
 }
