@@ -20,6 +20,7 @@ OBJS = \
 	pagestore.o \
 	pagestore_control.o \
 	pagestore_fault.o \
+	pagestore_relsize_cache.o \
 	pagestore_slru.o \
 	walredo_client.o
 PGFILEDESC = "pagestore - pluggable storage backend smgr shim"
