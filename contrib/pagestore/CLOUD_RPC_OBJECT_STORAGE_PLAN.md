@@ -159,12 +159,14 @@ inequality and mutate an existing child snapshot.  Instead, this plan preserves
 the exact three-part `ViewCap { lsn: L, seq: S, strict_seq: X }` admissibility
 and composition model from [`BRANCH_SNAPSHOT_SEQ_CAP.md`](BRANCH_SNAPSHOT_SEQ_CAP.md):
 
-- **Branch edge** carries `(L_e = fork_lsn, S_e = fork_seq, X = ∞)` (recorded
-  per shard `s` when `shard_count > 1`, §6.1).
+- **Branch edge** carries `(L_e = fork_lsn, S_e = fork_seq, X = ∞)` — recorded
+  per shard `s` (`shard_fork_seqs[s]`, single-shard tenants use shard `0`) for
+  `PageService` (§6.1) and at timeline level (`blob_fork_seq`, §3.5) for
+  unsharded `BlobService` (§3.4).
 - **Exact-position reader / retention pin** carries `(R, S_r, X = S_r)` — per
   shard (`(R, S_{r,s}, X_{r,s})`, single-shard tenants use shard `0`, §6.1) for
-  `PageService` and per timeline `(R, S_{r,blob}, X_{r,blob})` for unsharded
-  `BlobService` (§3.4).
+  `PageService` and per timeline `(R, blob_read_seq, blob_strict_seq)` for
+  unsharded `BlobService` (§3.4, §3.5).
 - **Composition across ancestor edge `(L_e, S_e)`**:
   ```text
   L' = min(L, L_e)
@@ -441,8 +443,13 @@ retention, and the engine driver finishes the short tail scan.
 `BlobService` replaces every engine-specific control class in `pagestore`.
 `BlobService` is **unsharded**: it maintains a single timeline-level `seq`
 space unaffected by `PageService` shard splits (§6.1), so `GetBlob` and
-`ListBlobs` use scalar `(read_lsn, read_seq, read_strict_seq)` rather than
-`PageService`'s per-shard `(S_s, X_s)` cap maps:
+`ListBlobs` use scalar `(read_lsn, read_seq, read_strict_seq)`.  Accordingly,
+branch edges carry an independent `blob_fork_seq` alongside `shard_fork_seqs`
+and exact-position retention pins carry `(blob_read_seq, blob_strict_seq)`
+alongside `PageService` per-shard caps (§3.5), preserving exact
+bootstrap/control blob versions across ancestry traversal and GC/compaction
+independently of `PageService` shard sequences (and unchanged across `N -> 2N`
+page-shard splits):
 
 ```protobuf
 service BlobService {
@@ -511,9 +518,10 @@ message CreateBranchRequest {
   string tenant_id          = 1;
   string parent_timeline_id = 2;
   uint64 fork_lsn           = 3; // 0 = current consistent tip
-  map<uint32, uint64> shard_fork_seqs = 4; // empty = sample finite seq per shard atomically
+  map<uint32, uint64> shard_fork_seqs = 4; // empty = sample finite page seq per shard atomically
   string idempotency_key    = 5;
   map<string, string> labels = 6; // branch name, creator, metadata
+  uint64 blob_fork_seq      = 7; // 0 = sample finite blob seq at fork_lsn atomically (§3.4)
 }
 
 message RetentionPinRequest {
@@ -521,10 +529,12 @@ message RetentionPinRequest {
   string timeline_id                    = 2;
   string pin_id                         = 3;
   uint64 read_lsn                       = 4; // R; exact-position / floor view LSN
-  // Per-shard caps (shard 0 for single-shard). Empty map = unbounded (∞); non-empty map missing any active shard s in [0, shard_count) fails closed with INVALID_ARGUMENT (explicit 0 = unbounded).
+  // Per-shard PageService caps (shard 0 for single-shard). Empty map = unbounded (∞); non-empty map missing any active shard s in [0, shard_count) fails closed with INVALID_ARGUMENT (explicit 0 = unbounded).
   map<uint32, uint64> shard_read_seqs   = 5; // S_{r,s} per shard
   map<uint32, uint64> shard_strict_seqs = 6; // X_{r,s} per shard (X_{r,s} = S_{r,s} for exact-position pins)
   uint64 shard_map_gen                  = 7; // active ShardMap.generation; stale gen fails closed with SHARD_MAP_STALE
+  uint64 blob_read_seq                  = 8; // timeline-level BlobService cap (§3.4); 0 = unbounded (∞)
+  uint64 blob_strict_seq                = 9; // timeline-level BlobService endpoint cap at read_lsn; 0 = unbounded (∞)
 }
 
 message BootstrapBundle {
@@ -650,7 +660,8 @@ Schema summary of `index/shard_<shard_id:04x>/index_<generation:016x>.json`:
   "ancestry": {
     "parent_timeline_id": "0194b1e0-0000-...",
     "fork_lsn": 104857600,
-    "fork_seq": 918273
+    "fork_seq": 918273,
+    "blob_fork_seq": 412
   },
   "horizons": {
     "durable_lsn": 105120000,
@@ -691,6 +702,11 @@ Schema summary of `index/shard_<shard_id:04x>/index_<generation:016x>.json`:
   ]
 }
 ```
+
+In `ancestry`, `fork_seq` records this shard's `PageService` fork sequence
+(`shard_fork_seqs[shard_id]`), while `blob_fork_seq` (carried in timeline
+ancestry metadata) records the independent timeline-level `BlobService` fork cap
+(§3.4, §3.5).
 
 ### 4.4 Fast stateless compute spin-up flow
 
@@ -831,18 +847,23 @@ hold an entire database on one machine**:
    `idempotency_key` for `ApplySpaceOps`), and its own S3 manifest
    `index/shard_<s:04x>/index_<gen:016x>.json`.
 2. **Per-shard finite branch cuts and exact-position caps**: Multi-shard
-   `CreateBranch` atomically records `shard_fork_seqs[s]` for every shard `s`
-   (single-shard tenants use shard `0`), and exact-position views / retention
-   pins (`SetRetentionPin`) record per-shard `(S_s, X_s)` caps
-   (`shard_read_seqs`, `shard_strict_seqs`) alongside `read_lsn`.  In both
-   read requests and `RetentionPinRequest`, an **empty** cap map means
-   unbounded (`∞`) for all shards, whereas a **non-empty** map is fail-closed:
-   omitting any queried target shard (or any active shard `s ∈ [0, shard_count)`
-   on `RetentionPinRequest`) fails closed with `INVALID_ARGUMENT` rather than
+   `CreateBranch` atomically records `(parent_timeline_id, fork_lsn,
+   shard_fork_seqs, blob_fork_seq)` (`shard_fork_seqs[s]` for every shard `s`,
+   using shard `0` for single-shard tenants), and exact-position views /
+   retention pins (`SetRetentionPin`) record `(read_lsn, shard_read_seqs,
+   shard_strict_seqs, blob_read_seq, blob_strict_seq)`.  In both read requests
+   and `RetentionPinRequest`, an **empty** per-shard cap map means unbounded
+   (`∞`) for all shards, whereas a **non-empty** map is fail-closed: omitting
+   any queried target shard (or any active shard `s ∈ [0, shard_count)` on
+   `RetentionPinRequest`) fails closed with `INVALID_ARGUMENT` rather than
    silently defaulting to `∞` (use an explicit `0` value only when intentionally
    marking a specific shard unbounded within a mixed map).  Each shard enforces
    `ViewCap (L, S_s, X_s)` (§2.3) independently without requiring a global
-   cross-shard sequencer on the hot write path.
+   cross-shard sequencer on the hot write path, while unsharded `BlobService`
+   enforces `(L, blob_read_seq, blob_strict_seq)` against `blob_fork_seq`
+   ancestry edges so bootstrap/control blob versions remain exact across
+   ancestry traversal and GC/compaction independently of `PageService` shard
+   sequences (and unchanged across `N -> 2N` page-shard splits).
 3. **Split-invariant batch partitioning, read fan-out, and space-op fan-out**:
    Because `stripe_size` is immutable across `N -> 2N` splits, stripe membership
    `(space_key, stripe_id)` (`stripe_id = page_no / stripe_size`) never splits
@@ -913,7 +934,9 @@ hold an entire database on one machine**:
      inherited per-shard caps `(S_c, X_c) = (S_s, X_s)` for every pre-split
      pinned view and retention pin (`SetRetentionPin`), and strictly monotonic
      allocation counters initialized at `>= final_seq + 1` so every post-split
-     admission satisfies `seq > final_seq`.
+     admission satisfies `seq > final_seq` (while timeline-level
+     `blob_fork_seq` and `(blob_read_seq, blob_strict_seq)` remain unchanged
+     across `N -> 2N` page-shard splits).
    - **d. Atomic `ShardMap` CAS & abort/fence rule**: The Control Plane
      atomically advances `ShardMap` to `2N` and `generation + 1` (remapping
      active retention-pin and exact-position view caps deterministically via
@@ -1007,8 +1030,12 @@ platform with three control/edge components (shared across PG and MySQL):
    across host partitions and slow network deliveries.
 4. **Finite branch visibility**: Every child branch and pinned view enforces
    the `ViewCap` admissibility rule (§2.3, §6.1) — per-shard `(L, S_s, X_s)` on
-   `PageService` and timeline-level `(L, S, X)` on unsharded `BlobService`
-   (§3.4) — including admission caps at `v.lsn < L`, strict endpoint bounds at
+   `PageService` (via branch edges `(parent_timeline_id, fork_lsn,
+   shard_fork_seqs, blob_fork_seq)` and retention pins `(read_lsn,
+   shard_read_seqs, shard_strict_seqs, blob_read_seq, blob_strict_seq)`) and
+   timeline-level `(L, S, X)` on unsharded `BlobService` (§3.4, preserved
+   independently of `PageService` shard sequences and `N -> 2N` splits) —
+   including admission caps at `v.lsn < L`, strict endpoint bounds at
    `v.lsn == L`, and the first-admission escape
    `v.lsn > B_k ∧ v.seq == s_min_k(v.lsn)` with exact composition across
    ancestor edges for page reads, space-size queries, blob reads, and
