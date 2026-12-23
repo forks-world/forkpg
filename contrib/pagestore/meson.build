@@ -214,3 +214,29 @@ pagestore_multixact_horizon_test = executable('pagestore_multixact_horizon_test'
 test('pagestore_multixact_horizon', pagestore_multixact_horizon_test,
   suite: ['pagestore'], timeout: 60,
 )
+
+if host_system == 'linux'
+  pagestore_dl_dep = cc.find_library('dl', required: false)
+  pagestore_storage_io_fault = shared_module('pagestore_storage_io_fault',
+    files('endurance/storage_io_fault.c'),
+    dependencies: [pagestore_dl_dep],
+    name_prefix: '',
+    install: false,
+  )
+  test('pagestore_selector_directory_sync',
+    pagestore_harness_python,
+    args: [files('endurance/test_selector_directory_sync.py'),
+           '--library', pagestore_storage_io_fault],
+    depends: [pagestore_storage_io_fault],
+    suite: ['pagestore'],
+    timeout: 60,
+  )
+  test('pagestore_storage_io_fault',
+    pagestore_harness_python,
+    args: [files('endurance/test_storage_io_fault.py'),
+           '--library', pagestore_storage_io_fault],
+    depends: [pagestore_storage_io_fault],
+    suite: ['pagestore'],
+    timeout: 60,
+  )
+endif

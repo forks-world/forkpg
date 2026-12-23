@@ -326,15 +326,23 @@ def pid_alive(pid: int | None) -> bool:
 
 
 def unlink_shm(name: str) -> None:
-    try:
-        import _posixshmem                       # shm_unlink(3), wherever the object lives
-        _posixshmem.shm_unlink(name)
-    except ImportError:
+    if name.startswith("tcp://"):
+        return
+    if name.startswith("unix://"):
+        sock = name[len("unix://"):]
+    elif name.startswith("/") and "/" not in name[1:]:
+        sock = f"/tmp/cpgd-sock-{os.geteuid()}/{name[1:]}.sock"
+    else:
+        sock = name
+    for path in (sock, f"{sock}.lock"):
         try:
-            os.unlink(f"/dev/shm{name}")
+            os.unlink(path)
         except FileNotFoundError:
             pass
-    except FileNotFoundError:
+    try:
+        import _posixshmem                       # legacy shm cleanup if any
+        _posixshmem.shm_unlink(name)
+    except (ImportError, FileNotFoundError, OSError):
         pass
 
 
@@ -789,7 +797,7 @@ class Run:
             f.write(f"""
 shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = {quoted(self.shm)}
+pagestore.endpoint = {quoted(self.shm)}
 pagestore.route_all = off
 pagestore.auto_wal_index = on
 pagestore.timeline = 0
@@ -1334,7 +1342,7 @@ DO $$ DECLARE r record; BEGIN
             f.write(f"""
 shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = {quoted(self.shm)}
+pagestore.endpoint = {quoted(self.shm)}
 pagestore.route_all = on
 pagestore.timeline = {tl}
 pagestore.walredo_datadir = {quoted(scratch)}

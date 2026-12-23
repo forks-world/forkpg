@@ -52,6 +52,12 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.ref }}
 
+      - name: Checkout forks-world/cpgd
+        uses: actions/checkout@v4
+        with:
+          repository: forks-world/cpgd
+          path: cpgd-src
+
       - name: Install build dependencies
         run: |
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
@@ -59,10 +65,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential bison flex meson ninja-build pkg-config perl python3
 
+      - name: Build external cpgd daemon and tools
+        run: |
+          meson setup cpgd-build cpgd-src
+          ninja -C cpgd-build cpgd cpgd_inspect cpgd_import cpgd_format_versions
+          echo "CPGD_BIN_DIR=$(pwd)/cpgd-build" >> "$GITHUB_ENV"
+
       - name: Configure and build PostgreSQL (minimal)
         run: |
           meson setup build -Dcassert=true -Dauto_features=disabled
           ninja -C build
+          cc -O2 -Wall -Wextra -Werror \
+            -Icontrib/pagestore -Icpgd-src/include \
+            -o build/contrib/pagestore/pagestore_metadata_publish_probe \
+            contrib/pagestore/endurance/metadata_publish_probe.c \
+            cpgd-src/src/storage_posix.c cpgd-src/src/pagestore_store_owner.c -lpthread
 
       - name: Prepare temporary install tree
         run: meson test -C build --suite setup
