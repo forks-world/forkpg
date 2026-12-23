@@ -158,7 +158,8 @@ inequality and mutate an existing child snapshot.  Instead, this plan preserves
 the exact three-part `ViewCap { lsn: L, seq: S, strict_seq: X }` admissibility
 and composition model from [`BRANCH_SNAPSHOT_SEQ_CAP.md`](BRANCH_SNAPSHOT_SEQ_CAP.md):
 
-- **Branch edge** carries `(L_e = fork_lsn, S_e = fork_seq, X = ∞)`.
+- **Branch edge** carries `(L_e = fork_lsn, S_e = fork_seq, X = ∞)` (recorded
+  per shard `s` when `shard_count > 1`, §6.1).
 - **Exact-position reader / retention pin** carries `(R, S_r, X = S_r)`.
 - **Composition across ancestor edge `(L_e, S_e)`**:
   ```text
@@ -198,12 +199,23 @@ carries `FenceToken`. Both `LogService` and `PageService` reject requests whose
 
 ## 3. Engine-agnostic RPC interface specification
 
-### 3.1 Transport and concurrency requirements
+### 3.1 Transport, multi-engine co-tenancy, and concurrency requirements
 
 - **Local boundary (compute ↔ `pagestored`)**: Replace the fixed
-  `PS_MAX_CHANNELS = 128` one-channel-per-backend model with a multiplexed
-  local IPC transport (UDS or lock-free SHM ring pool) so one host can run
-  many branches and hundreds/thousands of SQL backends concurrently.
+  `PS_MAX_CHANNELS = 128` one-channel-per-backend SHM model with a multiplexed
+  local IPC transport (UDS or per-connection framed ring pool) that supports
+  both PostgreSQL's multi-process backends and MySQL/InnoDB's single-process
+  multi-threaded I/O pool without PG-specific SHM fd handoffs in the shared
+  protocol.
+- **Concurrent multi-engine hosting in one `pagestored` process**: Remove the
+  daemon-global `--page-size` / `PsShmHeader.page_size` assumption.  Each
+  attached `(tenant_id, timeline_id)` session negotiates and validates its
+  `page_size` against `EngineProfile.page_size` (e.g., 8 KiB for PostgreSQL,
+  16 KiB for MySQL/InnoDB).  Local memory and NVMe LFC caches key entries by
+  `(tenant_id, timeline_id, space_key, page_no)` using variable-size blocks or
+  per-timeline cache pools so PG and MySQL instances can share a single
+  `pagestored` daemon concurrently without page-size conflicts or cross-tenant
+  leakage.
 - **Remote boundary (`pagestored` ↔ cloud services)**: Multiplexed mTLS gRPC
   (HTTP/2) or length-prefixed framed TCP with request pipelining, per-tenant
   rate limiting, and end-to-end CRC32C payload checksums.
@@ -212,11 +224,11 @@ carries `FenceToken`. Both `LogService` and `PageService` reject requests whose
   `idempotency_key` (or `atomic_group_id`), while `StreamAppend` is naturally
   idempotent by contiguous `(start_lsn, end_lsn)` byte range and payload CRC.
   The storage owner deduplicates `idempotency_key` (scoped to
-  `(timeline_id, fence.writer_epoch)`) **before** assigning `(lsn, seq)` or
-  applying mutations, persisting the mapping durably for the active epoch so a
-  lost reply can be retried safely without allocating a new sequence or
-  re-stamping WAL-less pages at a newer `current_lsn`.  Retrying an existing
-  `idempotency_key` with a mismatched payload digest fails closed with
+  `(timeline_id, shard_id, fence.writer_epoch)`) **before** assigning
+  `(lsn, seq)` or applying mutations, persisting the mapping durably for the
+  active epoch so a lost reply can be retried safely without allocating a new
+  sequence or re-stamping WAL-less pages at a newer `current_lsn`.  Retrying an
+  existing `idempotency_key` with a mismatched payload digest fails closed with
   `INVALID_ARGUMENT`.
 
 ### 3.2 `PageService` — versioned page and space plane
@@ -442,6 +454,8 @@ service TimelineService {
   // Exclusive cross-host write ownership for one timeline.
   rpc AcquireWriterLease(AcquireLeaseRequest) returns (FenceToken);
   rpc RenewWriterLease(RenewLeaseRequest) returns (Empty);
+  // Voluntary release after graceful drain (never decrements or reuses writer_epoch).
+  rpc ReleaseWriterLease(ReleaseLeaseRequest) returns (Empty);
 
   // O(1) metadata-only CoW branch creation. Supports arbitrary nesting
   // (branch-of-branch) because every timeline uses the same Page/Log/Blob planes.
@@ -458,20 +472,27 @@ service TimelineService {
   rpc GetBootstrapBundle(BootstrapRequest) returns (BootstrapBundle);
 }
 
+message ShardMap {
+  uint32 shard_count = 1; // 1 for single-shard tenants; power of 2 when split
+  uint32 stripe_size = 2; // contiguous pages per stripe (e.g. 128 pages = 1-2 MiB)
+  repeated string shard_endpoints = 3;
+}
+
 message CreateBranchRequest {
   string tenant_id          = 1;
   string parent_timeline_id = 2;
   uint64 fork_lsn           = 3; // 0 = current consistent tip
-  uint64 fork_seq           = 4; // 0 = sample finite seq at fork_lsn atomically
+  map<uint32, uint64> shard_fork_seqs = 4; // empty = sample finite seq per shard atomically
   string idempotency_key    = 5;
   map<string, string> labels = 6; // branch name, creator, metadata
 }
 
 message BootstrapBundle {
   TimelineInfo        timeline        = 1;
-  uint64              index_gen       = 2;
-  uint64              recovery_lsn    = 3;
-  repeated BlobRecord bootstrap_blobs = 4; // control/relmap/SLRU or InnoDB/GTID state
+  ShardMap            shard_map       = 2;
+  map<uint32, uint64> shard_index_gen = 3; // per-shard authoritative S3 index generation
+  uint64              recovery_lsn    = 4;
+  repeated BlobRecord bootstrap_blobs = 5; // control/relmap/SLRU or InnoDB/GTID state
 }
 ```
 
@@ -499,8 +520,9 @@ hot).
 ```text
 s3://<bucket>/tenants/<tenant_id>/timelines/<timeline_id>/
   ├── index/
-  │   ├── index_<generation:016x>.json     # Immutable timeline manifest snapshot
-  │   └── current.json                     # Optional pointer (authoritative CAS in Control DB or S3 conditional put)
+  │   └── shard_<shard_id:04x>/
+  │       ├── index_<generation:016x>.json # Immutable per-shard timeline manifest (shard_0000 for single-shard)
+  │       └── current.json                 # Optional pointer (authoritative CAS in Control DB or S3 conditional put)
   ├── layers/
   │   ├── img_<key_lo>_<key_hi>_<lsn_end:016x>_<layer_id>.layer
   │   └── dlt_<key_lo>_<key_hi>_<lsn_lo:016x>_<lsn_hi:016x>_<layer_id>.layer
@@ -510,7 +532,7 @@ s3://<bucket>/tenants/<tenant_id>/timelines/<timeline_id>/
   ├── blobs/
   │   └── sha256/<h0..1>/<sha256>.blob     # Content-addressed deduplicated blobs
   └── meta/
-      ├── spacemeta_<generation:016x>.snap # Compacted space size / truncation history
+      ├── spacemeta_<shard_id:04x>_<generation:016x>.snap # Compacted space size / truncation history
       └── timeidx_<generation:016x>.bin    # Checkpointed PITR time index
 ```
 
@@ -565,13 +587,18 @@ strict ordering invariant:
    prefixes older than the upload TTL against all live `index` generations and
    deletes unreferenced partial/abandoned uploads.
 
-Schema summary of `index_<generation>.json`:
+Schema summary of `index/shard_<shard_id:04x>/index_<generation:016x>.json`:
 
 ```json
 {
   "schema": 1,
   "tenant_id": "0194b1e0-...",
   "timeline_id": "0194b1e1-...",
+  "shard": {
+    "shard_id": 0,
+    "shard_count": 1,
+    "stripe_size": 128
+  },
   "generation": 42,
   "engine": {
     "type": "ENGINE_MYSQL",
@@ -589,7 +616,7 @@ Schema summary of `index_<generation>.json`:
     "materialized_lsn": 105120000,
     "gc_cutoff_lsn": 96000000
   },
-  "spacemeta_ref": "meta/spacemeta_000000000000002a.snap",
+  "spacemeta_ref": "meta/spacemeta_0000_000000000000002a.snap",
   "timeidx_ref": "meta/timeidx_000000000000002a.bin",
   "layers": [
     {
@@ -636,10 +663,10 @@ To eliminate the current multi-second `initdb` + full-WAL-copy boot bottleneck:
    writing only the small engine-specific bootstrap blobs (typically < 1 MiB)
    into an ephemeral scratch data directory cloned/linked from the template.
 3. **Instant attach with lazy page loading**: The compute starts with local
-   `pagestored` attached to the timeline's `(timeline_id, index_gen,
-   FenceToken)`. Only the tiny recovery tail `(checkpoint_lsn, recovery_lsn]`
-   is replayed from `LogService`; all data pages load on demand via `GetPages`
-   through the local NVMe LFC cache.
+   `pagestored` attached to the timeline's `(timeline_id, shard_map,
+   shard_index_gen, FenceToken)`. Only the tiny recovery tail
+   `(checkpoint_lsn, recovery_lsn]` is replayed from `LogService`; all data
+   pages load on demand via `GetPages` through the local NVMe LFC cache.
 
 ---
 
@@ -656,7 +683,44 @@ To eliminate the current multi-second `initdb` + full-WAL-copy boot bottleneck:
 | **DDL (`CREATE DATABASE`, tablespaces)** | Versioned `relmap` blobs + `ApplySpaceOps` | Data dictionary lives inside versioned `mysql.ibd` pages + `ApplySpaceOps` for `.ibd` files | Uniform versioned space + blob model |
 | **2PC / XA** | Tracked via `pg_twophase` blobs in `BlobService` (removes `max_prepared_transactions = 0` limitation once wired) | InnoDB prepare state lives in undo pages + binlog coordinator blob | `BlobService` |
 
-### Shared Control Plane — Engine Driver plugin interface
+### 5.1 Out-of-process (pluggable) Redo Workers
+
+In `INGEST_PAGE` mode (Phases 1–2), computes ship materialized pages directly,
+so neither `pagestored` nor `PageService` executes any database redo logic.
+
+In `INGEST_LOG` mode (Phase 3), materializing a page from a base image plus
+ordered log deltas requires engine-specific redo logic.  To keep `pagestored`
+and `PageService` **100% engine-agnostic**, redo is never linked into the
+storage binaries.  Instead, redo runs in **out-of-process, versioned,
+sandboxed Redo Workers** behind one narrow byte-level contract:
+
+```text
+pagestored / PageService (engine-agnostic; never parses WAL or InnoDB redo)
+    │
+    │  Input : (EngineProfile, base_page_bytes, ordered_log_records[])
+    │  Output: (materialized_page_bytes, crc32c)
+    ├──► pg18-walredo        (reuses PG 18 rm_redo via walredo helper)
+    ├──► pg19-walredo        (reuses PG 19 rm_redo via walredo helper)
+    └──► mysql84-innodb-redo (headless InnoDB redo applier, no SQL/net layer)
+```
+
+This boundary provides four operational guarantees:
+
+1. **Zero engine coupling**: `pagestored` and `PageService` build without
+   PostgreSQL or MySQL headers/libraries and serve both engines from one binary.
+2. **Concurrent multi-version support**: Upgrading or running PG 18, PG 19,
+   MySQL 8.0, and MySQL 8.4 side by side only deploys the corresponding redo
+   worker binaries; storage code does not change.
+3. **Fault and security isolation**: Workers run with bounded memory and no
+   network/filesystem authority (e.g., seccomp/cgroup sandbox); a malformed
+   record or OOM crashes only the disposable worker, never `pagestored` or
+   neighboring tenants.
+4. **Deployment flexibility**: The same worker contract runs co-located beside
+   `PageService` for low-latency local NVMe deployments or scales out in an
+   elastic/serverless remote worker pool (matching `MATERIALIZATION.md`'s
+   `PsMaterializer` abstraction).
+
+### 5.2 Shared Control Plane — Engine Driver plugin interface
 
 All management tools (branch creation, listing, PITR, deletion, backup policy,
 compute lifecycle, connection proxy) are written once against a minimal
@@ -674,7 +738,118 @@ EngineDriver {
 
 ---
 
-## 6. Correctness invariants & failure matrix
+## 6. Serverless Cloud DB & horizontal storage sharding
+
+### 6.1 Data loading & horizontal storage sharding (Neon-style vs TiDB)
+
+In this architecture, **neither compute nodes nor storage nodes are required to
+hold an entire database on one machine**:
+
+- **Compute nodes (PG / MySQL)** are stateless and cache only the active
+  working set in their Buffer Pool + local NVMe LFC.  A 10 TiB database can
+  boot on a compute node with 20 GiB of local cache; cold pages load lazily
+  over RPC and evict via LRU.
+- **Storage nodes (`PageService`)** support horizontal **Tenant Sharding**
+  (analogous to Neon Pageserver sharding) while keeping cold history in S3:
+  - Each tenant carries a `ShardMap { shard_count, stripe_size }` (e.g.,
+    `stripe_size = 128` pages = 1–2 MiB per stripe).
+  - Local `pagestored` transparently routes page RPCs via
+    `shard_id = hash(space_key, page_no / stripe_size) % shard_count`.
+  - Small and medium tenants default to `shard_count = 1` (zero cross-shard
+    routing overhead); multi-terabyte tenants split online into `4 / 8 / 16`
+    shards so each `PageService` node owns only its stripe slice's layer map,
+    hot cache, and compaction load.
+  - Unlike TiDB/TiKV (where Range-partitioned Regions require Raft groups and
+    cross-Region 2PC distributed transactions), ACID transactions, MVCC, and
+    row/table locks remain strictly inside the single-writer PG/MySQL compute.
+    Storage shards never coordinate distributed transactions, preserving native
+    single-node SQL semantics and O(1) CoW branching.
+
+#### Multi-shard correctness invariants
+
+1. **Per-shard sequence and manifest authority**: Each shard `s` maintains its
+   own monotonic `seq`, its own per-epoch `idempotency_key` ledger, and its own
+   S3 manifest `index/shard_<s:04x>/index_<gen:016x>.json`.
+2. **Per-shard finite branch cuts**: Multi-shard `CreateBranch` atomically
+   records `shard_fork_seqs[s]` for every shard `s` (single-shard tenants use
+   shard `0`).  Each shard enforces `ViewCap (L, S_s, X_s)` (§2.3)
+   independently without requiring a global cross-shard sequencer on the hot
+   write path.
+3. **Batch splitting and space-op fan-out**: When `shard_count > 1`,
+   `pagestored` partitions a multi-shard `PutPages` batch by shard using
+   deterministic derived keys (`<idempotency_key>:<shard_id>`); if one shard
+   times out or fails transiently, retrying the original batch deduplicates
+   already-admitted shards while completing the remainder (transaction commit
+   durability remains owned by `LogService`, not individual dirty-page flushes).
+   All space lifecycle mutations (`ApplySpaceOps`: `SPACE_CREATE`,
+   `SPACE_EXTEND`, `SPACE_ZERO_EXTEND`, `SPACE_TRUNCATE`, `SPACE_DROP`) fan out
+   to all shards of the tenant with derived per-shard idempotency keys so every
+   shard maintains consistent space-size history; `GetSpaceSize` queries the
+   canonical shard (`hash(space_key) % shard_count`), while
+   `check_block_death_no` queries the shard owning that block's stripe.
+4. **Online shard split (`N -> 2N`, power-of-2 doubling)**: Because `shard_count`
+   doubles from `N` to `2N`, every stripe previously routed to parent shard `s`
+   maps strictly to child shard `s` or `s + N` under `hash % (2N)` (never to an
+   unrelated shard).  Both child shards `c ∈ {s, s + N}` inherit references to
+   parent shard `s`'s immutable S3 layers (with a stripe-filter predicate so
+   foreign stripes are discarded during routine compaction), inherit `s`'s
+   `spacemeta` snapshot, copy `shard_fork_seqs[c] = shard_fork_seqs[s]` for
+   every pre-split branch edge, and initialize their sequence counters at
+   `seq >= parent_shard[s].seq`.  This preserves `(lsn, seq)` monotonicity and
+   `ViewCap` admissibility across pre-split branches without rewriting cold
+   data.
+
+### 6.2 Serverless lifecycle extensions in `pagestored` & `PageService`
+
+Running a high-density Neon-style Serverless DB (scale-to-zero, sub-second
+wake, warm compute pools) requires four incremental extensions on top of the
+core RPC protocol rather than redesigning the storage plane:
+
+1. **Graceful Drain & Quiesce**: Before scale-to-zero shuts down a compute, the
+   engine stops accepting new writes and flushes its final checkpoint;
+   `pagestored` drains all in-flight `PutPages` / `ApplySpaceOps` /
+   `StreamAppend` / `PutBlobs` RPCs, verifies remote durability, and calls
+   `ReleaseWriterLease`.  Releasing a lease **never** decrements or reuses
+   `writer_epoch`; the next wake always acquires `writer_epoch + 1`.
+2. **Dynamic Attach / Detach (Warm Pool support)**: To support sub-second wake
+   from pre-warmed compute containers or MicroVM snapshots, `pagestored`
+   supports runtime `Attach(tenant_id, timeline_id, engine_profile,
+   fence_token, shard_map)` and `Detach()` control calls without process
+   restart.  `Detach` fails closed if unacked dirty buffers remain unless the
+   caller explicitly aborts/fences the session; `Attach` resets session state
+   and enforces strict `(tenant_id, timeline_id)` cache isolation.
+3. **LFC Working-Set Warming**: Before sleep, `pagestored` may record a bounded
+   Top-K hot `(space_key, page_no)` hint list in `BlobService`.  On wake,
+   background prefetching loads those blocks from S3 into local NVMe LFC while
+   validating each hint against `EngineProfile.page_size` and the active
+   `ViewCap`, silently ignoring stale, pruned, or truncated pages.  Hints are
+   strictly advisory and never authoritative.
+4. **Idle Timeline Index Eviction & Multi-Tenant QoS**: `PageService` evicts
+   in-memory layer maps and bloom filters for dormant timelines (reloading
+   lazily from `index_<gen>.json` on wake) and enforces per-tenant IOPS,
+   network bandwidth, and cache/memory quotas to prevent noisy-neighbor
+   interference.
+
+### 6.3 Surrounding Serverless Control & Access Plane
+
+Outside `pagestored` itself, a complete Cloud Serverless DB wraps the storage
+platform with three control/edge components (shared across PG and MySQL):
+
+- **Protocol-aware Wake-on-Connect Proxy**: Terminates PostgreSQL (`5432`) and
+  MySQL (`3306`) wire protocols, identifies `(tenant_id, timeline_id)` via
+  SNI/credentials, holds the client handshake while waking a suspended compute,
+  and triggers scale-to-zero after configurable idle timeouts.
+- **Warm Pool / MicroVM Scheduler & Autoscaler**: Achieves sub-second wake via
+  pre-warmed pods or MicroVM snapshots (Firecracker/Kata) and dynamically
+  resizes CPU/memory limits (coordinated with PG `shared_buffers` / MySQL
+  `innodb_buffer_pool_size` and LFC budgets).
+- **Metering & Tenant Isolation**: Accounts for compute CU-seconds, S3 storage,
+  retention history, and I/O volume alongside per-tenant KMS encryption and
+  network isolation.
+
+---
+
+## 7. Correctness invariants & failure matrix
 
 ### Core invariants
 
@@ -708,29 +883,37 @@ EngineDriver {
 | Storage service crashes after S3 upload, before `index` CAS | New index is never published; old `index` remains authoritative; uploaded objects are cleaned up by orphan reconciliation after TTL. |
 | Local NVMe LFC lost or corrupted | Compute/proxy invalidates cache entry and re-fetches verified compressed block from S3 via `Range GET`. |
 | Parent branch deleted while children exist | `TimelineService.DeleteBranch` either rejects with `HAS_DESCENDANTS` (strict mode) or marks parent logically deleted while preserving inherited layers in S3 until all descendants drop them (reparent/GC mode). |
+| Scale-to-zero drain races with late client write | Compute stops accepting writes before drain; if drain fails or times out, lease is not cleanly retired and the next wake acquires `writer_epoch + 1`, fencing any straggling write from the old compute. |
+| Warm-pool `Detach` attempted with unacked dirty state | `pagestored` fails `Detach` closed unless explicitly aborted/fenced; next `Attach` clears prior session state and namespaces LFC by `(tenant_id, timeline_id)`. |
+| Stale LFC warming hint after truncate/drop/compaction | Background prefetcher validates each hint against `ViewCap` and `EngineProfile.page_size` and silently skips `NOT_FOUND` / `PRUNED` entries without affecting query correctness. |
+| Online shard split crashes mid-cutover | Parent shard `index` remains authoritative until child shard indexes are published and Control Plane CAS switches `ShardMap`; abandoned child objects are reclaimed by orphan scrubbing. |
 
 ---
 
-## 7. Phased implementation & migration plan
+## 8. Phased implementation & migration plan
 
 To avoid blocking multi-engine cloud delivery behind two simultaneous remote
-redo engines, delivery is split into four explicit phases:
+redo engines, delivery is split into five explicit phases:
 
 ### Phase 0 — Protocol extraction & local proxy decoupling
 - Freeze the versioned Protobuf schema for `PageService`, `LogService`,
   `BlobService`, and `TimelineService`.
 - Move PostgreSQL-specific `PS_KLASS_*` / `control_checkpoint_cutoff` rules out
   of the storage core into the PG adapter using `BlobService` semantics.
-- Replace `PS_MAX_CHANNELS = 128` in `pagestored` with multiplexed local IPC.
+- Replace `PS_MAX_CHANNELS = 128` and the daemon-global `page_size` assumption
+  in `pagestored` with multiplexed local IPC and per-timeline `page_size` /
+  variable-block cache isolation.
 - **Exit gate**: Existing `pagestore` standalone, crash-harness, and PG
   integration suites pass against the decoupled local engine core.
 
 ### Phase 1 — Remote `INGEST_PAGE` + authoritative S3 object tier + fast PG boot
 - Implement network RPC server/client behind `pagestored` (mTLS, batching,
-  `FenceToken` enforcement, UUID `tenant_id` / `timeline_id`).
+  `FenceToken` enforcement, UUID `tenant_id` / `timeline_id`, single-shard
+  `ShardMap` with `shard_count = 1`).
 - Implement real S3/OSS `PsLayerStore` with range-readable layer format
-  (sparse index + bloom filter + compressed blocks), atomic `index_<gen>.json`
-  publication, remote GC grace window, and orphan reconciliation.
+  (sparse index + bloom filter + compressed blocks), atomic
+  `index/shard_0000/index_<gen>.json` publication, remote GC grace window, and
+  orphan reconciliation.
 - Implement pre-warmed PG template boot + `GetBootstrapBundle` + local NVMe LFC.
 - Enable **branch-of-branch** (arbitrary nesting) for PG computes.
 - **Exit gate**: Spin up a PG branch on a **different host with an empty local
@@ -745,16 +928,33 @@ redo engines, delivery is split into four explicit phases:
   `checkpoint_meta` + `gtid_state` via `BlobService`, pre-warmed MySQL template
   boot).
 - **Exit gate**: Run PostgreSQL (8 KiB) and MySQL/InnoDB (16 KiB) side-by-side
-  against the **same** `PageService`, `BlobService`, `TimelineService`, S3
-  bucket layout, and management CLI — passing branch, branch-of-branch, PITR,
-  cross-host restore, and crash-recovery conformance tests for both engines.
+  against the **same** `pagestored` binary/process, `PageService`,
+  `BlobService`, `TimelineService`, S3 bucket layout, and management CLI —
+  passing branch, branch-of-branch, PITR, cross-host restore, and
+  crash-recovery conformance tests for both engines.
 
-### Phase 3 — Synchronous `LogService` (Safekeeper) & `INGEST_LOG` materializers
+### Phase 3 — Synchronous `LogService` (Safekeeper) & out-of-process `INGEST_LOG` materializers
 - Implement quorum-replicated streaming `LogService` covering open WAL / InnoDB
   redo segments for RPO=0 durability and sub-second failover.
-- Add pluggable remote/background materializers (`INGEST_LOG` mode) for PG
-  (`walredo`) and MySQL (InnoDB redo applier), producing immutable Delta Layers
-  and compacting them to Image Layers in object storage.
+- Add sandboxed out-of-process redo workers (`pg<major>-walredo` and
+  `mysql<major>-innodb-redo`) behind the narrow byte-level redo contract,
+  producing immutable Delta Layers and compacting them to Image Layers in
+  object storage.
 - **Exit gate**: Zero committed-transaction loss across compute and single
-  storage-node kills, bounded replay lag under sustained load, and cold-read
-  SLO verification from object storage.
+  storage-node kills, bounded replay lag under sustained load, isolated
+  redo-worker crash recovery, and cold-read SLO verification from object
+  storage.
+
+### Phase 4 — Serverless Scale-to-Zero, Wake-on-Connect Proxy & Online Tenant Sharding
+- Add `pagestored` graceful Drain & Quiesce, dynamic Warm-Pool `Attach`/`Detach`,
+  advisory LFC working-set warming, idle timeline index eviction, and
+  per-tenant QoS quotas.
+- Deploy the dual-protocol Wake-on-Connect Proxy (PG `5432` + MySQL `3306`),
+  Warm Pool / MicroVM scheduler, online autoscaling, and usage metering.
+- Enable multi-shard `PageService` routing (`shard_count > 1`) and online shard
+  splitting (`N -> 2N`) with per-shard `ViewCap` branch cuts for TB-scale
+  tenants.
+- **Exit gate**: Sub-second wake from scale-to-zero for both PG and MySQL
+  without dropped client connections, verified cross-tenant isolation across
+  warm-pool reuse, and online shard split under active load with intact
+  branch snapshots.
