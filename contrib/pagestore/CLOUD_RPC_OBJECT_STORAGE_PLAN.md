@@ -211,11 +211,18 @@ carries `FenceToken`. Both `LogService` and `PageService` reject requests whose
   daemon-global `--page-size` / `PsShmHeader.page_size` assumption.  Each
   attached `(tenant_id, timeline_id)` session negotiates and validates its
   `page_size` against `EngineProfile.page_size` (e.g., 8 KiB for PostgreSQL,
-  16 KiB for MySQL/InnoDB).  Local memory and NVMe LFC caches key entries by
-  `(tenant_id, timeline_id, space_key, page_no)` using variable-size blocks or
-  per-timeline cache pools so PG and MySQL instances can share a single
+  16 KiB for MySQL/InnoDB).  Local memory and NVMe LFC materialized-page
+  caches key entries by the **resolved authoritative version coordinates**
+  `(tenant_id, timeline_id, space_key, page_no, page_lsn, page_seq)` (matching
+  `pagestore_pgcache.h`'s `(timeline, key, block, version_lsn, admission_seq)`
+  and `PageReadResult` in §3.2, rather than the requested `ViewCap` or bare
+  `(tenant_id, timeline_id, space_key, page_no)`), using variable-size blocks
+  or per-timeline cache pools so PG and MySQL instances can share a single
   `pagestored` daemon concurrently without page-size conflicts or cross-tenant
-  leakage.
+  leakage.  Keying by resolved `(page_lsn, page_seq)` lets one cached entry
+  serve every read whose `ViewCap` resolves to that version while preventing
+  aliasing across different historical `ViewCap` reads or same-LSN rewrites
+  (e.g., hint-bit, FSM/VM, or WAL-less `page_lsn = 0` writes).
 - **Remote boundary (`pagestored` ↔ cloud services)**: Multiplexed mTLS gRPC
   (HTTP/2) or length-prefixed framed TCP with request pipelining, per-tenant
   rate limiting, and end-to-end CRC32C payload checksums.
@@ -223,13 +230,19 @@ carries `FenceToken`. Both `LogService` and `PageService` reject requests whose
   `ApplySpaceOps`, `PutBlobs`, `CreateBranch`) carries a stable client
   `idempotency_key` (or `atomic_group_id`), while `StreamAppend` is naturally
   idempotent by contiguous `(start_lsn, end_lsn)` byte range and payload CRC.
-  The storage owner deduplicates `idempotency_key` (scoped to
-  `(timeline_id, shard_id, fence.writer_epoch)`) **before** assigning
-  `(lsn, seq)` or applying mutations, persisting the mapping durably for the
-  active epoch so a lost reply can be retried safely without allocating a new
-  sequence or re-stamping WAL-less pages at a newer `current_lsn`.  Retrying an
-  existing `idempotency_key` with a mismatched payload digest fails closed with
-  `INVALID_ARGUMENT`.
+  Within `(timeline_id, fence.writer_epoch)`, the storage owner deduplicates
+  using **split-invariant** retry keys **before** assigning `(lsn, seq)` or
+  applying mutations: `(idempotency_key, space_key, stripe_id)` per stripe
+  (`stripe_id = page_no / stripe_size`, with payload digest covering that
+  stripe's items and `floor_lsn`) for `PutPages`, unsharded `idempotency_key`
+  (with payload digest covering `ops`) on every shard for `ApplySpaceOps`, and
+  `atomic_group_id` / `idempotency_key` for `PutBlobs` / `CreateBranch`.
+  `shard_map_gen` is validated separately (`FAILED_PRECONDITION
+  (SHARD_MAP_STALE)`) and excluded from payload digests so a retry after an
+  online `N -> 2N` split (§6.1) matches the persisted active-epoch ledger entry
+  without allocating a new sequence or re-stamping WAL-less pages at a newer
+  `current_lsn`.  Retrying an existing key with a mismatched payload digest fails
+  closed with `INVALID_ARGUMENT`.
 
 ### 3.2 `PageService` — versioned page and space plane
 
@@ -294,9 +307,10 @@ message PutPagesRequest {
   string     tenant_id       = 1;
   string     timeline_id     = 2;
   FenceToken fence           = 3;
-  string     idempotency_key = 4; // stable per logical batch within (timeline_id, writer_epoch)
+  string     idempotency_key = 4; // stable per logical batch within (timeline_id, writer_epoch); deduplicated per (idempotency_key, space_key, stripe_id)
   uint64     floor_lsn       = 5; // lower bound for page_lsn=0 items
   repeated PageWriteItem pages = 6;
+  uint64     shard_map_gen   = 7; // active ShardMap.generation; mismatch fails closed with SHARD_MAP_STALE
 }
 
 message PutPagesResponse {
@@ -323,8 +337,9 @@ message ApplySpaceOpsRequest {
   string     tenant_id       = 1;
   string     timeline_id     = 2;
   FenceToken fence           = 3;
-  string     idempotency_key = 4; // stable per logical batch within (timeline_id, writer_epoch)
+  string     idempotency_key = 4; // stable per logical batch within (timeline_id, writer_epoch); deduplicated per unsharded idempotency_key on each shard
   repeated SpaceOp ops       = 5;
+  uint64     shard_map_gen   = 6; // active ShardMap.generation; mismatch fails closed with SHARD_MAP_STALE
 }
 
 message ApplySpaceOpsResponse {
@@ -476,6 +491,7 @@ message ShardMap {
   uint32 shard_count = 1; // 1 for single-shard tenants; power of 2 when split
   uint32 stripe_size = 2; // contiguous pages per stripe (e.g. 128 pages = 1-2 MiB)
   repeated string shard_endpoints = 3;
+  uint64 generation  = 4; // monotonic shard-map generation; incremented on every online split
 }
 
 message CreateBranchRequest {
@@ -502,6 +518,7 @@ message BootstrapBundle {
 |---|---|---|
 | `OK` | Operation durably committed under the advertised durability policy | Advance local watermark |
 | `FAILED_PRECONDITION (STALE_WRITER)` | `FenceToken.writer_epoch` superseded by a newer owner | Abort write path / step down immediately; never retry with old token |
+| `FAILED_PRECONDITION (SHARD_MAP_STALE)` | `PutPagesRequest.shard_map_gen` or `ApplySpaceOpsRequest.shard_map_gen` does not match the shard's active `ShardMap.generation` (e.g., concurrent `N -> 2N` split) | Refresh `ShardMap` from `TimelineService`, re-partition batch by the new `shard_count`, and safely retry with the original `idempotency_key` |
 | `FAILED_PRECONDITION (PRUNED)` | Requested `ViewCap` (`read_lsn`) is below `gc_cutoff_lsn` | Fail closed; do not fall back to newer bytes |
 | `FAILED_PRECONDITION (HAS_DESCENDANTS \| PINNED)` | `DeleteBranch` blocked by live child or retention pin | Surface to control plane / operator |
 | `UNAVAILABLE` / `DEADLINE_EXCEEDED` | Uncertain outcome (network drop or lost reply) | Retry with the same `idempotency_key` / `(lsn, offset)` / `FenceToken`; never assume failure implies unapplied state |
@@ -697,12 +714,27 @@ sandboxed Redo Workers** behind one narrow byte-level contract:
 ```text
 pagestored / PageService (engine-agnostic; never parses WAL or InnoDB redo)
     │
-    │  Input : (EngineProfile, base_page_bytes, ordered_log_records[])
-    │  Output: (materialized_page_bytes, crc32c)
+    │  Input : (EngineProfile, target = (space_key, page_no),
+    │           base = (base_page_bytes | absent/zero + base_end_lsn),
+    │           ordered_log_records[(start_lsn, end_lsn, record_bytes)...])
+    │  Output: (materialized_page_bytes, crc32c)  // length == EngineProfile.page_size
     ├──► pg18-walredo        (reuses PG 18 rm_redo via walredo helper)
     ├──► pg19-walredo        (reuses PG 19 rm_redo via walredo helper)
     └──► mysql84-innodb-redo (headless InnoDB redo applier, no SQL/net layer)
 ```
+
+Why target `(space_key, page_no)` is required in the input: multi-block and
+multi-relation log records (such as PostgreSQL `rm_redo`, matching
+`walredo_client.h`'s `walredo_begin(rlocator, forknum, blkno)` alongside
+`walredo_pushbase(..., base_end_lsn, page)` / `walredo_apply(..., start_lsn,
+end_lsn, record, len)` and `MATERIALIZATION.md`) require the target block
+identity because raw page bytes (or an absent/zero base seeded at
+`base_end_lsn`) do not carry relation, fork, tablespace, or block identity.
+`pagestored` and `PageService` remain **100% engine-agnostic**: storage forwards
+the opaque 16-byte `space_key` (§2.2) and `page_no` without parsing PostgreSQL
+`RelFileLocator`/`ForkNumber` or InnoDB `space_id`; only the engine-specific
+redo worker decodes `(space_key, page_no)` into native identifiers and returns
+verified `(materialized_page_bytes, crc32c)` matching `EngineProfile.page_size`.
 
 This boundary provides four operational guarantees:
 
@@ -751,7 +783,7 @@ hold an entire database on one machine**:
   over RPC and evict via LRU.
 - **Storage nodes (`PageService`)** support horizontal **Tenant Sharding**
   (analogous to Neon Pageserver sharding) while keeping cold history in S3:
-  - Each tenant carries a `ShardMap { shard_count, stripe_size }` (e.g.,
+  - Each tenant carries a `ShardMap { shard_count, stripe_size, generation }` (e.g.,
     `stripe_size = 128` pages = 1–2 MiB per stripe).
   - Local `pagestored` transparently routes page RPCs via
     `shard_id = hash(space_key, page_no / stripe_size) % shard_count`.
@@ -768,25 +800,40 @@ hold an entire database on one machine**:
 #### Multi-shard correctness invariants
 
 1. **Per-shard sequence and manifest authority**: Each shard `s` maintains its
-   own monotonic `seq`, its own per-epoch `idempotency_key` ledger, and its own
-   S3 manifest `index/shard_<s:04x>/index_<gen:016x>.json`.
+   own monotonic `seq`, its active `ShardMap.generation` check (rejecting stale
+   `shard_map_gen` with `FAILED_PRECONDITION (SHARD_MAP_STALE)`), its own
+   per-epoch durable idempotency ledger (keyed per stripe
+   `(idempotency_key, space_key, stripe_id)` for `PutPages` and by unsharded
+   `idempotency_key` for `ApplySpaceOps`), and its own S3 manifest
+   `index/shard_<s:04x>/index_<gen:016x>.json`.
 2. **Per-shard finite branch cuts**: Multi-shard `CreateBranch` atomically
    records `shard_fork_seqs[s]` for every shard `s` (single-shard tenants use
    shard `0`).  Each shard enforces `ViewCap (L, S_s, X_s)` (§2.3)
    independently without requiring a global cross-shard sequencer on the hot
    write path.
-3. **Batch splitting and space-op fan-out**: When `shard_count > 1`,
-   `pagestored` partitions a multi-shard `PutPages` batch by shard using
-   deterministic derived keys (`<idempotency_key>:<shard_id>`); if one shard
-   times out or fails transiently, retrying the original batch deduplicates
-   already-admitted shards while completing the remainder (transaction commit
-   durability remains owned by `LogService`, not individual dirty-page flushes).
-   All space lifecycle mutations (`ApplySpaceOps`: `SPACE_CREATE`,
-   `SPACE_EXTEND`, `SPACE_ZERO_EXTEND`, `SPACE_TRUNCATE`, `SPACE_DROP`) fan out
-   to all shards of the tenant with derived per-shard idempotency keys so every
-   shard maintains consistent space-size history; `GetSpaceSize` queries the
-   canonical shard (`hash(space_key) % shard_count`), while
-   `check_block_death_no` queries the shard owning that block's stripe.
+3. **Split-invariant batch partitioning and space-op fan-out**: Because
+   `stripe_size` is immutable across `N -> 2N` splits, stripe membership
+   `(space_key, stripe_id)` (`stripe_id = page_no / stripe_size`) never splits
+   across shards.  When `shard_count > 1`, `pagestored` partitions a multi-shard
+   `PutPages` batch by shard under the active `shard_map_gen` and original
+   `idempotency_key`, and each shard deduplicates per stripe using the
+   split-invariant key `(idempotency_key, space_key, stripe_id)` with the
+   payload digest covering that stripe's items and `floor_lsn` (excluding
+   `shard_map_gen`).  If one shard times out, fails transiently, or rejects
+   with `SHARD_MAP_STALE`, `pagestored` refreshes `ShardMap` if stale,
+   re-partitions by the current `shard_count`, and retries the original batch
+   with the same `idempotency_key`: already-admitted stripes match their
+   durable ledger entries without re-stamping `page_lsn = 0` writes, while
+   unapplied stripes complete (transaction commit durability remains owned by
+   `LogService`, not individual dirty-page flushes).  All space lifecycle
+   mutations (`ApplySpaceOps`: `SPACE_CREATE`, `SPACE_EXTEND`,
+   `SPACE_ZERO_EXTEND`, `SPACE_TRUNCATE`, `SPACE_DROP`) fan out the identical
+   `ops` list, unsharded `idempotency_key`, and `shard_map_gen` to every shard
+   of the tenant; each shard deduplicates directly by unsharded
+   `idempotency_key` (with payload digest covering `ops`, excluding
+   `shard_map_gen`) so every shard maintains consistent space-size history.
+   `GetSpaceSize` queries the canonical shard (`hash(space_key) % shard_count`),
+   while `check_block_death_no` queries the shard owning that block's stripe.
 4. **Online shard split (`N -> 2N`, power-of-2 doubling)**: Because `shard_count`
    doubles from `N` to `2N`, every stripe previously routed to parent shard `s`
    maps strictly to child shard `s` or `s + N` under `hash % (2N)` (never to an
@@ -794,10 +841,19 @@ hold an entire database on one machine**:
    parent shard `s`'s immutable S3 layers (with a stripe-filter predicate so
    foreign stripes are discarded during routine compaction), inherit `s`'s
    `spacemeta` snapshot, copy `shard_fork_seqs[c] = shard_fork_seqs[s]` for
-   every pre-split branch edge, and initialize their sequence counters at
-   `seq >= parent_shard[s].seq`.  This preserves `(lsn, seq)` monotonicity and
-   `ViewCap` admissibility across pre-split branches without rewriting cold
-   data.
+   every pre-split branch edge, initialize their sequence counters at
+   `seq >= parent_shard[s].seq`, and inherit parent shard `s`'s active-epoch
+   durable idempotency ledger preserving `(key, payload_digest, admitted_lsn,
+   admitted_seq)` — each child retains every `PutPages` entry whose
+   `(space_key, stripe_id)` maps to child `c` under `2N`, plus **all**
+   `ApplySpaceOps` entries (keyed by unsharded `idempotency_key`).  Thus, if a
+   lost-reply retry races with an `N -> 2N` split (refreshing `ShardMap` after
+   `SHARD_MAP_STALE` and re-partitioning under `2N`), every already-admitted
+   stripe and space op matches its inherited ledger entry on the child shard
+   without false `INVALID_ARGUMENT` digest mismatches or silent re-admission /
+   re-stamping of `page_lsn = 0` WAL-less writes.  This preserves `(lsn, seq)`
+   monotonicity, idempotent retry safety, and `ViewCap` admissibility across
+   pre-split branches without rewriting cold data.
 
 ### 6.2 Serverless lifecycle extensions in `pagestored` & `PageService`
 
@@ -817,13 +873,17 @@ core RPC protocol rather than redesigning the storage plane:
    fence_token, shard_map)` and `Detach()` control calls without process
    restart.  `Detach` fails closed if unacked dirty buffers remain unless the
    caller explicitly aborts/fences the session; `Attach` resets session state
-   and enforces strict `(tenant_id, timeline_id)` cache isolation.
+   and enforces strict `(tenant_id, timeline_id)` namespace isolation across
+   the version-keyed `(tenant_id, timeline_id, space_key, page_no, page_lsn,
+   page_seq)` local memory and NVMe LFC caches (§3.1).
 3. **LFC Working-Set Warming**: Before sleep, `pagestored` may record a bounded
    Top-K hot `(space_key, page_no)` hint list in `BlobService`.  On wake,
-   background prefetching loads those blocks from S3 into local NVMe LFC while
-   validating each hint against `EngineProfile.page_size` and the active
-   `ViewCap`, silently ignoring stale, pruned, or truncated pages.  Hints are
-   strictly advisory and never authoritative.
+   background prefetching resolves each `(space_key, page_no)` hint against the
+   active `ViewCap` and validates `EngineProfile.page_size` before fetching from
+   `PageService` / S3 and populating version-keyed `(tenant_id, timeline_id,
+   space_key, page_no, page_lsn, page_seq)` NVMe LFC entries, silently ignoring
+   stale, pruned, or truncated pages.  Hints are strictly advisory and never
+   authoritative.
 4. **Idle Timeline Index Eviction & Multi-Tenant QoS**: `PageService` evicts
    in-memory layer maps and bloom filters for dormant timelines (reloading
    lazily from `index_<gen>.json` on wake) and enforces per-tenant IOPS,
@@ -879,14 +939,15 @@ platform with three control/edge components (shared across PG and MySQL):
 |---|---|
 | Compute host crashes mid-transaction | Uncommitted pages/log stay behind committed LSN; new compute acquires higher `writer_epoch`, replays from `LogService` quorum tail, rolls back uncommitted work via PG/InnoDB recovery. |
 | Network partition leaves old compute alive | New compute acquires `writer_epoch + 1`; old compute's next `StreamAppend` / `PutPages` / `PutBlobs` fails with `STALE_WRITER` and steps down immediately. |
-| Lost RPC reply on `PutPages`, `ApplySpaceOps`, `PutBlobs`, or `CreateBranch` | Client retries with the same `idempotency_key` / `atomic_group_id` and `FenceToken`; the owner deduplicates against its durable per-epoch ledger before assigning `(lsn, seq)` and returns the original durable result without re-stamping WAL-less pages or creating duplicate state. |
+| Lost RPC reply on `PutPages`, `ApplySpaceOps`, `PutBlobs`, or `CreateBranch` | Client retries with the same `idempotency_key` / `atomic_group_id` and `FenceToken`; the owner deduplicates against its durable per-epoch ledger (split-invariant `(idempotency_key, space_key, stripe_id)` for `PutPages`, unsharded `idempotency_key` for `ApplySpaceOps`) before assigning `(lsn, seq)` and returns the original durable result without re-stamping WAL-less pages or creating duplicate state. |
+| Retry of `PutPages` / `ApplySpaceOps` races with `N -> 2N` online shard split | Shard rejects mismatched `shard_map_gen` with `FAILED_PRECONDITION (SHARD_MAP_STALE)`; client refreshes `ShardMap` from `TimelineService`, re-partitions under `2N` shards, and retries with the original `idempotency_key`, matching the child shards' inherited ledger without `INVALID_ARGUMENT` digest mismatches or duplicate writes. |
 | Storage service crashes after S3 upload, before `index` CAS | New index is never published; old `index` remains authoritative; uploaded objects are cleaned up by orphan reconciliation after TTL. |
-| Local NVMe LFC lost or corrupted | Compute/proxy invalidates cache entry and re-fetches verified compressed block from S3 via `Range GET`. |
+| Local NVMe LFC lost or corrupted | Compute/proxy invalidates the version-keyed cache entry and re-fetches verified compressed block from S3 via `Range GET`. |
 | Parent branch deleted while children exist | `TimelineService.DeleteBranch` either rejects with `HAS_DESCENDANTS` (strict mode) or marks parent logically deleted while preserving inherited layers in S3 until all descendants drop them (reparent/GC mode). |
 | Scale-to-zero drain races with late client write | Compute stops accepting writes before drain; if drain fails or times out, lease is not cleanly retired and the next wake acquires `writer_epoch + 1`, fencing any straggling write from the old compute. |
-| Warm-pool `Detach` attempted with unacked dirty state | `pagestored` fails `Detach` closed unless explicitly aborted/fenced; next `Attach` clears prior session state and namespaces LFC by `(tenant_id, timeline_id)`. |
-| Stale LFC warming hint after truncate/drop/compaction | Background prefetcher validates each hint against `ViewCap` and `EngineProfile.page_size` and silently skips `NOT_FOUND` / `PRUNED` entries without affecting query correctness. |
-| Online shard split crashes mid-cutover | Parent shard `index` remains authoritative until child shard indexes are published and Control Plane CAS switches `ShardMap`; abandoned child objects are reclaimed by orphan scrubbing. |
+| Warm-pool `Detach` attempted with unacked dirty state | `pagestored` fails `Detach` closed unless explicitly aborted/fenced; next `Attach` clears prior session state and namespaces version-keyed LFC entries `(tenant_id, timeline_id, space_key, page_no, page_lsn, page_seq)` (§3.1) by `(tenant_id, timeline_id)`. |
+| Stale LFC warming hint after truncate/drop/compaction | Background prefetcher resolves each `(space_key, page_no)` hint against the active `ViewCap` and validates `EngineProfile.page_size` before populating version-keyed LFC entries, silently skipping `NOT_FOUND` / `PRUNED` entries without affecting query correctness. |
+| Online shard split crashes mid-cutover | Parent shard `index` remains authoritative until child shard indexes and inherited active-epoch idempotency ledgers are published and Control Plane CAS switches `ShardMap` (advancing `generation`); abandoned child objects are reclaimed by orphan scrubbing. |
 
 ---
 
