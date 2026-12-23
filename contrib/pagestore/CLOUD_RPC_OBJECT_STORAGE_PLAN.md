@@ -145,8 +145,9 @@ Every page write, space-size mutation, and blob commit is stamped with
 
 - `lsn` is the engine's monotonic log position (PG WAL `XLogRecPtr` or InnoDB
   `lsn_t`).
-- `seq` is a per-timeline strictly monotonic admission sequence assigned by the
-  storage owner.
+- `seq` is a per-timeline (for unsharded `BlobService`, §3.4) or per-shard
+  (for `PageService` when `shard_count > 1`, §6.1) strictly monotonic admission
+  sequence assigned by the storage owner.
 - A WAL-less or non-logged page rewrite passes `page_lsn = 0` plus a causal
   `floor_lsn`; the owner stamps it at `(max(floor_lsn, current_lsn), ++seq)`
   once per unique request (after deduplication, §3.2).
@@ -160,7 +161,10 @@ and composition model from [`BRANCH_SNAPSHOT_SEQ_CAP.md`](BRANCH_SNAPSHOT_SEQ_CA
 
 - **Branch edge** carries `(L_e = fork_lsn, S_e = fork_seq, X = ∞)` (recorded
   per shard `s` when `shard_count > 1`, §6.1).
-- **Exact-position reader / retention pin** carries `(R, S_r, X = S_r)`.
+- **Exact-position reader / retention pin** carries `(R, S_r, X = S_r)` — per
+  shard (`(R, S_{r,s}, X_{r,s})`, single-shard tenants use shard `0`, §6.1) for
+  `PageService` and per timeline `(R, S_{r,blob}, X_{r,blob})` for unsharded
+  `BlobService` (§3.4).
 - **Composition across ancestor edge `(L_e, S_e)`**:
   ```text
   L' = min(L, L_e)
@@ -248,7 +252,7 @@ carries `FenceToken`. Both `LogService` and `PageService` reject requests whose
 
 ```protobuf
 service PageService {
-  // Batch read of pages under ViewCap (read_lsn, read_seq, read_strict_seq).
+  // Batch read of pages under per-shard ViewCap (read_lsn, shard_read_seqs[s], shard_strict_seqs[s]).
   // read_lsn=0 means latest; traverses ancestor edges with exact cap composition (§2.3).
   rpc GetPages(GetPagesRequest) returns (GetPagesResponse);
 
@@ -269,12 +273,15 @@ message PageReadKey {
 }
 
 message GetPagesRequest {
-  string tenant_id       = 1;
-  string timeline_id     = 2;
-  uint64 read_lsn        = 3; // L; 0 = latest (∞)
-  uint64 read_seq        = 4; // S (admission cap); 0 = unbounded (∞)
-  uint64 read_strict_seq = 5; // X (endpoint bound at read_lsn); 0 = unbounded (∞)
-  repeated PageReadKey keys = 6;
+  string tenant_id                      = 1;
+  string timeline_id                    = 2;
+  uint64 read_lsn                       = 3; // L; 0 = latest (∞)
+  // Per-shard caps (shard 0 for single-shard). An empty map means unbounded (∞) for all shards.
+  // If non-empty, omitting any queried target shard fails closed with INVALID_ARGUMENT; explicit 0 = unbounded (∞) for that shard.
+  map<uint32, uint64> shard_read_seqs   = 4; // S_s per shard
+  map<uint32, uint64> shard_strict_seqs = 5; // X_s per shard at read_lsn
+  repeated PageReadKey keys             = 6;
+  uint64 shard_map_gen                  = 7; // active ShardMap.generation; stale gen fails closed with SHARD_MAP_STALE
 }
 
 message PageReadResult {
@@ -348,13 +355,15 @@ message ApplySpaceOpsResponse {
 }
 
 message GetSpaceSizeRequest {
-  string tenant_id       = 1;
-  string timeline_id     = 2;
-  bytes  space_key       = 3;
-  uint64 read_lsn        = 4; // L; 0 = latest (∞)
-  uint64 read_seq        = 5; // S (admission cap); 0 = unbounded (∞)
-  uint64 read_strict_seq = 6; // X (endpoint bound at read_lsn); 0 = unbounded (∞)
-  optional uint32 check_block_death_no = 7; // optional: newest truncate/drop <= view
+  string tenant_id                      = 1;
+  string timeline_id                    = 2;
+  bytes  space_key                      = 3;
+  uint64 read_lsn                       = 4; // L; 0 = latest (∞)
+  // Per-shard caps (shard 0 for single-shard). Empty map = unbounded (∞); non-empty map missing queried target shard fails closed with INVALID_ARGUMENT (explicit 0 = unbounded).
+  map<uint32, uint64> shard_read_seqs   = 5; // S_s per shard
+  map<uint32, uint64> shard_strict_seqs = 6; // X_s per shard at read_lsn
+  optional uint32 check_block_death_no  = 7; // optional: newest truncate/drop <= view (routed to block's stripe shard)
+  uint64 shard_map_gen                  = 8; // active ShardMap.generation; stale gen fails closed with SHARD_MAP_STALE
 }
 
 message GetSpaceSizeResponse {
@@ -429,7 +438,11 @@ retention, and the engine driver finishes the short tail scan.
 
 ### 3.4 `BlobService` — versioned atomic metadata/bootstrap plane
 
-`BlobService` replaces every engine-specific control class in `pagestore`:
+`BlobService` replaces every engine-specific control class in `pagestore`.
+`BlobService` is **unsharded**: it maintains a single timeline-level `seq`
+space unaffected by `PageService` shard splits (§6.1), so `GetBlob` and
+`ListBlobs` use scalar `(read_lsn, read_seq, read_strict_seq)` rather than
+`PageService`'s per-shard `(S_s, X_s)` cap maps:
 
 ```protobuf
 service BlobService {
@@ -503,6 +516,17 @@ message CreateBranchRequest {
   map<string, string> labels = 6; // branch name, creator, metadata
 }
 
+message RetentionPinRequest {
+  string tenant_id                      = 1;
+  string timeline_id                    = 2;
+  string pin_id                         = 3;
+  uint64 read_lsn                       = 4; // R; exact-position / floor view LSN
+  // Per-shard caps (shard 0 for single-shard). Empty map = unbounded (∞); non-empty map missing any active shard s in [0, shard_count) fails closed with INVALID_ARGUMENT (explicit 0 = unbounded).
+  map<uint32, uint64> shard_read_seqs   = 5; // S_{r,s} per shard
+  map<uint32, uint64> shard_strict_seqs = 6; // X_{r,s} per shard (X_{r,s} = S_{r,s} for exact-position pins)
+  uint64 shard_map_gen                  = 7; // active ShardMap.generation; stale gen fails closed with SHARD_MAP_STALE
+}
+
 message BootstrapBundle {
   TimelineInfo        timeline        = 1;
   ShardMap            shard_map       = 2;
@@ -518,10 +542,10 @@ message BootstrapBundle {
 |---|---|---|
 | `OK` | Operation durably committed under the advertised durability policy | Advance local watermark |
 | `FAILED_PRECONDITION (STALE_WRITER)` | `FenceToken.writer_epoch` superseded by a newer owner | Abort write path / step down immediately; never retry with old token |
-| `FAILED_PRECONDITION (SHARD_MAP_STALE)` | `PutPagesRequest.shard_map_gen` or `ApplySpaceOpsRequest.shard_map_gen` does not match the shard's active `ShardMap.generation` (e.g., concurrent `N -> 2N` split) | Refresh `ShardMap` from `TimelineService`, re-partition batch by the new `shard_count`, and safely retry with the original `idempotency_key` |
+| `FAILED_PRECONDITION (SHARD_MAP_STALE)` | `shard_map_gen` on `PutPagesRequest`, `ApplySpaceOpsRequest`, `GetPagesRequest`, `GetSpaceSizeRequest`, or `RetentionPinRequest` is older than the active `ShardMap.generation` (including requests hitting a retired parent shard after `ShardMap` CAS) | Refresh `ShardMap` from `TimelineService`, re-partition keys/ops and remap per-shard `(S_s, X_s)` caps (`c` inherits `c % old_shard_count`, or re-read remapped pins from `TimelineService`), and safely retry (preserving original `idempotency_key` for writes) |
 | `FAILED_PRECONDITION (PRUNED)` | Requested `ViewCap` (`read_lsn`) is below `gc_cutoff_lsn` | Fail closed; do not fall back to newer bytes |
 | `FAILED_PRECONDITION (HAS_DESCENDANTS \| PINNED)` | `DeleteBranch` blocked by live child or retention pin | Surface to control plane / operator |
-| `UNAVAILABLE` / `DEADLINE_EXCEEDED` | Uncertain outcome (network drop or lost reply) | Retry with the same `idempotency_key` / `(lsn, offset)` / `FenceToken`; never assume failure implies unapplied state |
+| `UNAVAILABLE` / `DEADLINE_EXCEEDED` | Uncertain outcome (network drop, lost reply) or transient pre-CAS `SPLITTING` admission/control barrier (§6.1) | Back off briefly and retry with the same `idempotency_key` / `(lsn, offset)` / `FenceToken` (never assume failure implies unapplied state); if a retry returns `SHARD_MAP_STALE`, refresh `ShardMap` first |
 
 ---
 
@@ -806,25 +830,46 @@ hold an entire database on one machine**:
    `(idempotency_key, space_key, stripe_id)` for `PutPages` and by unsharded
    `idempotency_key` for `ApplySpaceOps`), and its own S3 manifest
    `index/shard_<s:04x>/index_<gen:016x>.json`.
-2. **Per-shard finite branch cuts**: Multi-shard `CreateBranch` atomically
-   records `shard_fork_seqs[s]` for every shard `s` (single-shard tenants use
-   shard `0`).  Each shard enforces `ViewCap (L, S_s, X_s)` (§2.3)
-   independently without requiring a global cross-shard sequencer on the hot
-   write path.
-3. **Split-invariant batch partitioning and space-op fan-out**: Because
-   `stripe_size` is immutable across `N -> 2N` splits, stripe membership
+2. **Per-shard finite branch cuts and exact-position caps**: Multi-shard
+   `CreateBranch` atomically records `shard_fork_seqs[s]` for every shard `s`
+   (single-shard tenants use shard `0`), and exact-position views / retention
+   pins (`SetRetentionPin`) record per-shard `(S_s, X_s)` caps
+   (`shard_read_seqs`, `shard_strict_seqs`) alongside `read_lsn`.  In both
+   read requests and `RetentionPinRequest`, an **empty** cap map means
+   unbounded (`∞`) for all shards, whereas a **non-empty** map is fail-closed:
+   omitting any queried target shard (or any active shard `s ∈ [0, shard_count)`
+   on `RetentionPinRequest`) fails closed with `INVALID_ARGUMENT` rather than
+   silently defaulting to `∞` (use an explicit `0` value only when intentionally
+   marking a specific shard unbounded within a mixed map).  Each shard enforces
+   `ViewCap (L, S_s, X_s)` (§2.3) independently without requiring a global
+   cross-shard sequencer on the hot write path.
+3. **Split-invariant batch partitioning, read fan-out, and space-op fan-out**:
+   Because `stripe_size` is immutable across `N -> 2N` splits, stripe membership
    `(space_key, stripe_id)` (`stripe_id = page_no / stripe_size`) never splits
-   across shards.  When `shard_count > 1`, `pagestored` partitions a multi-shard
-   `PutPages` batch by shard under the active `shard_map_gen` and original
+   across shards.  For `GetPages`, `pagestored` fans out multi-shard read
+   batches to each target shard `s` carrying `shard_map_gen` and that shard's
+   exact `(read_lsn, S_s, X_s)` (`shard_read_seqs[s]`, `shard_strict_seqs[s]`;
+   single-shard tenants use shard `0`, empty map = unbounded `∞`, non-empty
+   map missing `s` fails closed with `INVALID_ARGUMENT`).  `GetSpaceSize`
+   similarly carries `(read_lsn, shard_read_seqs, shard_strict_seqs,
+   shard_map_gen)`, querying the canonical shard (`hash(space_key) %
+   shard_count`), while `check_block_death_no` queries the shard owning that
+   block's stripe with that shard's `(read_lsn, S_s, X_s)`.
+   When `shard_count > 1`, `pagestored` partitions a multi-shard `PutPages`
+   batch by shard under the active `shard_map_gen` and original
    `idempotency_key`, and each shard deduplicates per stripe using the
    split-invariant key `(idempotency_key, space_key, stripe_id)` with the
    payload digest covering that stripe's items and `floor_lsn` (excluding
    `shard_map_gen`).  If one shard times out, fails transiently, or rejects
-   with `SHARD_MAP_STALE`, `pagestored` refreshes `ShardMap` if stale,
-   re-partitions by the current `shard_count`, and retries the original batch
-   with the same `idempotency_key`: already-admitted stripes match their
-   durable ledger entries without re-stamping `page_lsn = 0` writes, while
-   unapplied stripes complete (transaction commit durability remains owned by
+   with `UNAVAILABLE` during a pre-CAS `SPLITTING` barrier, `pagestored` backs
+   off briefly and retries; if a shard rejects with `SHARD_MAP_STALE`,
+   `pagestored` refreshes `ShardMap`, re-partitions keys/ops and remaps
+   per-shard `(S_s, X_s)` caps (`c` inherits `c % old_shard_count` across
+   power-of-2 splits `old_shard_count -> new_shard_count`, or re-reads remapped
+   pins from `TimelineService`), and retries the original request (preserving
+   `idempotency_key` for writes): already-admitted stripes match their durable
+   ledger entries without re-stamping `page_lsn = 0` writes, while unapplied
+   stripes complete (transaction commit durability remains owned by
    `LogService`, not individual dirty-page flushes).  All space lifecycle
    mutations (`ApplySpaceOps`: `SPACE_CREATE`, `SPACE_EXTEND`,
    `SPACE_ZERO_EXTEND`, `SPACE_TRUNCATE`, `SPACE_DROP`) fan out the identical
@@ -832,27 +877,64 @@ hold an entire database on one machine**:
    of the tenant; each shard deduplicates directly by unsharded
    `idempotency_key` (with payload digest covering `ops`, excluding
    `shard_map_gen`) so every shard maintains consistent space-size history.
-   `GetSpaceSize` queries the canonical shard (`hash(space_key) % shard_count`),
-   while `check_block_death_no` queries the shard owning that block's stripe.
-4. **Online shard split (`N -> 2N`, power-of-2 doubling)**: Because `shard_count`
-   doubles from `N` to `2N`, every stripe previously routed to parent shard `s`
-   maps strictly to child shard `s` or `s + N` under `hash % (2N)` (never to an
-   unrelated shard).  Both child shards `c ∈ {s, s + N}` inherit references to
-   parent shard `s`'s immutable S3 layers (with a stripe-filter predicate so
-   foreign stripes are discarded during routine compaction), inherit `s`'s
-   `spacemeta` snapshot, copy `shard_fork_seqs[c] = shard_fork_seqs[s]` for
-   every pre-split branch edge, initialize their sequence counters at
-   `seq >= parent_shard[s].seq`, and inherit parent shard `s`'s active-epoch
-   durable idempotency ledger preserving `(key, payload_digest, admitted_lsn,
-   admitted_seq)` — each child retains every `PutPages` entry whose
-   `(space_key, stripe_id)` maps to child `c` under `2N`, plus **all**
-   `ApplySpaceOps` entries (keyed by unsharded `idempotency_key`).  Thus, if a
-   lost-reply retry races with an `N -> 2N` split (refreshing `ShardMap` after
-   `SHARD_MAP_STALE` and re-partitioning under `2N`), every already-admitted
-   stripe and space op matches its inherited ledger entry on the child shard
-   without false `INVALID_ARGUMENT` digest mismatches or silent re-admission /
-   re-stamping of `page_lsn = 0` WAL-less writes.  This preserves `(lsn, seq)`
-   monotonicity, idempotent retry safety, and `ViewCap` admissibility across
+4. **Online shard split (`N -> 2N`, power-of-2 doubling) with quiesced admission
+   barrier**: Because `shard_count` doubles from `N` to `2N`, every stripe
+   previously routed to parent shard `s` maps strictly to child shard `s` or
+   `s + N` under `hash % (2N)` (never to an unrelated shard).  To close any
+   split-cutover race where parent shard `s` could admit a write after child
+   shards snapshot its state and before `ShardMap` advances, each split
+   executes a four-step quiesced admission-barrier protocol:
+   - **a. Online pre-copy**: Child shards `c ∈ {s, s + N}` pre-stage
+     references to parent shard `s`'s existing immutable S3 layers (with a
+     stripe-filter predicate so foreign stripes are discarded during routine
+     compaction) while parent `s` continues serving normal traffic.
+   - **b. Parent admission barrier (`SPLITTING`)**: Parent shard `s` enters
+     `SPLITTING`, freezes new mutations (`PutPages`, `ApplySpaceOps`), drains
+     all in-flight admissions to one verified final frontier `(final_lsn,
+     final_seq)`, flushes any dirty tail into immutable S3 layers plus final
+     `spacemeta` and final active-epoch idempotency ledger, and rejects any
+     late write arriving during the pre-CAS barrier with retryable
+     `UNAVAILABLE` (not `SHARD_MAP_STALE`, so clients back off briefly rather
+     than spin-refreshing an unchanged `ShardMap.generation`).  The Control
+     Plane simultaneously serializes `CreateBranch` and `SetRetentionPin`
+     targeting the splitting tenant across the `SPLITTING` barrier through the
+     `ShardMap` CAS (rejecting concurrent requests during the barrier with
+     retryable `UNAVAILABLE`) so child shards' published `shard_fork_seqs[c]`
+     and retention pins match Control Plane state identically at cutover.
+   - **c. Child publication**: Child shards `s` and `s + N` publish their
+     initial `index/shard_<c:04x>/index_<gen:016x>.json` bound to that exact
+     verified final frontier `(final_lsn, final_seq)` — covering parent `s`'s
+     page layers (stripe-filtered), final `spacemeta`, stripe-filtered
+     active-epoch durable idempotency ledger preserving `(key, payload_digest,
+     admitted_lsn, admitted_seq)` (each child `c` retains every `PutPages` entry
+     whose `(space_key, stripe_id)` maps to `c` under `2N` plus **all**
+     `ApplySpaceOps` entries keyed by unsharded `idempotency_key`), inherited
+     `shard_fork_seqs[c] = shard_fork_seqs[s]` for every pre-split branch edge,
+     inherited per-shard caps `(S_c, X_c) = (S_s, X_s)` for every pre-split
+     pinned view and retention pin (`SetRetentionPin`), and strictly monotonic
+     allocation counters initialized at `>= final_seq + 1` so every post-split
+     admission satisfies `seq > final_seq`.
+   - **d. Atomic `ShardMap` CAS & abort/fence rule**: The Control Plane
+     atomically advances `ShardMap` to `2N` and `generation + 1` (remapping
+     active retention-pin and exact-position view caps deterministically via
+     `(S_c, X_c) = (S_{c % old_shard_count}, X_{c % old_shard_count})`).  If
+     the split fails or crashes *before* the CAS succeeds, parent shard `s`
+     lifts the `SPLITTING` barrier (and Control Plane resumes `CreateBranch` /
+     `SetRetentionPin`) with zero lost admissions under the old `generation`
+     while abandoned child objects are reclaimed by orphan scrubbing.  Once the
+     CAS succeeds, parent shard `s` stays permanently fenced at the old
+     `generation` and rejects stale `shard_map_gen` requests with
+     `FAILED_PRECONDITION (SHARD_MAP_STALE)`, guaranteeing that no post-cutover
+     write can land on the retired parent and every pre-cutover acknowledged
+     write is present in the child shards.
+   Thus, when an in-flight write retry or read hits `SHARD_MAP_STALE` post-CAS,
+   `pagestored` refreshes `ShardMap`, re-partitions under `new_shard_count` and
+   remaps `(S_c, X_c) = (S_{c % old_shard_count}, X_{c % old_shard_count})`
+   (surviving multi-split jumps such as `2 -> 4 -> 8`, or re-reading remapped
+   pins from `TimelineService`), and retries safely against the child shards'
+   inherited ledger without false `INVALID_ARGUMENT` digest mismatches or
+   silent re-admission / re-stamping of `page_lsn = 0` WAL-less writes,
+   preserving `(lsn, seq)` monotonicity and `ViewCap` admissibility across
    pre-split branches without rewriting cold data.
 
 ### 6.2 Serverless lifecycle extensions in `pagestored` & `PageService`
@@ -924,11 +1006,13 @@ platform with three control/edge components (shared across PG and MySQL):
    is unconditionally rejected by both `LogService` and `PageService` even
    across host partitions and slow network deliveries.
 4. **Finite branch visibility**: Every child branch and pinned view enforces
-   the `ViewCap (L, S, X)` admissibility rule (§2.3, including admission caps
-   at `v.lsn < L`, strict endpoint bounds at `v.lsn == L`, and the
-   first-admission escape `v.lsn > B_k ∧ v.seq == s_min_k(v.lsn)`) with exact
-   composition across ancestor edges for page reads, space-size queries, blob
-   reads, and compaction/GC planning.
+   the `ViewCap` admissibility rule (§2.3, §6.1) — per-shard `(L, S_s, X_s)` on
+   `PageService` and timeline-level `(L, S, X)` on unsharded `BlobService`
+   (§3.4) — including admission caps at `v.lsn < L`, strict endpoint bounds at
+   `v.lsn == L`, and the first-admission escape
+   `v.lsn > B_k ∧ v.seq == s_min_k(v.lsn)` with exact composition across
+   ancestor edges for page reads, space-size queries, blob reads, and
+   compaction/GC planning.
 5. **End-to-end integrity**: Every RPC payload and layer block carries CRC32C;
    local LFC cache corruption triggers transparent re-fetch from object storage
    (`refresh_layer_cache`) rather than serving corrupt bytes.
@@ -940,14 +1024,14 @@ platform with three control/edge components (shared across PG and MySQL):
 | Compute host crashes mid-transaction | Uncommitted pages/log stay behind committed LSN; new compute acquires higher `writer_epoch`, replays from `LogService` quorum tail, rolls back uncommitted work via PG/InnoDB recovery. |
 | Network partition leaves old compute alive | New compute acquires `writer_epoch + 1`; old compute's next `StreamAppend` / `PutPages` / `PutBlobs` fails with `STALE_WRITER` and steps down immediately. |
 | Lost RPC reply on `PutPages`, `ApplySpaceOps`, `PutBlobs`, or `CreateBranch` | Client retries with the same `idempotency_key` / `atomic_group_id` and `FenceToken`; the owner deduplicates against its durable per-epoch ledger (split-invariant `(idempotency_key, space_key, stripe_id)` for `PutPages`, unsharded `idempotency_key` for `ApplySpaceOps`) before assigning `(lsn, seq)` and returns the original durable result without re-stamping WAL-less pages or creating duplicate state. |
-| Retry of `PutPages` / `ApplySpaceOps` races with `N -> 2N` online shard split | Shard rejects mismatched `shard_map_gen` with `FAILED_PRECONDITION (SHARD_MAP_STALE)`; client refreshes `ShardMap` from `TimelineService`, re-partitions under `2N` shards, and retries with the original `idempotency_key`, matching the child shards' inherited ledger without `INVALID_ARGUMENT` digest mismatches or duplicate writes. |
+| Retry of `PutPages` / `ApplySpaceOps` / `GetPages` / `GetSpaceSize` / `CreateBranch` / `SetRetentionPin` races with `N -> 2N` online shard split | Pre-CAS `SPLITTING` barrier returns retryable `UNAVAILABLE` (client backs off briefly without spinning on `ShardMap`); post-CAS retired parent or stale `shard_map_gen` rejects with `FAILED_PRECONDITION (SHARD_MAP_STALE)`, causing client to refresh `ShardMap`, re-partition under `new_shard_count` and remap `(S_c, X_c) = (S_{c % old_shard_count}, X_{c % old_shard_count})` (or re-read remapped pins from `TimelineService`), and retry safely (preserving `idempotency_key` for writes) against child shards' inherited ledger without `INVALID_ARGUMENT` digest mismatches or duplicate writes. |
 | Storage service crashes after S3 upload, before `index` CAS | New index is never published; old `index` remains authoritative; uploaded objects are cleaned up by orphan reconciliation after TTL. |
 | Local NVMe LFC lost or corrupted | Compute/proxy invalidates the version-keyed cache entry and re-fetches verified compressed block from S3 via `Range GET`. |
 | Parent branch deleted while children exist | `TimelineService.DeleteBranch` either rejects with `HAS_DESCENDANTS` (strict mode) or marks parent logically deleted while preserving inherited layers in S3 until all descendants drop them (reparent/GC mode). |
 | Scale-to-zero drain races with late client write | Compute stops accepting writes before drain; if drain fails or times out, lease is not cleanly retired and the next wake acquires `writer_epoch + 1`, fencing any straggling write from the old compute. |
 | Warm-pool `Detach` attempted with unacked dirty state | `pagestored` fails `Detach` closed unless explicitly aborted/fenced; next `Attach` clears prior session state and namespaces version-keyed LFC entries `(tenant_id, timeline_id, space_key, page_no, page_lsn, page_seq)` (§3.1) by `(tenant_id, timeline_id)`. |
 | Stale LFC warming hint after truncate/drop/compaction | Background prefetcher resolves each `(space_key, page_no)` hint against the active `ViewCap` and validates `EngineProfile.page_size` before populating version-keyed LFC entries, silently skipping `NOT_FOUND` / `PRUNED` entries without affecting query correctness. |
-| Online shard split crashes mid-cutover | Parent shard `index` remains authoritative until child shard indexes and inherited active-epoch idempotency ledgers are published and Control Plane CAS switches `ShardMap` (advancing `generation`); abandoned child objects are reclaimed by orphan scrubbing. |
+| Online shard split crashes mid-cutover | Parent shard `index` remains authoritative; if failure occurs before Control Plane CAS advances `ShardMap` (`2N`, `generation + 1`), parent shard `s` lifts the `SPLITTING` barrier with zero lost admissions and resumes under the old `generation` while abandoned child objects are reclaimed by orphan scrubbing. Once CAS succeeds, parent shard `s` stays permanently fenced at the old `generation` (`SHARD_MAP_STALE`) and every pre-cutover acknowledged write is durably present in child shards `s` and `s + N` at the verified final frontier. |
 
 ---
 
