@@ -12,7 +12,10 @@ storage and branching platform with two additional requirements:
 
 It extends [the pagestored deployment model](PAGESTORED_DEPLOYMENT.md),
 [the LSM object-storage plan](LSM_OBJECT_STORAGE_PLAN.md), and
-[the ingest & materialization contract](MATERIALIZATION.md).  It is a design
+[the ingest & materialization contract](MATERIALIZATION.md).  For the
+consolidated R&D execution plan (4-repository topology, C++23 + `safecpp`
+implementation strategy, GPLv2 isolation boundaries, and M0–M4 milestone/PR
+breakdown), see [RD_PLAN.md](RD_PLAN.md).  It is a design
 and phased-delivery plan, not a statement of currently implemented features
 (see [MVP_STATUS.md](MVP_STATUS.md) for what runs today).
 

@@ -11,7 +11,9 @@ For each new feature, use the [pagestored deployment model](PAGESTORED_DEPLOYMEN
 to specify local and distributed behavior behind the same local IPC interface.
 For the target engine-agnostic remote RPC interface, authoritative object-storage
 data model, and PostgreSQL/MySQL reuse plan, see
-[CLOUD_RPC_OBJECT_STORAGE_PLAN.md](CLOUD_RPC_OBJECT_STORAGE_PLAN.md).
+[CLOUD_RPC_OBJECT_STORAGE_PLAN.md](CLOUD_RPC_OBJECT_STORAGE_PLAN.md); for the
+consolidated M0–M4 R&D execution plan and repository topology, see
+[RD_PLAN.md](RD_PLAN.md).
 
 ## 1. Storage & indexes should become LSM-like
 
