@@ -111,6 +111,7 @@
 #include "utils/wait_event.h"
 #include "walredo_client.h"
 #include "pagestore_multixact_horizon.h"
+#include "pagestore_relsize_cache.h"
 
 /*
  * PG 18/19 API compat shims.  This file is a byte-for-byte copy of
@@ -539,6 +540,7 @@ pagestore_shmem_request(void)
 		prev_shmem_request_hook();
 	RequestAddinShmemSpace(MAXALIGN(sizeof(PagestoreReaderHorizonShmem)));
 	RequestAddinShmemSpace(MAXALIGN(sizeof(PagestoreReaderSnapshotJobShmem)));
+	pagestore_relsize_cache_shmem_request();
 }
 
 static bool
@@ -599,6 +601,21 @@ pagestore_key(const RelFileLocator *locator, ForkNumber forknum)
 
 #define ACTIVE() (pagestore_active_backend)
 
+static inline bool
+pagestore_relsize_cache_enabled_for_backend(void)
+{
+	return pagestore_relsize_cache_is_initialized() &&
+		!ACTIVE()->uses_local_files;
+}
+
+static inline bool
+pagestore_relsize_cache_can_read(void)
+{
+	return pagestore_relsize_cache_enabled_for_backend() &&
+		pagestore_localsvc_read_lsn() == 0 &&
+		!RecoveryInProgress();
+}
+
 /* --- smgr shim: f_smgr entry points ------------------------------------- */
 
 static void
@@ -626,24 +643,79 @@ ps_create(SMgrRelation reln, ForkNumber forknum, bool isRedo,
 		  bool isRedoEnsure)
 {
 	PageStoreRelKey key = pagestore_key(&reln->smgr_rlocator.locator, forknum);
+	PagestoreRelsizeMutGuard guard;
+	volatile bool ok = false;
 
-	ACTIVE()->create(&key, reln, isRedo, isRedoEnsure);
+	if (!pagestore_relsize_cache_enabled_for_backend())
+	{
+		ACTIVE()->create(&key, reln, isRedo, isRedoEnsure);
+		return;
+	}
+
+	pagestore_relsize_mutation_begin(&key, &guard);
+	PG_TRY();
+	{
+		ACTIVE()->create(&key, reln, isRedo, isRedoEnsure);
+		ok = true;
+	}
+	PG_FINALLY();
+	{
+		bool		populate = ok && !isRedo && !isRedoEnsure &&
+			pagestore_relsize_cache_can_read();
+
+		pagestore_relsize_mutation_end(&guard, populate,
+									   PS_RELSIZE_EXISTS_KNOWN_SIZE, 0);
+	}
+	PG_END_TRY();
 }
 
 static bool
 ps_exists(SMgrRelation reln, ForkNumber forknum)
 {
 	PageStoreRelKey key = pagestore_key(&reln->smgr_rlocator.locator, forknum);
+	PagestoreRelsizeReadToken token;
+	bool		exists;
 
-	return ACTIVE()->fork_exists(&key, reln);
+	if (!pagestore_relsize_cache_can_read())
+		return ACTIVE()->fork_exists(&key, reln);
+
+	if (pagestore_relsize_lookup_exists(&key, &exists, &token))
+		return exists;
+
+	exists = ACTIVE()->fork_exists(&key, reln);
+	if (token.may_populate && pagestore_relsize_cache_can_read())
+		pagestore_relsize_store_exists(&key, exists, &token);
+
+	return exists;
 }
 
 static void
 ps_unlink(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 {
 	PageStoreRelKey key = pagestore_key(&rlocator.locator, forknum);
+	PagestoreRelsizeMutGuard guard;
 
-	ACTIVE()->unlink(&key, isRedo);
+	if (!pagestore_relsize_cache_enabled_for_backend())
+	{
+		ACTIVE()->unlink(&key, isRedo);
+		return;
+	}
+
+	/*
+	 * Non-redo ls_unlink() only emits WARNING on daemon failure (leaving the
+	 * fork in the store), so always leave the slot invalidated rather than
+	 * caching NOT_EXISTS.
+	 */
+	pagestore_relsize_mutation_begin(&key, &guard);
+	PG_TRY();
+	{
+		ACTIVE()->unlink(&key, isRedo);
+	}
+	PG_FINALLY();
+	{
+		pagestore_relsize_mutation_end(&guard, false, PS_RELSIZE_EMPTY, 0);
+	}
+	PG_END_TRY();
 }
 
 static void
@@ -651,8 +723,34 @@ ps_extend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 		  const void *buffer, bool skipFsync)
 {
 	PageStoreRelKey key = pagestore_key(&reln->smgr_rlocator.locator, forknum);
+	PagestoreRelsizeMutGuard guard;
+	volatile bool ok = false;
 
-	ACTIVE()->extend(&key, reln, blocknum, buffer, skipFsync);
+	if (!pagestore_relsize_cache_enabled_for_backend())
+	{
+		ACTIVE()->extend(&key, reln, blocknum, buffer, skipFsync);
+		return;
+	}
+
+	pagestore_relsize_mutation_begin(&key, &guard);
+	PG_TRY();
+	{
+		ACTIVE()->extend(&key, reln, blocknum, buffer, skipFsync);
+		ok = true;
+	}
+	PG_FINALLY();
+	{
+		uint64		new_end = (uint64) blocknum + 1;
+		bool		populate = ok && pagestore_relsize_cache_can_read() &&
+			guard.had_prev_known &&
+			guard.prev_nblocks <= blocknum &&
+			new_end < (uint64) InvalidBlockNumber;
+
+		pagestore_relsize_mutation_end(&guard, populate,
+									   PS_RELSIZE_EXISTS_KNOWN_SIZE,
+									   (BlockNumber) new_end);
+	}
+	PG_END_TRY();
 }
 
 static void
@@ -660,8 +758,36 @@ ps_zeroextend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 			  int nblocks, bool skipFsync)
 {
 	PageStoreRelKey key = pagestore_key(&reln->smgr_rlocator.locator, forknum);
+	PagestoreRelsizeMutGuard guard;
+	volatile bool ok = false;
 
-	ACTIVE()->zeroextend(&key, reln, blocknum, nblocks, skipFsync);
+	if (!pagestore_relsize_cache_enabled_for_backend())
+	{
+		ACTIVE()->zeroextend(&key, reln, blocknum, nblocks, skipFsync);
+		return;
+	}
+
+	pagestore_relsize_mutation_begin(&key, &guard);
+	PG_TRY();
+	{
+		ACTIVE()->zeroextend(&key, reln, blocknum, nblocks, skipFsync);
+		ok = true;
+	}
+	PG_FINALLY();
+	{
+		uint64		new_end = (nblocks > 0) ?
+			((uint64) blocknum + (uint64) nblocks) : (uint64) blocknum;
+		bool		populate = ok && nblocks > 0 &&
+			pagestore_relsize_cache_can_read() &&
+			guard.had_prev_known &&
+			guard.prev_nblocks <= blocknum &&
+			new_end < (uint64) InvalidBlockNumber;
+
+		pagestore_relsize_mutation_end(&guard, populate,
+									   PS_RELSIZE_EXISTS_KNOWN_SIZE,
+									   (BlockNumber) new_end);
+	}
+	PG_END_TRY();
 }
 
 static bool
@@ -749,8 +875,26 @@ ps_writev(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 		  const void **buffers, BlockNumber nblocks, bool skipFsync)
 {
 	PageStoreRelKey key = pagestore_key(&reln->smgr_rlocator.locator, forknum);
+	uint64		end_block = (uint64) blocknum + (uint64) nblocks;
+	PagestoreRelsizeMutGuard guard;
 
-	ACTIVE()->writev(&key, reln, blocknum, buffers, nblocks, skipFsync);
+	if (!pagestore_relsize_cache_enabled_for_backend() ||
+		!pagestore_relsize_writev_needs_guard(&key, end_block))
+	{
+		ACTIVE()->writev(&key, reln, blocknum, buffers, nblocks, skipFsync);
+		return;
+	}
+
+	pagestore_relsize_mutation_begin(&key, &guard);
+	PG_TRY();
+	{
+		ACTIVE()->writev(&key, reln, blocknum, buffers, nblocks, skipFsync);
+	}
+	PG_FINALLY();
+	{
+		pagestore_relsize_mutation_end(&guard, false, PS_RELSIZE_EMPTY, 0);
+	}
+	PG_END_TRY();
 }
 
 static void
@@ -766,8 +910,20 @@ static BlockNumber
 ps_nblocks(SMgrRelation reln, ForkNumber forknum)
 {
 	PageStoreRelKey key = pagestore_key(&reln->smgr_rlocator.locator, forknum);
+	PagestoreRelsizeReadToken token;
+	BlockNumber nblocks;
 
-	return ACTIVE()->nblocks(&key, reln);
+	if (!pagestore_relsize_cache_can_read())
+		return ACTIVE()->nblocks(&key, reln);
+
+	if (pagestore_relsize_lookup_nblocks(&key, &nblocks, &token))
+		return nblocks;
+
+	nblocks = ACTIVE()->nblocks(&key, reln);
+	if (token.may_populate && pagestore_relsize_cache_can_read())
+		pagestore_relsize_store_nblocks(&key, nblocks, &token);
+
+	return nblocks;
 }
 
 static void
@@ -775,8 +931,31 @@ ps_truncate(SMgrRelation reln, ForkNumber forknum, BlockNumber old_blocks,
 			BlockNumber nblocks)
 {
 	PageStoreRelKey key = pagestore_key(&reln->smgr_rlocator.locator, forknum);
+	PagestoreRelsizeMutGuard guard;
+	volatile bool ok = false;
 
-	ACTIVE()->truncate(&key, reln, old_blocks, nblocks);
+	if (!pagestore_relsize_cache_enabled_for_backend())
+	{
+		ACTIVE()->truncate(&key, reln, old_blocks, nblocks);
+		return;
+	}
+
+	pagestore_relsize_mutation_begin(&key, &guard);
+	PG_TRY();
+	{
+		ACTIVE()->truncate(&key, reln, old_blocks, nblocks);
+		ok = true;
+	}
+	PG_FINALLY();
+	{
+		bool		populate = ok && pagestore_relsize_cache_can_read() &&
+			nblocks < InvalidBlockNumber;
+
+		pagestore_relsize_mutation_end(&guard, populate,
+									   PS_RELSIZE_EXISTS_KNOWN_SIZE,
+									   nblocks);
+	}
+	PG_END_TRY();
 }
 
 static void
@@ -13584,6 +13763,7 @@ pagestore_validate_datadir_branch_manifest(void)
 		memset(pagestore_reader_snapshot_job, 0, sizeof(*pagestore_reader_snapshot_job));
 		SpinLockInit(&pagestore_reader_snapshot_job->mutex);
 	}
+	pagestore_relsize_cache_shmem_startup();
 	LWLockRelease(AddinShmemInitLock);
 	if (DataDir == NULL)
 		return;
@@ -16991,6 +17171,7 @@ _PG_init(void)
 	shmem_request_hook = pagestore_shmem_request;
 	pagestore_slru_mirror_init(pagestore_backend_name != NULL &&
 							   strcmp(pagestore_backend_name, "localsvc") == 0);
+	pagestore_relsize_cache_init_guc();
 
 	MarkGUCPrefixReserved("pagestore");
 

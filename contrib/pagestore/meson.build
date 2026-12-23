@@ -17,6 +17,7 @@ pagestore_sources = files(
   'pagestore_fault.c',
   'pagestore.c',
   'pagestore_control.c',
+  'pagestore_relsize_cache.c',
   'pagestore_slru.c',
   'walredo_client.c',
 )
@@ -69,6 +70,15 @@ if host_system != 'windows'
   )
   test('cpgd_wire', cpgd_wire_test,
     suite: ['pagestore'], timeout: 30)
+
+  pagestore_relsize_cache_test = executable('pagestore_relsize_cache_test',
+    files('pagestore_relsize_cache_test.c', 'pagestore_relsize_cache.c'),
+    c_args: ['-DPAGESTORE_RELSIZE_CACHE_STANDALONE=1'],
+    dependencies: [thread_dep],
+    install: false,
+  )
+  test('pagestore_relsize_cache', pagestore_relsize_cache_test,
+    suite: ['pagestore'], timeout: 30)
 endif
 
 # Backend-only fault tests use private copies of the real mirror drains.
@@ -76,7 +86,8 @@ pagestore_mirror_error_test = shared_module('pagestore_mirror_error_test',
   files('pagestore_control_error_test.c', 'pagestore_slru_error_test.c',
         'backend_localsvc.c', 'backend_passthrough.c',
         'cpgd_client.c', 'cpgd_wire.c',
-        'pagestore_fault.c', 'pagestore_redo_base_test.c', 'walredo_client.c'),
+        'pagestore_fault.c', 'pagestore_redo_base_test.c',
+        'pagestore_relsize_cache.c', 'walredo_client.c'),
   c_args: ['-D_PG_init=pagestore_error_test_init'],
   kwargs: pg_test_mod_args,
 )
