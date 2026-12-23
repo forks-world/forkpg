@@ -202,6 +202,7 @@ dial_endpoint(const CpgdEndpoint *ep, int timeout_ms,
 			errno = saved;
 			return -1;
 		}
+		cpgd_tune_socket(fd, 0);
 		return fd;
 	}
 	else
@@ -227,8 +228,6 @@ dial_endpoint(const CpgdEndpoint *ep, int timeout_ms,
 		}
 		for (ai = res; ai != NULL; ai = ai->ai_next)
 		{
-			int			one = 1;
-
 #ifdef SOCK_CLOEXEC
 			fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
 #else
@@ -241,7 +240,7 @@ dial_endpoint(const CpgdEndpoint *ep, int timeout_ms,
 				last_err = errno;
 				continue;
 			}
-			(void) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+			cpgd_tune_socket(fd, 1);
 			if (connect_with_timeout(fd, ai->ai_addr, ai->ai_addrlen,
 									 timeout_ms, intr_fn, intr_arg) == 0)
 				break;
@@ -269,7 +268,8 @@ recv_fixed_response(CpgdClient *cl, uint32_t expected_type, uint64_t expected_re
 {
 	CpgdFrameHeader hdr;
 
-	if (cpgd_recv_frame_header(cl->fd, &hdr, timeout_ms, intr_fn, intr_arg) != 0)
+	if (cpgd_recv_frame_gather(cl->fd, &hdr, body, expected_len, NULL, 0,
+							   timeout_ms, intr_fn, intr_arg) != 0)
 		return -1;
 	if ((hdr.flags & CPGD_FLAG_RESPONSE) == 0 ||
 		hdr.msg_type != expected_type ||
@@ -279,16 +279,11 @@ recv_fixed_response(CpgdClient *cl, uint32_t expected_type, uint64_t expected_re
 		errno = EPROTO;
 		return -1;
 	}
-	if (expected_len > 0)
+	if (expected_len > 0 && (hdr.flags & CPGD_FLAG_CRC32C) != 0 &&
+		cpgd_crc32c(0, body, expected_len) != hdr.body_crc)
 	{
-		if (cpgd_recv_exact(cl->fd, body, expected_len, timeout_ms, intr_fn, intr_arg) != 0)
-			return -1;
-		if ((hdr.flags & CPGD_FLAG_CRC32C) != 0 &&
-			cpgd_crc32c(0, body, expected_len) != hdr.body_crc)
-		{
-			errno = EPROTO;
-			return -1;
-		}
+		errno = EPROTO;
+		return -1;
 	}
 	return 0;
 }
@@ -404,30 +399,18 @@ cpgd_client_rpc(CpgdClient *cl, PsChannel *ch,
 						timeout_ms, intr_fn, intr_arg) != 0)
 		return -1;
 
-	if (cpgd_recv_frame_header(cl->fd, &hdr, timeout_ms, intr_fn, intr_arg) != 0)
+	if (cpgd_recv_frame_gather(cl->fd, &hdr, &resp_meta, (uint32_t) sizeof(resp_meta),
+							   ch->data, PS_IO_UNIT,
+							   timeout_ms, intr_fn, intr_arg) != 0)
 		return -1;
 	if ((hdr.flags & CPGD_FLAG_RESPONSE) == 0 ||
 		hdr.msg_type != CPGD_MSG_RPC ||
 		hdr.req_id != req_id ||
-		hdr.body_len < sizeof(resp_meta))
-	{
-		errno = EPROTO;
-		return -1;
-	}
-	if (cpgd_recv_exact(cl->fd, &resp_meta, sizeof(resp_meta),
-						timeout_ms, intr_fn, intr_arg) != 0)
-		return -1;
-	if (resp_meta.payload_len > PS_IO_UNIT ||
+		resp_meta.payload_len > PS_IO_UNIT ||
 		hdr.body_len != sizeof(resp_meta) + resp_meta.payload_len)
 	{
 		errno = EPROTO;
 		return -1;
-	}
-	if (resp_meta.payload_len > 0)
-	{
-		if (cpgd_recv_exact(cl->fd, ch->data, resp_meta.payload_len,
-							timeout_ms, intr_fn, intr_arg) != 0)
-			return -1;
 	}
 	if ((hdr.flags & CPGD_FLAG_CRC32C) != 0)
 	{

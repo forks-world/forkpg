@@ -222,6 +222,9 @@ int			cpgd_remove_endpoint_files(const char *spec);
 void		cpgd_encode_frame_header(const CpgdFrameHeader *hdr, unsigned char out[CPGD_FRAME_HEADER_SIZE]);
 int			cpgd_decode_frame_header(const unsigned char in[CPGD_FRAME_HEADER_SIZE], CpgdFrameHeader *out);
 
+/* Socket performance tuning (1 MiB send/recv buffers + TCP_NODELAY) */
+void		cpgd_tune_socket(int fd, int is_tcp);
+
 /* Framed socket I/O (handles EINTR, partial reads/writes, timeout, interrupt cb) */
 int			cpgd_send_frame(int fd, uint16_t flags, uint32_t msg_type, uint64_t req_id,
 							const void *body, uint32_t body_len,
@@ -232,6 +235,28 @@ int			cpgd_recv_frame_header(int fd, CpgdFrameHeader *hdr,
 								   int timeout_ms, CpgdInterruptFn intr_fn, void *intr_arg);
 int			cpgd_recv_exact(int fd, void *buf, size_t len,
 							int timeout_ms, CpgdInterruptFn intr_fn, void *intr_arg);
+
+/* Lockstep single-syscall recvmsg() gather for client responses (header + meta + extra) */
+int			cpgd_recv_frame_gather(int fd, CpgdFrameHeader *hdr,
+								   void *meta, uint32_t meta_len,
+								   void *extra, uint32_t extra_max,
+								   int timeout_ms, CpgdInterruptFn intr_fn, void *intr_arg);
+
+/* Per-connection buffered reader for server threads (reduces 3 recv() to 1) */
+typedef struct CpgdRxBuf
+{
+	unsigned char *buf;
+	size_t		cap;
+	size_t		off;
+	size_t		len;
+} CpgdRxBuf;
+
+int			cpgd_rxbuf_init(CpgdRxBuf *rb, size_t cap);
+void		cpgd_rxbuf_free(CpgdRxBuf *rb);
+int			cpgd_rxbuf_recv_exact(int fd, CpgdRxBuf *rb, void *dst, size_t len,
+								  int timeout_ms, CpgdInterruptFn intr_fn, void *intr_arg);
+int			cpgd_rxbuf_recv_frame_header(int fd, CpgdRxBuf *rb, CpgdFrameHeader *hdr,
+										 int timeout_ms, CpgdInterruptFn intr_fn, void *intr_arg);
 
 /* PsChannel <-> CpgdRpcMeta helpers & exact payload sizing */
 uint32_t	cpgd_rpc_req_payload_len(const PsChannel *ch, uint32_t page_size);

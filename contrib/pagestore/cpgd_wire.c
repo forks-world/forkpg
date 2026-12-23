@@ -16,6 +16,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,8 +48,8 @@ cpgd_crc32c_init_table(void)
 	__atomic_store_n(&cpgd_crc32c_ready, 1, __ATOMIC_RELEASE);
 }
 
-uint32_t
-cpgd_crc32c(uint32_t init, const void *data, size_t len)
+static uint32_t
+cpgd_crc32c_sw(uint32_t init, const void *data, size_t len)
 {
 	const unsigned char *p = (const unsigned char *) data;
 	uint32_t	crc = ~init;
@@ -57,6 +59,87 @@ cpgd_crc32c(uint32_t init, const void *data, size_t len)
 	for (size_t i = 0; i < len; i++)
 		crc = (crc >> 8) ^ cpgd_crc32c_table[(crc ^ p[i]) & 0xFFu];
 	return ~crc;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static int cpgd_crc32c_hw_state = 0;	/* 0=unknown, 1=sw, 2=sse4.2 */
+
+__attribute__((target("sse4.2")))
+static uint32_t
+cpgd_crc32c_sse42(uint32_t init, const void *data, size_t len)
+{
+	const unsigned char *p = (const unsigned char *) data;
+	uint64_t	crc = (uint32_t) (~init);
+
+	while (len >= 8)
+	{
+		uint64_t	v;
+
+		memcpy(&v, p, 8);
+		crc = __builtin_ia32_crc32di(crc, v);
+		p += 8;
+		len -= 8;
+	}
+	while (len > 0)
+	{
+		crc = __builtin_ia32_crc32qi((uint32_t) crc, *p++);
+		len--;
+	}
+	return ~((uint32_t) crc);
+}
+#endif
+
+uint32_t
+cpgd_crc32c(uint32_t init, const void *data, size_t len)
+{
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+	int			st = __atomic_load_n(&cpgd_crc32c_hw_state, __ATOMIC_RELAXED);
+
+	if (st == 0)
+	{
+		st = __builtin_cpu_supports("sse4.2") ? 2 : 1;
+		__atomic_store_n(&cpgd_crc32c_hw_state, st, __ATOMIC_RELAXED);
+	}
+	if (st == 2)
+		return cpgd_crc32c_sse42(init, data, len);
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+	const unsigned char *p = (const unsigned char *) data;
+	uint32_t	crc = ~init;
+
+	while (len >= 8)
+	{
+		uint64_t	v;
+
+		memcpy(&v, p, 8);
+		crc = __builtin_arm_crc32cd(crc, v);
+		p += 8;
+		len -= 8;
+	}
+	while (len > 0)
+	{
+		crc = __builtin_arm_crc32cb(crc, *p++);
+		len--;
+	}
+	return ~crc;
+#endif
+	return cpgd_crc32c_sw(init, data, len);
+}
+
+void
+cpgd_tune_socket(int fd, int is_tcp)
+{
+	int			bufsz = 1024 * 1024;	/* 1 MiB fits full 256 KiB RPC frames in 1 sendmsg */
+
+	if (fd < 0)
+		return;
+	(void) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
+	(void) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof(bufsz));
+	if (is_tcp)
+	{
+		int			one = 1;
+
+		(void) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	}
 }
 
 static inline void
@@ -268,7 +351,7 @@ cpgd_send_frame(int fd, uint16_t flags, uint32_t msg_type, uint64_t req_id,
 	CpgdFrameHeader hdr;
 	unsigned char raw_hdr[CPGD_FRAME_HEADER_SIZE];
 	uint64_t	total_len = (uint64_t) body_len + (uint64_t) extra_len;
-	uint64_t	deadline_ms = timeout_ms > 0 ? wire_now_ms() + (uint64_t) timeout_ms : 0;
+	uint64_t	deadline_ms = 0;
 
 	if ((body_len > 0 && body == NULL) || (extra_len > 0 && extra == NULL))
 	{
@@ -345,6 +428,8 @@ cpgd_send_frame(int fd, uint16_t flags, uint32_t msg_type, uint64_t req_id,
 		}
 		if (n == (ssize_t) total_bytes)
 			return 0;
+		if (timeout_ms > 0)
+			deadline_ms = wire_now_ms() + (uint64_t) timeout_ms;
 		if (n > 0)
 		{
 			/* Complete any remaining bytes cleanly across the 3 buffers. */
@@ -407,13 +492,13 @@ cpgd_send_frame(int fd, uint16_t flags, uint32_t msg_type, uint64_t req_id,
 	return 0;
 }
 
-int
-cpgd_recv_exact(int fd, void *buf, size_t len,
-				int timeout_ms, CpgdInterruptFn intr_fn, void *intr_arg)
+static int
+recv_exact_deadline(int fd, void *buf, size_t len,
+					int timeout_ms, uint64_t *deadline_ms_ptr,
+					CpgdInterruptFn intr_fn, void *intr_arg)
 {
 	unsigned char *p = (unsigned char *) buf;
 	size_t		off = 0;
-	uint64_t	deadline_ms = timeout_ms > 0 ? wire_now_ms() + (uint64_t) timeout_ms : 0;
 
 	while (off < len)
 	{
@@ -427,11 +512,11 @@ cpgd_recv_exact(int fd, void *buf, size_t len,
 #ifdef MSG_DONTWAIT
 		n = recv(fd, p + off, len - off, MSG_DONTWAIT);
 #else
-		/* Poll first whenever we have a timeout or interrupt callback so we
-		 * never block unboundedly inside recv() on a blocking socket. */
 		if (timeout_ms > 0 || intr_fn != NULL)
 		{
-			if (wait_fd_event(fd, POLLIN, timeout_ms, deadline_ms,
+			if (timeout_ms > 0 && *deadline_ms_ptr == 0)
+				*deadline_ms_ptr = wire_now_ms() + (uint64_t) timeout_ms;
+			if (wait_fd_event(fd, POLLIN, timeout_ms, *deadline_ms_ptr,
 							  intr_fn, intr_arg) != 0)
 				return -1;
 		}
@@ -451,7 +536,9 @@ cpgd_recv_exact(int fd, void *buf, size_t len,
 			continue;
 		if (errno == EAGAIN || errno == EWOULDBLOCK)
 		{
-			if (wait_fd_event(fd, POLLIN, timeout_ms, deadline_ms,
+			if (timeout_ms > 0 && *deadline_ms_ptr == 0)
+				*deadline_ms_ptr = wire_now_ms() + (uint64_t) timeout_ms;
+			if (wait_fd_event(fd, POLLIN, timeout_ms, *deadline_ms_ptr,
 							  intr_fn, intr_arg) != 0)
 				return -1;
 			continue;
@@ -462,12 +549,269 @@ cpgd_recv_exact(int fd, void *buf, size_t len,
 }
 
 int
+cpgd_recv_exact(int fd, void *buf, size_t len,
+				int timeout_ms, CpgdInterruptFn intr_fn, void *intr_arg)
+{
+	uint64_t	deadline_ms = 0;
+
+	return recv_exact_deadline(fd, buf, len, timeout_ms, &deadline_ms,
+							   intr_fn, intr_arg);
+}
+
+int
 cpgd_recv_frame_header(int fd, CpgdFrameHeader *hdr,
 					   int timeout_ms, CpgdInterruptFn intr_fn, void *intr_arg)
 {
 	unsigned char raw[CPGD_FRAME_HEADER_SIZE];
 
 	if (cpgd_recv_exact(fd, raw, sizeof(raw), timeout_ms, intr_fn, intr_arg) != 0)
+		return -1;
+	if (cpgd_decode_frame_header(raw, hdr) != 0)
+	{
+		errno = EPROTO;
+		return -1;
+	}
+	return 0;
+}
+
+int
+cpgd_recv_frame_gather(int fd, CpgdFrameHeader *hdr,
+					   void *meta, uint32_t meta_len,
+					   void *extra, uint32_t extra_max,
+					   int timeout_ms, CpgdInterruptFn intr_fn, void *intr_arg)
+{
+	unsigned char raw_hdr[CPGD_FRAME_HEADER_SIZE];
+	struct iovec iov[3];
+	struct msghdr msg;
+	int			iovcnt = 0;
+	uint64_t	deadline_ms = 0;
+	ssize_t		n;
+	size_t		got;
+
+	if ((meta_len > 0 && meta == NULL) || (extra_max > 0 && extra == NULL))
+	{
+		errno = EINVAL;
+		return -1;
+	}
+
+	iov[iovcnt].iov_base = raw_hdr;
+	iov[iovcnt].iov_len = CPGD_FRAME_HEADER_SIZE;
+	iovcnt++;
+	if (meta_len > 0)
+	{
+		iov[iovcnt].iov_base = meta;
+		iov[iovcnt].iov_len = meta_len;
+		iovcnt++;
+	}
+	if (extra_max > 0)
+	{
+		iov[iovcnt].iov_base = extra;
+		iov[iovcnt].iov_len = extra_max;
+		iovcnt++;
+	}
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = iov;
+	msg.msg_iovlen = (size_t) iovcnt;
+
+	for (;;)
+	{
+		if (intr_fn && intr_fn(intr_arg))
+		{
+			errno = EINTR;
+			return -1;
+		}
+#ifdef MSG_DONTWAIT
+		n = recvmsg(fd, &msg, MSG_DONTWAIT);
+#else
+		if (timeout_ms > 0 || intr_fn != NULL)
+		{
+			if (timeout_ms > 0 && deadline_ms == 0)
+				deadline_ms = wire_now_ms() + (uint64_t) timeout_ms;
+			if (wait_fd_event(fd, POLLIN, timeout_ms, deadline_ms,
+							  intr_fn, intr_arg) != 0)
+				return -1;
+		}
+		n = recvmsg(fd, &msg, 0);
+#endif
+		if (n > 0)
+			break;
+		if (n == 0)
+		{
+			errno = ECONNRESET;
+			return -1;
+		}
+		if (errno == EINTR)
+			continue;
+		if (errno == EAGAIN || errno == EWOULDBLOCK)
+		{
+			if (timeout_ms > 0 && deadline_ms == 0)
+				deadline_ms = wire_now_ms() + (uint64_t) timeout_ms;
+			if (wait_fd_event(fd, POLLIN, timeout_ms, deadline_ms,
+							  intr_fn, intr_arg) != 0)
+				return -1;
+			continue;
+		}
+		return -1;
+	}
+
+	got = (size_t) n;
+	if (got < CPGD_FRAME_HEADER_SIZE)
+	{
+		if (recv_exact_deadline(fd, raw_hdr + got, CPGD_FRAME_HEADER_SIZE - got,
+								timeout_ms, &deadline_ms, intr_fn, intr_arg) != 0)
+			return -1;
+		got = CPGD_FRAME_HEADER_SIZE;
+	}
+	if (cpgd_decode_frame_header(raw_hdr, hdr) != 0)
+	{
+		errno = EPROTO;
+		return -1;
+	}
+	if (hdr->body_len < meta_len ||
+		(uint64_t) hdr->body_len > (uint64_t) meta_len + (uint64_t) extra_max)
+	{
+		errno = EPROTO;
+		return -1;
+	}
+
+	got -= CPGD_FRAME_HEADER_SIZE;
+	if (got < meta_len)
+	{
+		if (recv_exact_deadline(fd, (unsigned char *) meta + got, meta_len - got,
+								timeout_ms, &deadline_ms, intr_fn, intr_arg) != 0)
+			return -1;
+		got = meta_len;
+	}
+
+	{
+		uint32_t	need_extra = hdr->body_len - meta_len;
+		size_t		have_extra = got - meta_len;
+
+		if (have_extra > need_extra)
+		{
+			errno = EPROTO;
+			return -1;
+		}
+		if (have_extra < need_extra)
+		{
+			if (recv_exact_deadline(fd, (unsigned char *) extra + have_extra,
+									need_extra - have_extra,
+									timeout_ms, &deadline_ms, intr_fn, intr_arg) != 0)
+				return -1;
+		}
+	}
+	return 0;
+}
+
+int
+cpgd_rxbuf_init(CpgdRxBuf *rb, size_t cap)
+{
+	if (!rb || cap == 0)
+		return -1;
+	rb->buf = (unsigned char *) malloc(cap);
+	if (!rb->buf)
+		return -1;
+	rb->cap = cap;
+	rb->off = 0;
+	rb->len = 0;
+	return 0;
+}
+
+void
+cpgd_rxbuf_free(CpgdRxBuf *rb)
+{
+	if (!rb)
+		return;
+	free(rb->buf);
+	rb->buf = NULL;
+	rb->cap = 0;
+	rb->off = 0;
+	rb->len = 0;
+}
+
+int
+cpgd_rxbuf_recv_exact(int fd, CpgdRxBuf *rb, void *dst, size_t len,
+					  int timeout_ms, CpgdInterruptFn intr_fn, void *intr_arg)
+{
+	unsigned char *out = (unsigned char *) dst;
+	size_t		copied = 0;
+	uint64_t	deadline_ms = 0;
+
+	while (copied < len)
+	{
+		size_t		avail = rb->len - rb->off;
+
+		if (avail > 0)
+		{
+			size_t		take = len - copied;
+
+			if (take > avail)
+				take = avail;
+			memcpy(out + copied, rb->buf + rb->off, take);
+			rb->off += take;
+			copied += take;
+			if (rb->off == rb->len)
+				rb->off = rb->len = 0;
+			continue;
+		}
+
+		rb->off = rb->len = 0;
+		for (;;)
+		{
+			ssize_t		n;
+
+			if (intr_fn && intr_fn(intr_arg))
+			{
+				errno = EINTR;
+				return -1;
+			}
+#ifdef MSG_DONTWAIT
+			n = recv(fd, rb->buf, rb->cap, MSG_DONTWAIT);
+#else
+			if (timeout_ms > 0 || intr_fn != NULL)
+			{
+				if (timeout_ms > 0 && deadline_ms == 0)
+					deadline_ms = wire_now_ms() + (uint64_t) timeout_ms;
+				if (wait_fd_event(fd, POLLIN, timeout_ms, deadline_ms,
+								  intr_fn, intr_arg) != 0)
+					return -1;
+			}
+			n = recv(fd, rb->buf, rb->cap, 0);
+#endif
+			if (n > 0)
+			{
+				rb->len = (size_t) n;
+				break;
+			}
+			if (n == 0)
+			{
+				errno = ECONNRESET;
+				return -1;
+			}
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+			{
+				if (timeout_ms > 0 && deadline_ms == 0)
+					deadline_ms = wire_now_ms() + (uint64_t) timeout_ms;
+				if (wait_fd_event(fd, POLLIN, timeout_ms, deadline_ms,
+								  intr_fn, intr_arg) != 0)
+					return -1;
+				continue;
+			}
+			return -1;
+		}
+	}
+	return 0;
+}
+
+int
+cpgd_rxbuf_recv_frame_header(int fd, CpgdRxBuf *rb, CpgdFrameHeader *hdr,
+							 int timeout_ms, CpgdInterruptFn intr_fn, void *intr_arg)
+{
+	unsigned char raw[CPGD_FRAME_HEADER_SIZE];
+
+	if (cpgd_rxbuf_recv_exact(fd, rb, raw, sizeof(raw), timeout_ms, intr_fn, intr_arg) != 0)
 		return -1;
 	if (cpgd_decode_frame_header(raw, hdr) != 0)
 	{
