@@ -430,9 +430,108 @@ test_client_connect_stays_nonblocking(void)
 	(void) rmdir(tmpdir);
 }
 
+static uint32_t
+ref_crc32c_bit(uint32_t init, const unsigned char *p, size_t len)
+{
+	uint32_t	crc = ~init;
+
+	for (size_t i = 0; i < len; i++)
+	{
+		crc ^= p[i];
+		for (int bit = 0; bit < 8; bit++)
+			crc = (crc & 1u) ? ((crc >> 1) ^ UINT32_C(0x82F63B78)) : (crc >> 1);
+	}
+	return ~crc;
+}
+
+static void
+test_crc32c_vectors_and_unaligned(void)
+{
+	const unsigned char check[] = "123456789";
+	unsigned char buf[1040];
+
+	/* Standard Castagnoli CRC32C check value for "123456789" is 0xE3069283. */
+	assert(cpgd_crc32c(0, check, 9) == UINT32_C(0xE3069283));
+	assert(cpgd_crc32c(0, check, 0) == 0u);
+
+	for (size_t i = 0; i < sizeof(buf); i++)
+		buf[i] = (unsigned char) ((i * 37u + 13u) & 0xFFu);
+
+	/* Verify every alignment offset 0..7 and lengths 0..513 plus chaining. */
+	for (size_t off = 0; off < 8; off++)
+	{
+		for (size_t len = 0; len <= 513; len += (len < 32 ? 1 : 17))
+		{
+			uint32_t	hw = cpgd_crc32c(0, buf + off, len);
+			uint32_t	ref = ref_crc32c_bit(0, buf + off, len);
+
+			assert(hw == ref);
+			if (len > 3)
+			{
+				size_t		split = len / 3;
+				uint32_t	chained = cpgd_crc32c(0, buf + off, split);
+
+				chained = cpgd_crc32c(chained, buf + off + split, len - split);
+				assert(chained == ref);
+			}
+		}
+	}
+}
+
+static void
+test_gather_and_rxbuf_roundtrip(void)
+{
+	int			fds[2];
+	unsigned char meta_in[112], meta_out[112];
+	unsigned char pay_in[16384], pay_out[16384];
+	CpgdFrameHeader hdr;
+	CpgdRxBuf	rb;
+
+	for (size_t i = 0; i < sizeof(meta_in); i++)
+		meta_in[i] = (unsigned char) (i ^ 0x5Au);
+	for (size_t i = 0; i < sizeof(pay_in); i++)
+		pay_in[i] = (unsigned char) ((i * 19u + 7u) & 0xFFu);
+
+	/* 1. Single-syscall gather receive on tuned socketpair */
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+	cpgd_tune_socket(fds[0], 0);
+	cpgd_tune_socket(fds[1], 0);
+	assert(cpgd_send_frame(fds[0], CPGD_FLAG_RESPONSE | CPGD_FLAG_CRC32C,
+						   CPGD_MSG_RPC, 777, meta_in, sizeof(meta_in),
+						   pay_in, sizeof(pay_in), 5000, NULL, NULL) == 0);
+	memset(meta_out, 0, sizeof(meta_out));
+	memset(pay_out, 0, sizeof(pay_out));
+	assert(cpgd_recv_frame_gather(fds[1], &hdr, meta_out, sizeof(meta_out),
+								  pay_out, sizeof(pay_out), 5000, NULL, NULL) == 0);
+	assert(hdr.req_id == 777);
+	assert(hdr.body_len == sizeof(meta_in) + sizeof(pay_in));
+	assert(memcmp(meta_in, meta_out, sizeof(meta_in)) == 0);
+	assert(memcmp(pay_in, pay_out, sizeof(pay_in)) == 0);
+
+	/* 2. Pipelined 2-frame receive via CpgdRxBuf */
+	assert(cpgd_rxbuf_init(&rb, 65536) == 0);
+	assert(cpgd_send_frame(fds[0], CPGD_FLAG_CRC32C, CPGD_MSG_RPC, 1001,
+						   meta_in, sizeof(meta_in), pay_in, 4096, 5000, NULL, NULL) == 0);
+	assert(cpgd_send_frame(fds[0], CPGD_FLAG_CRC32C, CPGD_MSG_PING, 1002,
+						   NULL, 0, NULL, 0, 5000, NULL, NULL) == 0);
+	assert(cpgd_rxbuf_recv_frame_header(fds[1], &rb, &hdr, 5000, NULL, NULL) == 0);
+	assert(hdr.req_id == 1001 && hdr.body_len == sizeof(meta_in) + 4096);
+	assert(cpgd_rxbuf_recv_exact(fds[1], &rb, meta_out, sizeof(meta_out), 5000, NULL, NULL) == 0);
+	assert(cpgd_rxbuf_recv_exact(fds[1], &rb, pay_out, 4096, 5000, NULL, NULL) == 0);
+	assert(memcmp(meta_in, meta_out, sizeof(meta_in)) == 0);
+	assert(memcmp(pay_in, pay_out, 4096) == 0);
+	assert(cpgd_rxbuf_recv_frame_header(fds[1], &rb, &hdr, 5000, NULL, NULL) == 0);
+	assert(hdr.req_id == 1002 && hdr.msg_type == CPGD_MSG_PING && hdr.body_len == 0);
+	cpgd_rxbuf_free(&rb);
+	close(fds[0]);
+	close(fds[1]);
+}
+
 int
 main(void)
 {
+	test_crc32c_vectors_and_unaligned();
+	test_gather_and_rxbuf_roundtrip();
 	test_send_timeout_on_blocking_socket();
 	test_send_interrupt_on_full_buffer();
 	test_partial_write_and_drain_roundtrip();
