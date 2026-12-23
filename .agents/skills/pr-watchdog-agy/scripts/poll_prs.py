@@ -122,6 +122,13 @@ query($id: ID!, $after: String!) {
 GH_TIMEOUT_SECONDS = 30
 DISPATCH_TIMEOUT_SECONDS = 15
 CODEX_REVIEW_SUMMARY_MARKER = "<!-- codex-pull-request-review-summary -->"
+CODEX_REVIEW_STATE_MARKER_RE = re.compile(r"<!--\s*codex-review-state:v1\b")
+CODEX_REVIEW_STATE_RE = re.compile(
+    r"<!--\s*codex-review-state:v1\b\s*(.*?)\s*-->", re.DOTALL
+)
+CODEX_REVIEW_SHA_TOKEN_RE = re.compile(r"`([0-9a-fA-F]{7,40})`")
+HEX_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
+TABLE_SEPARATOR_CELL_RE = re.compile(r":?-{1,}:?")
 CODEX_REVIEW_AUTHORS = frozenset({"chatgpt-codex-connector", "chatgpt-codex-connector[bot]"})
 
 
@@ -289,12 +296,104 @@ def fingerprint(value: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
 
 
+def _sha_matches(candidate: Any, head_sha: str) -> bool:
+    """Return True when candidate is a hex SHA equal to or a 7+ char prefix of head_sha."""
+    if not isinstance(candidate, str):
+        return False
+    cand_norm = candidate.lower()
+    head_norm = head_sha.lower()
+    if not HEX_SHA_RE.fullmatch(cand_norm) or not HEX_SHA_RE.fullmatch(head_norm):
+        return False
+    return head_norm.startswith(cand_norm)
+
+
+def _structured_codex_review_completed(body: str, head_sha: str) -> bool | None:
+    """Evaluate the authoritative codex-review-state:v1 marker when present."""
+    markers = CODEX_REVIEW_STATE_MARKER_RE.findall(body)
+    if not markers:
+        return None
+    if len(markers) != 1:
+        return False
+    matches = CODEX_REVIEW_STATE_RE.findall(body)
+    if len(matches) != 1:
+        return False
+    try:
+        payload = json.loads(matches[0])
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    code_review = payload.get("code_review")
+    if not isinstance(code_review, dict):
+        return False
+    if not (
+        code_review.get("status") == "completed"
+        and _sha_matches(code_review.get("commit_sha"), head_sha)
+    ):
+        return False
+    security_review = payload.get("security_review")
+    if isinstance(security_review, dict):
+        sec_status = security_review.get("status")
+        sec_sha = security_review.get("commit_sha")
+        if (
+            sec_status is not None
+            and sec_status != "completed"
+            and (sec_sha is None or _sha_matches(sec_sha, head_sha))
+        ):
+            return False
+    return True
+
+
+def _markdown_table_codex_review_completed(body: str, head_sha: str) -> bool:
+    """Return True when table rows bind **Completed** to head_sha with no incomplete match."""
+    matched_completed = False
+    table_columns: tuple[int, int] | None = None
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not (stripped.startswith("|") and stripped.endswith("|") and len(stripped) >= 2):
+            table_columns = None
+            continue
+        cells = [cell.strip() for cell in stripped[1:-1].split("|")]
+        if len(cells) < 2:
+            table_columns = None
+            continue
+        if all(TABLE_SEPARATOR_CELL_RE.fullmatch(cell) for cell in cells):
+            continue
+        lowered = [cell.lower() for cell in cells]
+        if "status" in lowered and "commit" in lowered:
+            table_columns = (lowered.index("status"), lowered.index("commit"))
+            continue
+        if table_columns is not None:
+            status_idx, commit_idx = table_columns
+            if status_idx >= len(cells) or commit_idx >= len(cells):
+                continue
+        elif len(cells) in (2, 3):
+            status_idx, commit_idx = 0, 1
+        else:
+            continue
+        tokens = CODEX_REVIEW_SHA_TOKEN_RE.findall(cells[commit_idx])
+        if not tokens or not all(_sha_matches(token, head_sha) for token in tokens):
+            continue
+        if "**Completed**" in cells[status_idx]:
+            matched_completed = True
+        else:
+            return False
+    return matched_completed
+
+
+def _codex_summary_completed_for_head(body: str, head_sha: str) -> bool:
+    """Return True when a Codex summary body reports completion for head_sha."""
+    structured = _structured_codex_review_completed(body, head_sha)
+    if structured is not None:
+        return structured
+    return _markdown_table_codex_review_completed(body, head_sha)
+
+
 def codex_review_completion(value: dict[str, Any]) -> dict[str, str] | None:
     """Return the trusted current-head Codex completion generation, if any."""
     head_sha = value.get("head_sha")
-    if not head_sha:
+    if not isinstance(head_sha, str) or not head_sha:
         return None
-    commit_marker = f"`{head_sha[:7]}`"
     for comment in value.get("comments", []):
         body = comment.get("body") or ""
         author = (comment.get("author") or {}).get("login")
@@ -304,8 +403,7 @@ def codex_review_completion(value: dict[str, Any]) -> dict[str, str] | None:
             and updated_at
             and author in CODEX_REVIEW_AUTHORS
             and CODEX_REVIEW_SUMMARY_MARKER in body
-            and "**Completed**" in body
-            and commit_marker in body
+            and _codex_summary_completed_for_head(body, head_sha)
         ):
             return {"comment_id": comment["id"], "updated_at": updated_at}
     return None

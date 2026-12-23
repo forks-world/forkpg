@@ -338,6 +338,22 @@ class PullRequestQueryTest(unittest.TestCase):
         )
 
 
+def codex_summary_value(body, head_sha="abcdef0123456789"):
+    return {
+        "state": "OPEN",
+        "head_sha": head_sha,
+        "comments": [
+            {
+                "id": "summary-comment",
+                "author": {"login": "chatgpt-codex-connector"},
+                "body": f"{poll_prs.CODEX_REVIEW_SUMMARY_MARKER}\n{body}",
+                "createdAt": "2026-08-30T16:25:35Z",
+                "updatedAt": "2026-08-30T17:10:33Z",
+            },
+        ],
+    }
+
+
 class SummaryTest(unittest.TestCase):
     def test_detects_completed_codex_summary_for_current_head(self) -> None:
         value = completed_review_summary()
@@ -346,6 +362,146 @@ class SummaryTest(unittest.TestCase):
         })
         value["head_sha"] = "1234567890abcdef"
         self.assertIsNone(poll_prs.codex_review_completion(value))
+
+    def test_rejects_old_completed_with_current_in_progress(self) -> None:
+        body = (
+            "| Review | Status | Commit | Review trigger |\n"
+            "| --- | --- | --- | --- |\n"
+            "| 📝 **Code Review** | ✅ **Completed** | `1111111` | Manual request |\n"
+            "| 📝 **Code Review** | ⏳ **In progress** | `abcdef0` | Manual request |"
+        )
+        self.assertIsNone(poll_prs.codex_review_completion(codex_summary_value(body)))
+
+    def test_accepts_old_in_progress_with_current_completed(self) -> None:
+        body = (
+            "| Review | Status | Commit | Review trigger |\n"
+            "| --- | --- | --- | --- |\n"
+            "| 📝 **Code Review** | ⏳ **In progress** | `1111111` | Manual request |\n"
+            "| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-08-30T17:10:33Z\">now</relative-time> | `ABCDEF0` | Manual request |"
+        )
+        self.assertEqual(poll_prs.codex_review_completion(codex_summary_value(body)), {
+            "comment_id": "summary-comment", "updated_at": "2026-08-30T17:10:33Z",
+        })
+
+    def test_rejects_non_table_prose_and_cross_line_mentions(self) -> None:
+        for body in [
+            "Previous status was **Completed** for `abcdef0`.",
+            "| ✅ **Completed** | `1111111` |\n`abcdef0`",
+            "| ✅ **Completed** |\n| `abcdef0` |",
+        ]:
+            with self.subTest(body=body):
+                self.assertIsNone(poll_prs.codex_review_completion(codex_summary_value(body)))
+
+    def test_rejects_sha_prefix_mismatch(self) -> None:
+        body = "| ✅ **Completed** | `abcdef09` | Manual request |"
+        self.assertIsNone(
+            poll_prs.codex_review_completion(codex_summary_value(body, head_sha="abcdef0123456789"))
+        )
+
+    def test_rejects_duplicate_head_rows_when_any_row_is_not_completed(self) -> None:
+        body = (
+            "| Review | Status | Commit | Review trigger |\n"
+            "| --- | --- | --- | --- |\n"
+            "| 📝 **Code Review** | ✅ **Completed** | `abcdef0` | Manual request |\n"
+            "| 🔒 **Security Review** | ⏳ **In progress** | `abcdef0` | Manual request |"
+        )
+        self.assertIsNone(poll_prs.codex_review_completion(codex_summary_value(body)))
+
+    def test_accepts_full_uppercase_sha_in_markdown_commit_cell(self) -> None:
+        head_sha = "8e8fc2856b1705efbfaa3ef09368c09cf290c03f"
+        body = (
+            "| Review | Status | Commit | Review trigger |\n"
+            "| --- | --- | --- | --- |\n"
+            f"| 📝 **Code Review** | ✅ **Completed** | `{head_sha.upper()}` | Manual request |"
+        )
+        self.assertEqual(
+            poll_prs.codex_review_completion(codex_summary_value(body, head_sha=head_sha)),
+            {"comment_id": "summary-comment", "updated_at": "2026-08-30T17:10:33Z"},
+        )
+
+    def test_rejects_column_mismatches_range_cells_and_headerless_4col_rows(self) -> None:
+        for body in [
+            (
+                "| Review | Status | Commit | Review trigger |\n"
+                "| --- | --- | --- | --- |\n"
+                "| 📝 **Code Review** | ⏳ **In progress** | `abcdef0` | Re-run after **Completed** |"
+            ),
+            (
+                "| Review | Status | Commit | Review trigger |\n"
+                "| --- | --- | --- | --- |\n"
+                "| 📝 **Code Review** | ✅ **Completed** | `1111111` | Supersedes `abcdef0` |"
+            ),
+            (
+                "| Review | Status | Commit | Review trigger |\n"
+                "| --- | --- | --- | --- |\n"
+                "| 📝 **Code Review** | ✅ **Completed** | `1111111`..`abcdef0` | Manual request |"
+            ),
+            "| 📝 **Code Review** | ✅ **Completed** | `abcdef0` | Manual request |",
+            (
+                "| Review | Status | Commit | Review trigger |\n"
+                "| --- | --- | --- | --- |\n"
+                "| 📝 **Code Review** | ⏳ **In progress** | `1111111` | Manual request |\n"
+                "\n"
+                "| 📝 **Code Review** | ✅ **Completed** | `abcdef0` | Manual request |"
+            ),
+        ]:
+            with self.subTest(body=body):
+                self.assertIsNone(poll_prs.codex_review_completion(codex_summary_value(body)))
+
+    def test_structured_codex_review_state_marker_is_authoritative(self) -> None:
+        head_sha = "8e8fc2856b1705efbfaa3ef09368c09cf290c03f"
+        stale_completed_table = (
+            "| Review | Status | Commit | Review trigger |\n"
+            "| --- | --- | --- | --- |\n"
+            "| 📝 **Code Review** | ✅ **Completed** | `8e8fc28` | Manual request |"
+        )
+        for state_line in [
+            (
+                '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f",'
+                '"has_any_findings":false,"has_unresolved_findings":false,"status":"completed"},'
+                '"security_review":{"commit_sha":null,"has_any_findings":null,"has_unresolved_findings":null,"status":null}} -->'
+            ),
+            (
+                '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"completed"},'
+                '"security_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"completed"}} -->'
+            ),
+            (
+                '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"completed"},'
+                '"security_review":{"commit_sha":"1111111111111111111111111111111111111111","status":"running"}} -->'
+            ),
+        ]:
+            with self.subTest(valid_state=state_line):
+                body = f"{state_line}\n| 📝 **Code Review** | ⏳ **In progress** | `1111111` | Manual request |"
+                self.assertEqual(
+                    poll_prs.codex_review_completion(codex_summary_value(body, head_sha=head_sha)),
+                    {"comment_id": "summary-comment", "updated_at": "2026-08-30T17:10:33Z"},
+                )
+
+        for state_line in [
+            '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"running"}} -->',
+            '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"in_progress"}} -->',
+            '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"1111111111111111111111111111111111111111","status":"completed"}} -->',
+            '<!-- codex-review-state:v1 {"security_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"completed"}} -->',
+            (
+                '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"completed"},'
+                '"security_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"running"}} -->'
+            ),
+            (
+                '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"completed"},'
+                '"security_review":{"commit_sha":null,"status":"in_progress"}} -->'
+            ),
+            (
+                '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"completed"}} -->\n'
+                '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"completed"}} -->'
+            ),
+            "<!-- codex-review-state:v1 {not-json -->",
+            '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"8e8fc2856b1705efbfaa3ef09368c09cf290c03f","status":"completed"}}',
+        ]:
+            with self.subTest(state_line=state_line):
+                body = f"{state_line}\n{stale_completed_table}"
+                self.assertIsNone(
+                    poll_prs.codex_review_completion(codex_summary_value(body, head_sha=head_sha))
+                )
 
     def test_completion_generation_changes_when_summary_is_updated(self) -> None:
         value = completed_review_summary()
