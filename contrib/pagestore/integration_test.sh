@@ -14,15 +14,8 @@ set -uo pipefail
 
 BUILD=${1:?usage: integration_test.sh <meson-build-dir>}
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-IPC_HEADER="$SCRIPT_DIR/pagestore_ipc.h"
-IPC_VERSION=$(awk '$1 == "#define" && $2 == "PS_SHM_VERSION" { print $3; exit }' \
-	"$IPC_HEADER")
-case "$IPC_VERSION" in
-	''|*[!0-9]*)
-		echo "FAIL - cannot determine PS_SHM_VERSION from $IPC_HEADER"
-		exit 1
-		;;
-esac
+# shellcheck source=cpgd_env.sh
+. "$SCRIPT_DIR/cpgd_env.sh"
 # Locate the temporary install tree robustly (its path depends on the configured
 # prefix), by finding pg_ctl under tmp_install.
 PGCTL=$(find "$BUILD/tmp_install" -path '*/bin/pg_ctl' -type f 2>/dev/null | head -1)
@@ -37,9 +30,14 @@ export DYLD_LIBRARY_PATH="$ROOT/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 # A loaded CI runner can take longer than pg_ctl's one-minute default to
 # reach a ready postmaster; a slow start is not a failed one.
 export PGCTLTIMEOUT=${PGCTLTIMEOUT:-180}
-DAEMON="$BUILD/contrib/pagestore/pagestore_daemon"
+DAEMON=$(cpgd_find_bin cpgd)
+INSPECT=$(cpgd_find_bin cpgd_inspect)
+IMPORT=$(cpgd_find_bin cpgd_import)
+GC_CLIENT=$(cpgd_find_bin cpgd_gc_crash_client)
 
 SOCKROOT=$(mktemp -d /tmp/psint-sock.XXXXXX)
+CAP_MASK_FILE="$SOCKROOT/cpgd-cap-mask"
+export CPGD_TEST_CAP_MASK_FILE="$CAP_MASK_FILE"
 new_sockdir() {
 	mktemp -d "$SOCKROOT/$1.XXXXXX"
 }
@@ -50,21 +48,8 @@ STORE=$(mktemp -d)/store
 SCRATCH=$(mktemp -d)/walredo	# private throwaway cluster for the wal-redo helper
 MAIN_SOCK=$(new_sockdir main)
 SHM=/psint_$$
-# The daemon's IPC segment as a filesystem path: Linux exposes POSIX shm under
-# /dev/shm; on macOS pagestore_shm.h backs it with a regular file instead.
-if [ "$(uname -s)" = Darwin ]; then
-	SHM_PATH="/tmp/pagestore-shm-$(id -u)/${SHM#/}"
-else
-	SHM_PATH="/dev/shm$SHM"
-fi
 remove_test_shm() {
-    # Reuse the harness's fd-relative cleanup and private-directory validation.
-    python3 -c '
-import sys
-sys.path.insert(0, sys.argv[1])
-from pagestore_harness import remove_shm
-remove_shm(sys.argv[2])
-' "$SCRIPT_DIR/harness" "$SHM"
+	cpgd_cleanup_endpoint "$SHM"
 }
 # GNU/BSD userland shims.
 if ! command -v md5sum >/dev/null 2>&1; then
@@ -102,30 +87,14 @@ assert() {  # $1=actual $2=expected $3=message
 # assertion (the reopen guard near the end, which must still print the
 # summary line on failure).
 daemon_shm_ready() {
-	local shm_path="$SHM_PATH"
-	local expected_magic=$((0x50414753))
-	local expected_version="$IPC_VERSION"
-	local expected_page_size=8192
-	local expected_io_unit=$((256 * 1024))
-	local expected_channels=128
-	local expected_shards=1
-	local magic version page_size io_unit nchannels nshards
 	local i
 
 	for ((i = 0; i < 400; i++)); do
 		if ! kill -0 "$DPID" 2>/dev/null; then
 			return 1
 		fi
-		if [ -r "$shm_path" ]; then
-			read -r magic version page_size io_unit nchannels nshards < <(
-				od -An -tu4 -N24 "$shm_path" 2>/dev/null | tr -s ' \n' ' '
-			)
-			[ "$magic" = "$expected_magic" ] &&
-				[ "$version" = "$expected_version" ] &&
-				[ "$page_size" = "$expected_page_size" ] &&
-				[ "$io_unit" = "$expected_io_unit" ] &&
-				[ "$nchannels" = "$expected_channels" ] &&
-				[ "$nshards" = "$expected_shards" ] && return 0
+		if "$INSPECT" --endpoint "$SHM" health >/dev/null 2>&1; then
+			return 0
 		fi
 		sleep 0.05
 	done
@@ -136,7 +105,7 @@ wait_daemon_ready() {
 	if daemon_shm_ready; then
 		return 0
 	fi
-	echo "FAIL - pagestore daemon did not publish a ready shared-memory header (or exited first)"
+	echo "FAIL - cpgd daemon did not become ready (or exited first)"
 	tail -100 "$DATA/daemon.log" 2>/dev/null || true
 	exit 1
 }
@@ -204,14 +173,14 @@ mkdir -p "$TS"
 "$BIN/initdb" -D "$DATA" -U postgres -A trust >/dev/null 2>&1
 "$BIN/initdb" -D "$SCRATCH" -U postgres -A trust >/dev/null 2>&1
 remove_test_shm || exit 1
-"$DAEMON" --shm "$SHM" --store "$STORE" >>"$DATA/daemon.log" 2>&1 &
+"$DAEMON" --endpoint "$SHM" --store "$STORE" >>"$DATA/daemon.log" 2>&1 &
 DPID=$!
 wait_daemon_ready
 
 cat >> "$DATA/postgresql.conf" <<EOF
 shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = '$SHM'
+pagestore.endpoint = '$SHM'
 pagestore.route_user_tablespaces = on
 pagestore.walredo_datadir = '$SCRATCH'
 pagestore.slru_mirror = on
@@ -226,42 +195,26 @@ listen_addresses = ''
 unix_socket_directories = '$MAIN_SOCK'
 port = $PORT
 EOF
-# A frontend without the complete P5 protocol (currently SPDK) must be
-# refused at startup, before a writer can leave checkpoint mirrors queued.
+# A frontend without the complete P5 protocol must be refused at startup,
+# before a writer can leave checkpoint mirrors queued.
 CAPBOOT=$(mktemp -d "$SOCKROOT/p5-capability.XXXXXX")
 cc -I"$SCRIPT_DIR" -x c -o "$CAPBOOT/layout" - <<'C'
-#include <stddef.h>
 #include <stdio.h>
 #include "pagestore_ipc.h"
 int main(void) {
-    printf("%zu %u\n", offsetof(PsShmHeader, frontend_capabilities),
-           PS_FRONTEND_CAP_ATOMIC_PINS);
+    printf("%u\n", PS_FRONTEND_CAP_ATOMIC_PINS);
     return 0;
 }
 C
-read -r p5_cap_offset p5_cap_bit < <("$CAPBOOT/layout")
-p5_cap_before=$(python3 - "$SHM_PATH" "$p5_cap_offset" "$p5_cap_bit" <<'PYTHON'
-import struct, sys
-with open(sys.argv[1], 'r+b', buffering=0) as f:
-    f.seek(int(sys.argv[2]))
-    caps, = struct.unpack('=I', f.read(4))
-    f.seek(int(sys.argv[2]))
-    f.write(struct.pack('=I', caps & ~int(sys.argv[3])))
-    print(caps)
-PYTHON
-)
+p5_cap_bit=$("$CAPBOOT/layout")
+printf '%s\n' "$p5_cap_bit" > "$CAP_MASK_FILE"
 p5BootRejected=yes
 if "$BIN/pg_ctl" -D "$DATA" -l "$DATA/p5-capability.log" -w start >/dev/null 2>&1; then
     p5BootRejected=no
     "$BIN/pg_ctl" -D "$DATA" -m immediate -w stop >/dev/null 2>&1
 fi
-# Always restore the header before the normal compute starts.
-python3 - "$SHM_PATH" "$p5_cap_offset" "$p5_cap_before" <<'PYTHON'
-import struct, sys
-with open(sys.argv[1], 'r+b', buffering=0) as f:
-    f.seek(int(sys.argv[2]))
-    f.write(struct.pack('=I', int(sys.argv[3])))
-PYTHON
+# Always restore the capability mask before the normal compute starts.
+rm -f "$CAP_MASK_FILE"
 assert "$p5BootRejected" "yes" "compute startup refuses a daemon without atomic P5 capability"
 assert "$(grep -c 'daemon lacks atomic pin capability' "$DATA/p5-capability.log" || true)" \
     "1" "startup reports the missing P5 capability explicitly"
@@ -1510,43 +1463,27 @@ assert "$("$BIN/psql" -h "$MAIN_SOCK" -p "$PORT" -U postgres -d template1 -tA \
     -c "SELECT state IS NULL AND incarnation IS NULL FROM pagestore_timeline_state(6);")" "t" \
     "missing-marker rejection creates no store timeline"
 rm -rf "$MISSINGMARKERSEED"
-# Simulate an older daemon advertising no finite-branch capability. Read the
-# actual C layout instead of embedding a shared-memory offset in the test.
+# Simulate an older daemon advertising no finite-branch capability via
+# CPGD_TEST_CAP_MASK_FILE over the real cpgd HELLO handshake.
 CAPTEST=$(mktemp -d)
 cc -I"$SCRIPT_DIR" -x c -o "$CAPTEST/capability" - <<'C'
-#include <stddef.h>
 #include <stdio.h>
 #include "pagestore_ipc.h"
 int main(void) {
-    printf("%zu %u\n", offsetof(PsShmHeader, frontend_capabilities),
-           PS_FRONTEND_CAP_BRANCH_SEQ);
+    printf("%u\n", PS_FRONTEND_CAP_BRANCH_SEQ);
     return 0;
 }
 C
-read -r cap_offset cap_bit < <("$CAPTEST/capability")
+cap_bit=$("$CAPTEST/capability")
 mkdir "$CAPTEST/prepared"
 printf 'existing manifest\n' > "$CAPTEST/prepared/pagestore_branch.manifest"
 printf 'existing seed\n' > "$CAPTEST/prepared/seed"
-cap_before=$(python3 - "$SHM_PATH" "$cap_offset" "$cap_bit" <<'PYTHON'
-import struct, sys
-with open(sys.argv[1], 'r+b', buffering=0) as f:
-    f.seek(int(sys.argv[2]))
-    caps, = struct.unpack('=I', f.read(4))
-    f.seek(int(sys.argv[2]))
-    f.write(struct.pack('=I', caps & ~int(sys.argv[3])))
-    print(caps)
-PYTHON
-)
+printf '%s\n' "$cap_bit" > "$CAP_MASK_FILE"
 capRejected=$($P -c "SELECT pagestore_prepare_branch_from_window(
     '$CAPTEST/prepared', 7, 0, '$mxC', '$autoL', '$autoFork', 1,
     '$autoWindowXid', 0);" 2>&1 || true)
 # Restore the capability before assertions or any subsequent SQL.
-python3 - "$SHM_PATH" "$cap_offset" "$cap_before" <<'PYTHON'
-import struct, sys
-with open(sys.argv[1], 'r+b', buffering=0) as f:
-    f.seek(int(sys.argv[2]))
-    f.write(struct.pack('=I', int(sys.argv[3])))
-PYTHON
+rm -f "$CAP_MASK_FILE"
 case "$capRejected" in
     *"daemon does not support safe branch sequence caps"*) capRejected=yes ;;
     *) capRejected=no ;;
@@ -2141,7 +2078,7 @@ readerPinStart=$($P -c "SELECT pg_current_wal_lsn();")
 assert "$($P -c "SELECT pagestore_retention_set(0,1,8001,1,7,'$readerPinStart');")" "0" \
 	"controller pins page history before automatic reader snapshot work"
 "$BIN/pg_ctl" -D "$DATA" -w stop >/dev/null 2>&1
-"$BUILD/contrib/pagestore/pagestore_import" --shm "$SHM" --pgdata "$DATA" >/dev/null 2>&1
+"$IMPORT" --endpoint "$SHM" --pgdata "$DATA" >/dev/null 2>&1
 cat >> "$DATA/postgresql.conf" <<EOF
 pagestore.route_all = on
 pagestore.auto_reader_artifacts = on
@@ -2891,7 +2828,7 @@ artifact_db_oid=$($P -c "SELECT oid FROM pg_database WHERE datname='reader_aux';
 artifact_old_lsn=$($P -c "SELECT pagestore_retention_owner_lsn(0,1,8001,1);")
 assert "$($P -c "SELECT pagestore_retention_set(0,1,8801,1,7,'$artifact_old_lsn');")" "0" \
 	"pin the database artifacts before deletion"
-artifact_probe="$BUILD/contrib/pagestore/pagestore_gc_crash_client"
+artifact_probe="$GC_CLIENT"
 artifact_before=$("$artifact_probe" --reader-artifacts "$SHM" "$artifact_db_oid" "$artifact_old_lsn" present)
 assert "$?" "0" "database artifacts exist before DROP DATABASE"
 $P -v ON_ERROR_STOP=1 -c "DROP DATABASE reader_aux;" >/dev/null

@@ -47,8 +47,12 @@ if [ -n "$MEMBER_WRAP" ] && ! "$BIN/postgres" --version | grep -q 'PostgreSQL) 1
 	echo "SKIP - 32-bit multixact member wrap requires PostgreSQL 18"
 	exit 0
 fi
-DAEMON="$BUILD/contrib/pagestore/pagestore_daemon"
-IMPORT="$BUILD/contrib/pagestore/pagestore_import"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=cpgd_env.sh
+. "$SCRIPT_DIR/cpgd_env.sh"
+DAEMON=$(cpgd_find_bin cpgd)
+IMPORT=$(cpgd_find_bin cpgd_import)
+INSPECT=$(cpgd_find_bin cpgd_inspect)
 
 SOCKROOT=$(mktemp -d /tmp/psbboot-sock.XXXXXX)
 new_sockdir() {
@@ -97,7 +101,7 @@ cleanup() {
 	rm -rf "$(dirname "$DATA")" "$(dirname "$STORE")" "$(dirname "$SCRATCH")" \
 		"$BRANCHSOCK" "${BRANCHDATA:+$(dirname "$BRANCHDATA")}" "${PREP:+$(dirname "$PREP")}" \
 		"${SCRATCH2:+$(dirname "$SCRATCH2")}" "$SOCKROOT"
-	rm -f "/dev/shm$SHM"
+	cpgd_cleanup_endpoint "$SHM"
 }
 trap cleanup EXIT
 
@@ -121,16 +125,15 @@ with (root / "pg_multixact/members" / f"{page // 32:04X}").open("wb") as stream:
 PYMEMBERPAGE
 fi
 "$BIN/initdb" -D "$SCRATCH" -U postgres -A trust >/dev/null 2>&1
-"$DAEMON" --shm "$SHM" --store "$STORE" >"$DATA/daemon.log" 2>&1 &
+"$DAEMON" --endpoint "$SHM" --store "$STORE" >"$DATA/daemon.log" 2>&1 &
 DPID=$!
 # Wait for the daemon's READY handshake instead of a fixed delay: an import
 # that races a slow start fails, and the compute then boots over an empty
 # store ("role "postgres" does not exist").
-INSPECT="$BUILD/contrib/pagestore/pagestore_inspect"
 daemon_ready=no
 for _ in $(seq 1 600); do
 	kill -0 "$DPID" 2>/dev/null || break
-	if "$INSPECT" --shm "$SHM" health >/dev/null 2>&1; then
+	if "$INSPECT" --endpoint "$SHM" health >/dev/null 2>&1; then
 		daemon_ready=yes
 		break
 	fi
@@ -140,13 +143,13 @@ done
 
 # The whole database -- catalogs included -- must live on the store for a
 # branch compute to be viable, so import the initdb'd cluster first.
-"$IMPORT" --shm "$SHM" --pgdata "$DATA" >/dev/null 2>&1 ||
+"$IMPORT" --endpoint "$SHM" --pgdata "$DATA" >/dev/null 2>&1 ||
 	{ echo "FAIL - could not import the base cluster"; exit 1; }
 
 cat >> "$DATA/postgresql.conf" <<EOF
 shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = '$SHM'
+pagestore.endpoint = '$SHM'
 pagestore.route_all = on
 pagestore.walredo_datadir = '$SCRATCH'
 pagestore.timeline = 0

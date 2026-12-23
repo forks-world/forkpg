@@ -643,8 +643,11 @@ class Run:
         for k in [k for k in self.env if k.startswith("PAGESTORE_TEST_FAULT")]:
             del self.env[k]
         cb = build / "contrib/pagestore"
-        self.daemon_bin, self.import_bin = cb / "pagestore_daemon", cb / "pagestore_import"
-        self.inspect_bin, self.walrestore = cb / "pagestore_inspect", cb / "pagestore_walrestore"
+        cpgd_dir = Path(os.environ["CPGD_BIN_DIR"]) if os.environ.get("CPGD_BIN_DIR") else cb
+        self.daemon_bin = cpgd_dir / "cpgd" if (cpgd_dir / "cpgd").is_file() else cb / "pagestore_daemon"
+        self.import_bin = cpgd_dir / "cpgd_import" if (cpgd_dir / "cpgd_import").is_file() else cb / "pagestore_import"
+        self.inspect_bin = cpgd_dir / "cpgd_inspect" if (cpgd_dir / "cpgd_inspect").is_file() else cb / "pagestore_inspect"
+        self.walrestore = cb / "pagestore_walrestore"
         self.control_restore = cb / "pagestore_control_restore"
         self.branch_prepare = self.bin / "pagestore_branch_prepare"
         self.store = root / "store"

@@ -1616,7 +1616,19 @@ def cleanup_temporary_root(
 
 
 def remove_shm(shm: str) -> None:
-    """Release a POSIX shm object without relying on Linux's /dev/shm view."""
+    """Release a cpgd UDS endpoint's socket and lock files (and any legacy shm)."""
+    if not shm.startswith("tcp://"):
+        if shm.startswith("unix://"):
+            sock = Path(shm.removeprefix("unix://"))
+        elif shm.startswith("/") and "/" not in shm[1:]:
+            sock = Path(f"/tmp/cpgd-sock-{os.getuid()}") / f"{shm[1:]}.sock"
+        else:
+            sock = Path(shm)
+        for candidate in (sock, Path(f"{sock}.lock")):
+            try:
+                candidate.unlink()
+            except FileNotFoundError:
+                pass
     if sys.platform == "darwin":
         # pagestore_shm.h backs the segment with a regular file; no POSIX shm
         # object exists, so this must run before the shm_unlink early returns.
@@ -5347,7 +5359,9 @@ CREATE OR REPLACE FUNCTION pagestore_validate_reader_manifest(text, int, pg_lsn)
                 sql = "; ".join(f"SELECT pagestore_ship_slru_snapshot('{name}', '{base}')" for name in ("pg_xact", "pg_commit_ts", "pg_multixact/offsets", "pg_multixact/members"))
             elif action["op"] == "bootstrap":
                 subprocess.run([str(pg_bin / "pg_ctl"), "-D", str(data), "-m", "fast", "-w", "stop"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-                importer = daemon.parent / "pagestore_import"
+                importer = daemon.parent / "cpgd_import"
+                if not importer.is_file():
+                    importer = daemon.parent / "pagestore_import"
                 subprocess.run(pagestore_import_command(
                     importer, shm, data,
                     runtime_capabilities(capabilities, "writer_smoke")["page_size"],
@@ -5614,7 +5628,9 @@ def run_materializer_smoke(
     validate_postgres_block_size(build, profile["page_size"])
     validate_postgres_relation_segment_size(build, profile["page_size"])
     walrestore = pagestore_build_program(build, "pagestore_walrestore").resolve()
-    importer = pagestore_build_program(build, "pagestore_import")
+    importer = daemon.parent / "cpgd_import"
+    if not importer.is_file():
+        importer = pagestore_build_program(build, "pagestore_import")
     root, temporary = run_root(requested_root)
     root = root.resolve()
     trace = root / "trace"

@@ -43,15 +43,24 @@
 #include "nodes/parsenodes.h"
 #include "pagestore_backend.h"
 #include "tcop/utility.h"
-#include "pagestore_ipc.h"
-#include "pagestore_shm.h"
-#include "pagestore_channel_owner.h"
+#include "cpgd_client.h"
 #include "storage/bufmgr.h"
 #include "storage/ipc.h"
 #include "utils/guc.h"
 
-/* GUC: name of the POSIX shm object shared with the daemon */
+/* GUC: endpoint of the cpgd daemon (unix:///path, /path, tcp://host:port) */
+static char *localsvc_endpoint = NULL;
+
+/* Legacy GUC alias kept for backwards compatibility; mapped to UDS socket */
 static char *localsvc_shm_name = NULL;
+
+static const char *
+ls_effective_endpoint(void)
+{
+	if (localsvc_endpoint != NULL && localsvc_endpoint[0] != '\0')
+		return localsvc_endpoint;
+	return localsvc_shm_name;
+}
 
 /* GUC: timeline this backend reads/writes on (0 = main; >0 = a branch) */
 static int	localsvc_timeline = 0;
@@ -122,14 +131,14 @@ ls_reject_pinned_write(const char *op)
 			 errmsg("pagestore: %s refused: this compute is a pinned reader (pagestore.read_lsn)", op)));
 }
 
-/* per-backend attachment state */
-static void *ls_shm = NULL;
-static int	ls_shm_fd = -1;
+/* per-backend connection & private AIO read buffer state (zero daemon SHM) */
+static CpgdClient ls_client = { .fd = -1, .use_crc32c = 1 };
+static PsChannel *ls_rpc_ch = NULL;
+static int	ls_readbuf_fd = -1;
+static unsigned char *ls_readbuf = NULL;
 static pid_t ls_attach_pid = 0;
-static int	ls_channel = -1;
-static uint32	ls_channel_shard = UINT32_MAX;
-static uint32	ls_nchannels = 0;
-static uint32	ls_nshards = 1;
+static bool ls_exit_registered = false;
+static uint32 ls_nshards = 1;
 /* Bound once by the postmaster from the durable branch/reader manifest. */
 #define LS_MAX_TIMELINES	1024
 static uint64	localsvc_bound_incarnation[LS_MAX_TIMELINES];
@@ -140,39 +149,29 @@ static uint64	localsvc_checkpoint_floor[LS_MAX_TIMELINES];
 /* max logical pages that fit in one transfer (io_unit) for this engine */
 #define LS_MAX_PAGES_PER_OP		(PS_IO_UNIT / BLCKSZ)
 
-/*
- * claimed states: 0 = free, 1 = legacy owner, 2 = abandoned after a timeout,
- * otherwise a generation/PID owner token.  A timed-out channel may still
- * receive a late DONE, so never hand it to another backend until completed.
- */
-#define LS_CLAIMED_FREE		0
-#define LS_CLAIMED_ABANDONED	2
+static int
+ls_interrupt_check(void *arg)
+{
+	(void) arg;
+	return (InterruptHoldoffCount == 0 && CritSectionCount == 0 &&
+			(ProcDiePending || QueryCancelPending)) ? 1 : 0;
+}
 
 static void
 ls_detach(int code, Datum arg)
 {
-	if (ls_shm != NULL)
+	cpgd_client_close(&ls_client);
+	if (ls_readbuf != NULL && ls_readbuf != MAP_FAILED)
 	{
-		if (ls_channel >= 0 && ls_attach_pid == getpid())
-		{
-			PsChannel  *ch = ps_channel(ls_shm, ls_channel);
-
-			/* release the channel for reuse by a future backend */
-			ps_store_release_u64(&ch->claimed, LS_CLAIMED_FREE);
-			ls_channel = -1;
-			ls_channel_shard = UINT32_MAX;
-		}
-		ls_channel = -1;
-		ls_channel_shard = UINT32_MAX;
-		munmap(ls_shm, PS_SHM_SIZE);
-		ls_shm = NULL;
-		ls_attach_pid = 0;
+		munmap(ls_readbuf, PS_IO_UNIT);
+		ls_readbuf = NULL;
 	}
-	if (ls_shm_fd >= 0)
+	if (ls_readbuf_fd >= 0)
 	{
-		close(ls_shm_fd);
-		ls_shm_fd = -1;
+		close(ls_readbuf_fd);
+		ls_readbuf_fd = -1;
 	}
+	ls_attach_pid = 0;
 }
 
 void
@@ -182,338 +181,166 @@ pagestore_localsvc_detach(void)
 }
 
 static void
-ls_attach(void)
+ls_ensure_readbuf(void)
 {
-	int			fd;
-	void	   *shm;
-	PsShmHeader *hdr;
+	int			fd = -1;
+	void	   *mem;
 
-	if (ls_shm != NULL && ls_attach_pid != getpid())
-		ls_detach(0, (Datum) 0);
-	if (ls_shm != NULL)
+	if (ls_readbuf_fd >= 0 && ls_readbuf != NULL)
 		return;
 
-	fd = ps_shm_open(localsvc_shm_name, O_RDWR, 0600);
+#ifdef __linux__
+	fd = memfd_create("pagestore_readbuf", MFD_CLOEXEC);
+#endif
+	if (fd < 0)
+	{
+		char		tmpl[] = "/tmp/pg-pagestore-readbuf-XXXXXX";
+
+		fd = mkstemp(tmpl);
+		if (fd >= 0)
+		{
+			(void) unlink(tmpl);
+			(void) fcntl(fd, F_SETFD, FD_CLOEXEC);
+		}
+	}
 	if (fd < 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
-				 errmsg("pagestore localsvc could not open shared memory \"%s\": %m",
-						localsvc_shm_name),
-				 errhint("Is the pagestore daemon running?")));
-
-	shm = mmap(NULL, PS_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (shm == MAP_FAILED)
+				 errmsg("pagestore localsvc could not create private read buffer: %m")));
+	if (ftruncate(fd, PS_IO_UNIT) != 0)
 	{
+		int			saved = errno;
+
 		close(fd);
+		errno = saved;
 		ereport(ERROR,
 				(errcode_for_file_access(),
-				 errmsg("pagestore localsvc could not mmap shared memory: %m")));
+				 errmsg("pagestore localsvc could not size private read buffer: %m")));
 	}
-
-	hdr = (PsShmHeader *) shm;
-
-	/*
-	 * A daemon that died leaves its header READY, and its successor
-	 * rewrites the segment only after taking its locks; attach only to a
-	 * live, initialized daemon.  Take the shared init lock first (so no
-	 * daemon can be mid-initialization for as long as we hold it -- see
-	 * pagestore_shm.h), then validate the header and the lease, then
-	 * release the lock on every path.  ls_shm_fd is the only fd this
-	 * backend ever opens on the segment, so there is no risk of a second,
-	 * conflicting fcntl lock owner within this process.
-	 *
-	 * init_byte can also be held exclusively, briefly, by relation
-	 * inspection (bounded by its own ~5s timeout) as well as by an
-	 * initializing daemon; wait that out (up to PS_INIT_LOCK_WAIT_MS)
-	 * rather than raising ERROR immediately, or a backend's first touch of
-	 * the store could spuriously fail an in-flight query just because an
-	 * operator happened to run `pagestore_inspect relation` at the same
-	 * moment.  This drives its own loop, rather than using
-	 * ps_shm_hold_init_shared_wait(), so it stays interruptible: a query
-	 * cancel or backend termination must not be stuck behind this wait.
-	 */
+	mem = mmap(NULL, PS_IO_UNIT, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (mem == MAP_FAILED)
 	{
-		int			held;
-		int			elapsed_ms = 0;
-		int			ready = -1;
-		uint32		got_magic = 0;
-		uint32		got_version = 0;
-		uint32		got_page_size = 0;
-		bool		header_ok = false;
-		bool		atomic_pins = false;
+		int			saved = errno;
 
-		for (;;)
-		{
-			held = ps_shm_hold_init_shared(fd, PS_INSPECTION_CLIENT_LOCK_BYTE);
-			if (held != 0 || elapsed_ms >= PS_INIT_LOCK_WAIT_MS)
-				break;
-			pg_usleep(10000L);
-			CHECK_FOR_INTERRUPTS();
-			elapsed_ms += 10;
-		}
-
-		if (held == 1)
-		{
-			got_magic = hdr->magic;
-			got_version = hdr->version;
-			got_page_size = hdr->page_size;
-			atomic_pins = (hdr->frontend_capabilities & PS_FRONTEND_CAP_ATOMIC_PINS) != 0;
-			header_ok = (got_magic == PS_SHM_MAGIC && got_version == PS_SHM_VERSION &&
-						 __atomic_load_n(&hdr->startup_state, __ATOMIC_ACQUIRE) == PS_SHM_READY &&
-						 got_page_size == BLCKSZ);
-			if (header_ok)
-				ready = ps_shm_lease_held(fd, PS_INSPECTION_DAEMON_LOCK_BYTE);
-			ps_shm_release_init_shared(fd, PS_INSPECTION_CLIENT_LOCK_BYTE);
-		}
-
-		if (held != 1 || !header_ok || ready != 1)
-		{
-			munmap(shm, PS_SHM_SIZE);
-			close(fd);
-			if (held == 1 && !header_ok)
-				ereport(ERROR,
-						(errmsg("pagestore localsvc shared memory incompatible"),
-						 errdetail("daemon page_size=%u, this engine BLCKSZ=%d (magic=0x%x version=%u)",
-								   got_page_size, BLCKSZ, got_magic, got_version)));
-			ereport(ERROR,
-					(errmsg("pagestore localsvc shared memory \"%s\" has no running, initialized daemon",
-							localsvc_shm_name),
-					 errhint("Is the pagestore daemon running?")));
-		}
-		/* Every P5 compute publishes finite checkpoint/artifact views.  A
-		 * frontend lacking the complete protocol must fail before startup
-		 * identity probes or writes, rather than during CONTROL draining. */
-		if (!atomic_pins)
-		{
-			munmap(shm, PS_SHM_SIZE);
-			close(fd);
-			ereport(ERROR,
-					(errmsg("pagestore daemon lacks atomic pin capability"),
-					 errhint("Use a daemon frontend supporting the complete P5 protocol.")));
-		}
+		close(fd);
+		errno = saved;
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("pagestore localsvc could not mmap private read buffer: %m")));
 	}
-	ls_shm = shm;
-	ls_attach_pid = getpid();
-	ls_shm_fd = fd;
-	ls_nchannels = hdr->nchannels;
-	ls_nshards = hdr->nshards ? hdr->nshards : 1;
-	on_proc_exit(ls_detach, 0);
-}
-
-static uint32
-ls_key_shard_klass(const PageStoreRelKey *key, uint32 klass)
-{
-	if (!key)
-		return 0;
-	{
-		PsKey	k;
-
-		k.spcOid = key->spcOid;
-		k.dbOid = key->dbOid;
-		k.relNumber = key->relNumber;
-		k.forkNum = key->forkNum;
-		k.klass = klass;
-		return ps_key_shard(&k, ls_nshards);
-	}
-}
-
-static uint32
-ls_key_shard(const PageStoreRelKey *key)
-{
-	return ls_key_shard_klass(key, PS_KLASS_RELATION);
+	ls_readbuf_fd = fd;
+	ls_readbuf = (unsigned char *) mem;
 }
 
 static void
-ls_claim_channel(uint32_t shard)
+ls_attach(void)
 {
-	uint32_t stride;
-	uint32_t target;
-	uint64_t my_claim;
+	const char *endpoint;
+	char		errbuf[256];
 
-	ls_attach();
-
-	if (ls_channel >= 0 && ls_channel_shard == shard)
+	if (ls_attach_pid != 0 && ls_attach_pid != getpid())
+	{
+		ls_detach(0, (Datum) 0);
+		ls_exit_registered = false;
+	}
+	if (ls_client.fd >= 0)
 		return;
 
-	if (ls_channel >= 0)
+	endpoint = ls_effective_endpoint();
+	cpgd_client_init(&ls_client);
+	if (cpgd_client_connect(&ls_client, endpoint, BLCKSZ, 0,
+							60000, ls_interrupt_check, NULL,
+							errbuf, sizeof(errbuf)) != 0)
 	{
-		PsChannel  *old = ps_channel(ls_shm, ls_channel);
-
-		ps_store_release_u64(&old->claimed, LS_CLAIMED_FREE);
-		ls_channel = -1;
-		ls_channel_shard = UINT32_MAX;
-	}
-
-	if (ls_nchannels == 0 || ls_nshards == 0)
-	{
+		if (errno == EINTR)
+			CHECK_FOR_INTERRUPTS();
 		ereport(ERROR,
-				(errmsg("pagestore localsvc: daemon has zero channels")));
+				(errmsg("pagestore localsvc could not connect to cpgd endpoint \"%s\"",
+						endpoint ? endpoint : ""),
+				 errdetail("%s", errbuf),
+				 errhint("Is the cpgd daemon running?")));
+	}
+	if ((ls_client.frontend_capabilities & PS_FRONTEND_CAP_ATOMIC_PINS) == 0)
+	{
+		cpgd_client_close(&ls_client);
+		ereport(ERROR,
+				(errmsg("pagestore localsvc: daemon lacks atomic pin capability")));
 	}
 
-	target = shard % ls_nshards;
-	stride = ls_nshards;
-	my_claim = ps_channel_owner_claim((PsShmHeader *) ls_shm);
-
-	for (uint32_t i = target; i < ls_nchannels; i += stride)
+	if (ls_rpc_ch == NULL)
 	{
-		PsChannel  *ch = ps_channel(ls_shm, i);
-
-		if (ps_cas_u64(&ch->claimed, LS_CLAIMED_FREE, my_claim))
+		ls_rpc_ch = (PsChannel *) calloc(1, sizeof(PsChannel));
+		if (ls_rpc_ch == NULL)
 		{
-			ch->shard = target;
-			ls_channel = (int) i;
-			ls_channel_shard = target;
-			return;
+			cpgd_client_close(&ls_client);
+			ereport(ERROR,
+					(errcode(ERRCODE_OUT_OF_MEMORY),
+					 errmsg("pagestore localsvc: out of memory allocating RPC buffer")));
 		}
 	}
+	else
+		memset(ls_rpc_ch, 0, sizeof(PsChannel));
 
-	/*
-	 * No free channel: try to reclaim an abandoned one whose late completion
-	 * has since arrived.  A channel is abandoned when its owner timed out
-	 * after posting REQUEST; once the daemon store-releases DONE it will not
-	 * touch the channel again until the next REQUEST, so a DONE abandoned
-	 * channel is safe to reuse.  Claim it first (so no other backend races
-	 * the same reclaim), then check the state; if the daemon still owes the
-	 * completion, put it back.  Without this, every timed-out op (e.g. a
-	 * REQUIRE_BRANCH startup check against a slow daemon) leaks a channel
-	 * until the fixed pool is exhausted.
-	 */
-	for (uint32_t i = target; i < ls_nchannels; i += stride)
+	ls_attach_pid = getpid();
+	ls_nshards = ls_client.nshards ? ls_client.nshards : 1;
+	if (!ls_exit_registered)
 	{
-		PsChannel  *ch = ps_channel(ls_shm, i);
-
-		if (ps_cas_u64(&ch->claimed, LS_CLAIMED_ABANDONED, my_claim))
-		{
-			uint32_t	st = ps_load_acquire(&ch->state);
-
-			/*
-			 * DONE: the daemon finished the abandoned op.  IDLE: the
-			 * abandoning owner was cancelled before ever publishing a
-			 * request (e.g. the restore tool's signal path), so the daemon
-			 * never saw one.  Both mean the daemon will not touch the
-			 * mailbox until the next REQUEST -- safe to reuse.
-			 */
-			if (st == PS_STATE_DONE || st == PS_STATE_IDLE)
-			{
-				ch->shard = target;
-				ls_channel = (int) i;
-				ls_channel_shard = target;
-				return;
-			}
-			ps_store_release_u64(&ch->claimed, LS_CLAIMED_ABANDONED);
-		}
+		on_proc_exit(ls_detach, 0);
+		ls_exit_registered = true;
 	}
-	for (uint32_t i = target; i < ls_nchannels; i += stride)
-	{
-		PsChannel *ch = ps_channel(ls_shm, i);
-
-		if (ps_channel_reclaim_dead(ch, my_claim))
-		{
-			ch->shard = target;
-			ls_channel = (int) i;
-			ls_channel_shard = target;
-			return;
-		}
-	}
-	ereport(ERROR,
-			(errmsg("pagestore localsvc: no free channel in shard %u (max %u)",
-					target, ls_nchannels)));
 }
 
 static PsChannel *
 ls_chan_for_key(const PageStoreRelKey *key)
 {
-	ls_claim_channel(ls_key_shard(key));
-	return ps_channel(ls_shm, ls_channel);
+	(void) key;
+	ls_attach();
+	memset(ls_rpc_ch, 0, offsetof(PsChannel, data));
+	return ls_rpc_ch;
 }
 
-/* Like ls_chan_for_key but routes by the object's actual class, so a non-relation
- * object lands on the shard worker that owns shard_for(key) with that klass. */
 static PsChannel *
 ls_chan_for_key_klass(const PageStoreRelKey *key, uint32 klass)
 {
-	ls_claim_channel(ls_key_shard_klass(key, klass));
-	return ps_channel(ls_shm, ls_channel);
+	(void) key;
+	(void) klass;
+	ls_attach();
+	memset(ls_rpc_ch, 0, offsetof(PsChannel, data));
+	return ls_rpc_ch;
 }
 
 static PsChannel *
 ls_chan(void)
 {
-	ls_claim_channel(0);
-	return ps_channel(ls_shm, ls_channel);
+	ls_attach();
+	memset(ls_rpc_ch, 0, offsetof(PsChannel, data));
+	return ls_rpc_ch;
 }
 
-/*
- * Post the request the caller has already filled into the channel, then
- * busy-wait for the daemon to complete it.
- *
- * Ordering protocol (pairs with the daemon's poll loop):
- *	 - The store-release of state=REQUEST publishes all the request fields and
- *	   payload we wrote before it; the daemon's load-acquire of REQUEST sees them.
- *	 - The daemon writes the result/payload, then store-releases state=DONE; our
- *	   load-acquire of DONE makes those writes visible here.
- * So no result field may be read before the DONE is observed.
- *
- * We busy-wait rather than block because the smgr call is synchronous anyway
- * (the backend has nothing else to do).  CHECK_FOR_INTERRUPTS() lets a query
- * cancel / backend terminate escape a wedged daemon.  pause() is a CPU hint
- * that makes the spin cheaper on x86.
- *
- * There is exactly one outstanding request per channel, so REQUEST and DONE
- * simply alternate; the IDLE state is only the post-zeroing initial value.
- *
- * ls_exec_wait returns the daemon's status; ls_exec_timeout wraps it and
- * raises ERROR on anything but OK.  End-of-transaction paths that must not
- * throw (post-commit/post-abort unlinks) use the wait variant and downgrade.
- */
 static uint8
 ls_exec_wait(PsChannel *ch, int timeout_ms)
 {
-	uint32		spins = 0;
-	time_t		deadline = 0;
+	int			rc;
 
-	if (timeout_ms > 0)
-		deadline = time(NULL) + (timeout_ms + 999) / 1000;
-
-	ch->shard = ls_channel_shard;
-
-	ps_request_generation_next(ch);
-	ps_store_release(&ch->state, PS_STATE_REQUEST);
-
-	/*
-	 * Any error escaping this wait -- the timeout below, but also a query
-	 * cancel or backend terminate raised by CHECK_FOR_INTERRUPTS() -- must
-	 * abandon the channel first: the REQUEST may still be in the daemon's
-	 * pipeline, and reusing the channel for the next op would collide with
-	 * its late completion.  (An abandoned channel is reclaimed once its
-	 * DONE arrives; see ls_claim_channel.)
-	 */
-	PG_TRY();
+	ls_attach();
+	rc = cpgd_client_rpc(&ls_client, ch, timeout_ms, ls_interrupt_check, NULL);
+	if (rc != 0)
 	{
-		while (ps_load_acquire(&ch->state) != PS_STATE_DONE)
-		{
-			if (((++spins) & 0xFFF) == 0)
-			{
-				CHECK_FOR_INTERRUPTS();
-				if (deadline != 0 && time(NULL) >= deadline)
-					ereport(ERROR,
-							(errmsg("pagestore localsvc: timed out waiting for daemon op %u",
-									ch->opcode)));
-			}
-#if defined(__x86_64__) || defined(__i386__)
-			__builtin_ia32_pause();
-#endif
-		}
-	}
-	PG_CATCH();
-	{
-		ps_store_release_u64(&ch->claimed, LS_CLAIMED_ABANDONED);
-		ls_channel = -1;
-		ls_channel_shard = UINT32_MAX;
-		PG_RE_THROW();
-	}
-	PG_END_TRY();
+		int			saved = errno;
 
+		/* Tear down the connection so no partial frame remains on the wire. */
+		cpgd_client_close(&ls_client);
+		if (saved == EINTR)
+			CHECK_FOR_INTERRUPTS();
+		if (saved == ETIMEDOUT)
+			ereport(ERROR,
+					(errmsg("pagestore localsvc: timed out waiting for daemon op %u",
+							ch->opcode)));
+		ereport(ERROR,
+				(errmsg("pagestore localsvc: transport error on daemon op %u: %s",
+						ch->opcode, strerror(saved)),
+				 errhint("Is the cpgd daemon running?")));
+	}
 	return ch->status;
 }
 
@@ -638,7 +465,7 @@ pagestore_localsvc_expected_incarnation(void)
 static void
 ls_fill_key(PsChannel *ch, const PageStoreRelKey *key)
 {
-	ch->shard = ls_channel_shard;
+	ch->shard = 0;
 	ch->key.spcOid = key->spcOid;
 	ch->key.dbOid = key->dbOid;
 	ch->key.relNumber = key->relNumber;
@@ -1042,11 +869,11 @@ ls_read_opcode(PsChannel *ch, const PageStoreRelKey *key)
 	ch->is_redo = 0;
 	if (localsvc_read_lsn == 0 && ch->req_seq == 0 && RecoveryInProgress() &&
 		AmStartupProcess() &&
-		(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_BRANCH_REDO_READ))
+		(ls_client.frontend_capabilities & PS_FRONTEND_CAP_BRANCH_REDO_READ))
 		ch->is_redo = PS_READ_BRANCH_REDO;
 	if (key->forkNum == FSM_FORKNUM && ch->req_lsn == 0 && ch->req_seq == 0 &&
 		!RecoveryInProgress() &&
-		(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_FSM_RESET))
+		(ls_client.frontend_capabilities & PS_FRONTEND_CAP_FSM_RESET))
 		ch->opcode = PS_OP_READV_FSM;
 }
 
@@ -1212,9 +1039,13 @@ ls_fetch_to_fd(const PageStoreRelKey *key, BlockNumber blocknum,
 	ls_read_opcode(ch, key);
 	ls_exec(ch);
 
-	/* the pages now live in the channel data buffer, readable via the shm fd */
-	*out_fd = ls_shm_fd;
-	*out_offset = ps_channel_data_offset((uint32) ls_channel);
+	/* Expose the fetched pages through this backend's private memfd buffer so
+	 * PG's pgaio_io_start_readv() completion machinery runs verbatim with zero
+	 * cross-process shared memory. */
+	ls_ensure_readbuf();
+	memcpy(ls_readbuf, ch->data, (size_t) nblocks * BLCKSZ);
+	*out_fd = ls_readbuf_fd;
+	*out_offset = 0;
 	return true;
 }
 
@@ -1296,7 +1127,7 @@ pagestore_localsvc_wal_base_read(const PageStoreRelKey *key,
 	PsChannel *ch = ls_chan_for_key_stamped(key);
 	uint8 status;
 
-	if ((((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_WAL_BASE) == 0)
+	if ((ls_client.frontend_capabilities & PS_FRONTEND_CAP_WAL_BASE) == 0)
 		return -2;
 	ch->opcode = PS_OP_WAL_BASE_READ;
 	ch->blocknum = blocknum;
@@ -1326,7 +1157,7 @@ pagestore_localsvc_wal_base_state(const PageStoreRelKey *key,
 	PsChannel *ch = ls_chan_for_key_stamped(key);
 	uint8 status;
 
-	if ((((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_WAL_BASE_STATE) == 0)
+	if ((ls_client.frontend_capabilities & PS_FRONTEND_CAP_WAL_BASE_STATE) == 0)
 		return -2;
 	ch->opcode = PS_OP_WAL_BASE_STATE;
 	ch->blocknum = blocknum;
@@ -1352,7 +1183,7 @@ void
 pagestore_localsvc_require_branch_seq(void)
 {
 	(void) ls_chan();
-	if ((((PsShmHeader *) ls_shm)->frontend_capabilities &
+	if ((ls_client.frontend_capabilities &
 		 PS_FRONTEND_CAP_BRANCH_SEQ) == 0)
 		ereport(ERROR, (errmsg("pagestore daemon does not support safe branch sequence caps")));
 }
@@ -1436,32 +1267,29 @@ pagestore_localsvc_store_sync_timeout(int timeout_ms)
 	ls_exec_timeout(ch, timeout_ms);
 }
 
-/* Publish the nonblocking side of a checkpoint admission gate.  The control
- * hook calls this in a critical section, so attachment must already exist and
- * failure merely means that this control image cannot publish a fence. */
+/* Publish the nonblocking side of a checkpoint admission gate over the
+ * connection-scoped cpgd protocol (stack-only POSIX socket I/O, no palloc or
+ * ereport, safe inside START_CRIT_SECTION). */
 bool
 pagestore_localsvc_admission_fence_begin(uint64 redo_lsn, uint64 *token)
 {
-	PsShmHeader *hdr;
-	uint64		epoch;
+	int			acquired = 0;
+	uint64_t	epoch = 0;
 
 	*token = 0;
-	/* PITR promotion can checkpoint below the store branch cut.  Such a
-	 * checkpoint still needs its writer CONTROL mirror, but cannot name a
-	 * reader view of the retained ancestry.  Avoid opening a gate that the
-	 * atomic barrier must reject.  This cache requires no IPC in the hook's
-	 * critical section and was populated by startup manifest validation. */
 	if (localsvc_timeline > 0 && localsvc_timeline < LS_MAX_TIMELINES &&
 		redo_lsn < localsvc_checkpoint_floor[localsvc_timeline])
 		return false;
-	if (ls_shm == NULL)
+	if (ls_client.fd < 0 || ls_attach_pid != getpid())
 		return false;
-	hdr = (PsShmHeader *) ls_shm;
-	if (!ps_cas(&hdr->admission_fence_owner, 0, (uint32) MyProcPid))
+	if (cpgd_client_fence_begin(&ls_client, redo_lsn, &acquired, &epoch,
+								500, NULL, NULL) != 0)
+	{
+		cpgd_client_close(&ls_client);
 		return false;
-	epoch = ps_fetch_add_u64(&hdr->admission_fence_epoch, 1) + 1;
-	ps_store_release_u64(&hdr->admission_pending_lsn, redo_lsn);
-	ps_store_release_u64(&hdr->admission_pending_epoch, epoch);
+	}
+	if (!acquired || epoch == 0)
+		return false;
 	*token = epoch;
 	return true;
 }
@@ -1469,13 +1297,17 @@ pagestore_localsvc_admission_fence_begin(uint64 redo_lsn, uint64 *token)
 bool
 pagestore_localsvc_admission_fence_active(uint64 token)
 {
-	PsShmHeader *hdr;
+	int			active = 0;
 
-	if (token == 0 || ls_shm == NULL)
+	if (token == 0 || ls_client.fd < 0 || ls_attach_pid != getpid())
 		return false;
-	hdr = (PsShmHeader *) ls_shm;
-	return ps_load_acquire_u64(&hdr->admission_pending_epoch) == token &&
-		ps_load_acquire(&hdr->admission_fence_owner) == (uint32) MyProcPid;
+	if (cpgd_client_fence_active(&ls_client, token, &active,
+								 500, NULL, NULL) != 0)
+	{
+		cpgd_client_close(&ls_client);
+		return false;
+	}
+	return active != 0;
 }
 
 uint64
@@ -1487,7 +1319,7 @@ pagestore_localsvc_admission_barrier_timeout(uint64 lsn, int timeout_ms,
 												   (uint32) localsvc_timeline);
 
 	ch->key.klass = PS_KLASS_CONTROL;
-	if ((((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_ATOMIC_PINS) == 0)
+	if ((ls_client.frontend_capabilities & PS_FRONTEND_CAP_ATOMIC_PINS) == 0)
 		ereport(ERROR, (errmsg("pagestore daemon lacks atomic pin capability")));
 	ch->opcode = PS_OP_ADMISSION_BARRIER;
 	ch->req_lsn = lsn;
@@ -1512,16 +1344,13 @@ pagestore_localsvc_admission_barrier_timeout(uint64 lsn, int timeout_ms,
 void
 pagestore_localsvc_admission_fence_end(uint64 token)
 {
-	PsShmHeader *hdr;
+	int			released = 0;
 
-	if (token == 0 || ls_shm == NULL)
+	if (token == 0 || ls_client.fd < 0 || ls_attach_pid != getpid())
 		return;
-	hdr = (PsShmHeader *) ls_shm;
-	if (ps_load_acquire(&hdr->admission_fence_owner) != (uint32) MyProcPid ||
-		!ps_cas_u64(&hdr->admission_pending_epoch, token, 0))
-		return;
-	ps_store_release_u64(&hdr->admission_pending_lsn, 0);
-	ps_store_release(&hdr->admission_fence_owner, 0);
+	if (cpgd_client_fence_end(&ls_client, token, &released,
+							  500, NULL, NULL) != 0)
+		cpgd_client_close(&ls_client);
 }
 
 /*
@@ -1577,7 +1406,7 @@ pagestore_localsvc_retention_set_timeout(uint32 timeline, uint32 owner_kind,
 		return PS_STATUS_ERROR;
 	ch = ls_chan_for_key_klass_stamped(&key, PS_KLASS_CONTROL, timeline);
 	ch->key.klass = PS_KLASS_CONTROL;
-	if ((((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_ATOMIC_PINS) == 0)
+	if ((ls_client.frontend_capabilities & PS_FRONTEND_CAP_ATOMIC_PINS) == 0)
 		return PS_STATUS_ERROR;
 	ch->opcode = PS_OP_RETENTION_PIN_SET;
 	ch->timeline = timeline;
@@ -1607,7 +1436,7 @@ pagestore_localsvc_retention_reserve_timeout(uint32 timeline,
 		return PS_STATUS_ERROR;
 	ch = ls_chan_for_key_klass_stamped(&key, PS_KLASS_CONTROL, timeline);
 	ch->key.klass = PS_KLASS_CONTROL;
-	if ((((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_ATOMIC_PINS) == 0)
+	if ((ls_client.frontend_capabilities & PS_FRONTEND_CAP_ATOMIC_PINS) == 0)
 		return PS_STATUS_ERROR;
 	ch->opcode = PS_OP_RETENTION_PIN_RESERVE;
 	ch->timeline = timeline;
@@ -1839,7 +1668,7 @@ void
 pagestore_localsvc_require_reusable_base(void)
 {
 	pagestore_localsvc_require_branch_seq();
-	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_REUSE_BASE))
+	if (!(ls_client.frontend_capabilities & PS_FRONTEND_CAP_REUSE_BASE))
 		ereport(ERROR, (errmsg("pagestore daemon does not support reusable branch bases")));
 }
 
@@ -1852,7 +1681,7 @@ pagestore_localsvc_share_wal(uint32 child, uint32 parent, uint64 fork,
 
 	if (localsvc_read_lsn != 0)
 		ls_reject_pinned_write("branch WAL sharing");
-	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_SHARED_WAL))
+	if (!(ls_client.frontend_capabilities & PS_FRONTEND_CAP_SHARED_WAL))
 		ereport(ERROR, (errmsg("pagestore daemon does not support shared branch WAL")));
 	ch->opcode = PS_OP_CREATE_BRANCH;
 	ch->is_redo = PS_BRANCH_SHARE_WAL;
@@ -2126,8 +1955,7 @@ pagestore_localsvc_walidx_add_batch(const PageStoreWalIndexEntry *entries,
 		}
 		if (count == 0)
 			continue;
-		ls_claim_channel(shard);
-		ch = ps_channel(ls_shm, ls_channel);
+		ch = ls_chan();
 		ch->key = wire[0].key;
 		ch->timeline = (uint32) localsvc_timeline;
 		ch->opcode = PS_OP_WAL_INDEX_ADD_BATCH;
@@ -2251,7 +2079,7 @@ pagestore_localsvc_wal_time_status(PsWalTimePoint *point, uint64 *shipped, uint6
 	PsChannel  *ch = ls_chan();
 	uint64		system_id = point->system_id;
 
-	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_WAL_TIME_STATUS))
+	if (!(ls_client.frontend_capabilities & PS_FRONTEND_CAP_WAL_TIME_STATUS))
 		return false;
 	ch->opcode = PS_OP_WAL_TIME_STATUS;
 	ch->timeline = (uint32) localsvc_timeline;
@@ -2286,7 +2114,7 @@ pagestore_localsvc_wal_time_point(PsWalTimePoint *point, PsOpcode op)
 	uint32		cap = op == PS_OP_WAL_TIME_LOOKUP || op == PS_OP_WAL_TIME_ADD ?
 		PS_FRONTEND_CAP_WAL_TIME_INDEX : PS_FRONTEND_CAP_WAL_TIME_ARCHIVE;
 
-	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & cap))
+	if (!(ls_client.frontend_capabilities & cap))
 		return false;
 	ch->opcode = op;
 	ch->timeline = (uint32) localsvc_timeline;
@@ -2338,7 +2166,7 @@ pagestore_localsvc_archive_progress_call(uint32 timeline, uint64 incarnation,
 	{
 		/* Background workers may make this their first localsvc operation. */
 		ls_attach();
-		if ((((PsShmHeader *) ls_shm)->frontend_capabilities & capability) != 0)
+		if ((ls_client.frontend_capabilities & capability) != 0)
 		{
 			ch = ls_chan_for_key_klass_stamped(&key, PS_KLASS_CONTROL, timeline);
 			ch->key.klass = PS_KLASS_CONTROL;
@@ -2549,7 +2377,7 @@ pagestore_localsvc_branch_is_finite(uint32 timeline, uint64 incarnation)
 {
 	PsChannel  *ch = ls_chan();
 
-	if ((((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_BRANCH_SEQ) == 0)
+	if ((ls_client.frontend_capabilities & PS_FRONTEND_CAP_BRANCH_SEQ) == 0)
 		return false;
 	ch->opcode = PS_OP_TIMELINE_INFO;
 	ch->timeline = timeline;
@@ -2596,7 +2424,7 @@ pagestore_localsvc_retire_history(uint32 timeline, uint64 incarnation,
 {
 	PsChannel  *ch = ls_chan();
 
-	if (!(((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_RETIRE_HISTORY))
+	if (!(ls_client.frontend_capabilities & PS_FRONTEND_CAP_RETIRE_HISTORY))
 		ereport(ERROR, (errmsg("pagestore daemon does not support history retirement")));
 	ch->opcode = PS_OP_BEGIN_DELETE;
 	ch->is_redo = PS_RETIRE_HISTORY;
@@ -2770,7 +2598,7 @@ pagestore_localsvc_artifact_begin(uint32 klass, const PageStoreRelKey *key,
 {
 	PsChannel  *ch = ls_artifact_channel(klass, key, version);
 
-	if ((((PsShmHeader *) ls_shm)->frontend_capabilities & PS_FRONTEND_CAP_ATOMIC_PINS) == 0)
+	if ((ls_client.frontend_capabilities & PS_FRONTEND_CAP_ATOMIC_PINS) == 0)
 		ereport(ERROR, (errmsg("pagestore daemon lacks capped artifact capability")));
 	ch->opcode = PS_OP_ARTIFACT_BEGIN;
 	ch->is_redo = PS_ARTIFACT_BEGIN_CAPPED_READ;
@@ -2947,8 +2775,17 @@ pagestore_localsvc_obj_read_capped_timeout(uint32 klass, const PageStoreRelKey *
 void
 pagestore_localsvc_init(void)
 {
+	DefineCustomStringVariable("pagestore.endpoint",
+							   "Endpoint of the cpgd daemon (unix:///path, /path, or tcp://host:port).",
+							   NULL,
+							   &localsvc_endpoint,
+							   "",
+							   PGC_POSTMASTER,
+							   0,
+							   NULL, NULL, NULL);
+
 	DefineCustomStringVariable("pagestore.localsvc_shm",
-							   "Name of the POSIX shared-memory object shared with the pagestore daemon.",
+							   "Deprecated alias for pagestore.endpoint (mapped to a local cpgd UDS socket).",
 							   NULL,
 							   &localsvc_shm_name,
 							   "/pagestore",

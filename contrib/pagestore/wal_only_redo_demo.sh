@@ -18,13 +18,17 @@ BUILD=$(CDPATH= cd -- "$BUILD" && pwd) || {
 	echo "FAIL - cannot resolve build directory: $BUILD"
 	exit 1
 }
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=cpgd_env.sh
+. "$SCRIPT_DIR/cpgd_env.sh"
 PGCTL=$(find "$BUILD/tmp_install" -path '*/bin/pg_ctl' -type f 2>/dev/null | head -1)
 [ -z "$PGCTL" ] && { echo "FAIL - no tmp_install"; exit 1; }
 BIN=$(dirname "$PGCTL")
 ROOT=$(dirname "$BIN")
 export LD_LIBRARY_PATH="$ROOT/lib:$ROOT/lib64"
-DAEMON="$BUILD/contrib/pagestore/pagestore_daemon"
-IMPORT="$BUILD/contrib/pagestore/pagestore_import"
+DAEMON=$(cpgd_find_bin cpgd)
+IMPORT=$(cpgd_find_bin cpgd_import)
+INSPECT=$(cpgd_find_bin cpgd_inspect)
 WALRESTORE="$BUILD/contrib/pagestore/pagestore_walrestore"
 
 D=$(mktemp -d)/pgdata
@@ -37,36 +41,35 @@ cleanup() {
 	"$BIN/pg_ctl" -D "$D" -m immediate -w stop >/dev/null 2>&1 || true
 	[ -n "${DPID:-}" ] && kill "$DPID" 2>/dev/null || true
 	rm -rf "$(dirname "$D")" "$(dirname "$S")"
-	rm -f "/dev/shm$SHM"
+	cpgd_cleanup_endpoint "$SHM"
 }
 trap cleanup EXIT
 
 mkdir -p "$S"
 "$BIN/initdb" -D "$D" -U postgres -A trust >/dev/null 2>&1
-"$DAEMON" --shm "$SHM" --store "$S" >/dev/null 2>&1 &
+"$DAEMON" --endpoint "$SHM" --store "$S" >/dev/null 2>&1 &
 DPID=$!
 # Wait for the daemon's READY handshake instead of a fixed delay: an import
 # that races a slow start fails, and the compute then boots over an empty
 # store ("role "postgres" does not exist").
-INSPECT="$BUILD/contrib/pagestore/pagestore_inspect"
 daemon_ready=no
 for _ in $(seq 1 600); do
 	kill -0 "$DPID" 2>/dev/null || break
-	if "$INSPECT" --shm "$SHM" health >/dev/null 2>&1; then
+	if "$INSPECT" --endpoint "$SHM" health >/dev/null 2>&1; then
 		daemon_ready=yes
 		break
 	fi
 	sleep 0.05
 done
 [ "$daemon_ready" = yes ] || { echo "FAIL - pagestore daemon did not become ready"; exit 1; }
-"$IMPORT" --shm "$SHM" --pgdata "$D" >/dev/null 2>&1 ||
+"$IMPORT" --endpoint "$SHM" --pgdata "$D" >/dev/null 2>&1 ||
 	{ echo "FAIL - could not import the base cluster"; exit 1; }   # base = empty cluster
 
 # writer: WAL-only.  route_all OFF -> relation pages stay local, only WAL ships.
 cat >> "$D/postgresql.conf" <<EOF
 shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = '$SHM'
+pagestore.endpoint = '$SHM'
 pagestore.route_all = off
 io_method = sync
 recovery_prefetch = try
@@ -125,7 +128,7 @@ rm -f "$D/$relfile"*
 # redo worker: now route relations to the store and recover from shipped WAL.
 sed -i 's/^pagestore.route_all = off/pagestore.route_all = on/' "$D/postgresql.conf"
 touch "$D/recovery.signal"
-echo "restore_command = '$WALRESTORE --shm $SHM --timeline 0 --incarnation 1 --segsize 16777216 %f %p'" >> "$D/postgresql.conf"
+echo "restore_command = '$WALRESTORE --endpoint $SHM --timeline 0 --incarnation 1 --segsize 16777216 %f %p'" >> "$D/postgresql.conf"
 rm -f "$D"/pg_wal/0000000*
 
 if "$BIN/pg_ctl" -D "$D" -l "$D/r.log" -w start >/dev/null 2>&1; then

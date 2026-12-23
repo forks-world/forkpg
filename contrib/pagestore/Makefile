@@ -15,6 +15,8 @@ OBJS = \
 	$(WIN32RES) \
 	backend_localsvc.o \
 	backend_passthrough.o \
+	cpgd_client.o \
+	cpgd_wire.o \
 	pagestore.o \
 	pagestore_control.o \
 	pagestore_fault.o \
@@ -22,10 +24,9 @@ OBJS = \
 	walredo_client.o
 PGFILEDESC = "pagestore - pluggable storage backend smgr shim"
 
-# NB: the standalone pagestore_daemon and pagestore_inspect executables and the
-# materializer supervisor are built/installed via meson (see meson.build).
-# Under the PGXS/make path build the C executables manually:
-#   cc -O2 -o pagestore_daemon pagestore_daemon.c
+# NB: the external cpgd storage daemon and CLI tools live in forks-world/cpgd.
+# PostgreSQL-side tools (pagestore_walrestore, pagestore_control_restore) and
+# scripts are built/installed via meson (see meson.build).
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

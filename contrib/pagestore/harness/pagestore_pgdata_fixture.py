@@ -183,12 +183,29 @@ def check_identity_record(identity: dict[str, Any]) -> None:
 
 # ---- a scratch cluster with the extension loaded -----------------------------
 
+def resolve_cpgd_binary(explicit: Path | None, format_tool: Path, build: Path,
+                        cpgd_name: str, legacy_name: str) -> Path:
+    if explicit is not None:
+        return explicit
+    for candidate in (
+        format_tool.parent / cpgd_name,
+        Path(os.environ["CPGD_BIN_DIR"]) / cpgd_name if os.environ.get("CPGD_BIN_DIR") else None,
+        build / "contrib" / "pagestore" / legacy_name,
+    ):
+        if candidate is not None and candidate.is_file():
+            return candidate
+    found = shutil.which(cpgd_name)
+    if found:
+        return Path(found)
+    raise FixtureError(f"could not locate {cpgd_name}; pass --daemon-binary/--inspect-binary or set CPGD_BIN_DIR")
+
+
 class Cluster:
     """A throwaway cluster with the pagestore extension loaded against an
     empty page store of its own: the artifact loaders read files, but the
     extension binds its timeline to a daemon at startup."""
 
-    def __init__(self, build: Path, root: Path):
+    def __init__(self, build: Path, root: Path, daemon_binary: Path, inspect_binary: Path):
         pgctl = next(build.joinpath("tmp_install").rglob("bin/pg_ctl"), None)
         if pgctl is None:
             raise FixtureError(f"no tmp_install under {build} (run: meson test -C {build} --suite setup)")
@@ -202,9 +219,8 @@ class Cluster:
         self.env["LD_LIBRARY_PATH"] = f"{prefix / 'lib'}:{prefix / 'lib64'}"
         self.env["PGCTLTIMEOUT"] = os.environ.get("PGCTLTIMEOUT", "180")
         self.port = 5433
-        tools = build / "contrib" / "pagestore"
         self.shm = f"/pspgdata_{os.getpid()}"
-        self.daemon = Daemon(tools / "pagestore_daemon", tools / "pagestore_inspect",
+        self.daemon = Daemon(daemon_binary, inspect_binary,
                              root / "store", self.shm, root / "daemon.log")
 
     def start(self) -> None:
@@ -219,7 +235,7 @@ class Cluster:
             conf.write(
                 "shared_preload_libraries = 'pagestore'\n"
                 "pagestore.backend = 'localsvc'\n"
-                f"pagestore.localsvc_shm = '{self.shm}'\n"
+                f"pagestore.endpoint = '{self.shm}'\n"
                 "listen_addresses = ''\n"
                 f"unix_socket_directories = '{self.sock}'\n"
                 f"port = {self.port}\n"
@@ -588,7 +604,11 @@ def check_one(args: argparse.Namespace, fixture: Path) -> int | None:
     with tempfile.TemporaryDirectory(prefix="pagestore-pgdata-check-") as temp:
         root = Path(temp)
         (root / "expected-format.json").write_text(json.dumps(expected), encoding="utf-8")
-        cluster = Cluster(args.build, root / "cluster")
+        daemon_bin = resolve_cpgd_binary(args.daemon_binary, args.format_tool, args.build,
+                                         "cpgd", "pagestore_daemon")
+        inspect_bin = resolve_cpgd_binary(args.inspect_binary, args.format_tool, args.build,
+                                          "cpgd_inspect", "pagestore_inspect")
+        cluster = Cluster(args.build, root / "cluster", daemon_bin, inspect_bin)
         (root / "cluster").mkdir()
         try:
             cluster.start()
@@ -656,6 +676,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source", type=Path, metavar="CAPTURE_DIR",
                         help="the artifacts integration_test.sh captured, with identity.json")
     parser.add_argument("--format-tool", type=Path, required=True)
+    parser.add_argument("--daemon-binary", type=Path,
+                        help="path to cpgd binary (defaults to sibling of --format-tool or CPGD_BIN_DIR)")
+    parser.add_argument("--inspect-binary", type=Path,
+                        help="path to cpgd_inspect binary (defaults to sibling of --format-tool or CPGD_BIN_DIR)")
     parser.add_argument("--build", type=Path,
                         help="a meson build directory with tmp_install; without it only "
                              "the identities are checked")
@@ -679,7 +703,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.capture_source is not None and args.capture is None:
         parser.error("--capture-source requires --capture")
-    for name in ("format_tool", "build", "source", "capture", "keep_failures",
+    for name in ("format_tool", "daemon_binary", "inspect_binary", "build", "source",
+                 "capture", "keep_failures",
                  "postgres_payload_identity", "postgres_payload_identity_tool"):
         if getattr(args, name) is not None:
             setattr(args, name, getattr(args, name).resolve())

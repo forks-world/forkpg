@@ -1032,7 +1032,8 @@ class BranchPreparer:
     def check_online_source(self) -> None:
         # Only the paused recovery worker may publish relation versions.
         # The writer can advance its private buffers and archive WAL throughout.
-        identity = ("current_setting('pagestore.localsvc_shm'), "
+        identity = ("COALESCE(NULLIF(current_setting('pagestore.endpoint', true), ''), "
+                    "current_setting('pagestore.localsvc_shm')), "
                     "(pg_control_system()).system_identifier")
         writer = self.writer_sql(
             f"SELECT {identity} WHERE NOT pg_is_in_recovery()"
@@ -2335,7 +2336,8 @@ class OnlineCompute:
         self.base.validate_completed_materialization(receipt["fork_lsn"])
         settings = json.loads(last_output_line(self.base.writer_sql(
             """SELECT json_build_object(
-                'shm', current_setting('pagestore.localsvc_shm'),
+                'shm', COALESCE(NULLIF(current_setting('pagestore.endpoint', true), ''),
+                                current_setting('pagestore.localsvc_shm')),
                 'system_id', (pg_control_system()).system_identifier::text,
                 'segsize', pg_size_bytes(current_setting('wal_segment_size')),
                 'track_commit_timestamp', current_setting('track_commit_timestamp'),
@@ -2345,7 +2347,8 @@ class OnlineCompute:
                 'max_locks_per_transaction', current_setting('max_locks_per_transaction')::integer)
                WHERE NOT pg_is_in_recovery() AND current_setting('data_directory') = """
             + sql_literal(str(self.config.writer_data_dir)))))
-        if (not re.fullmatch(r"/[A-Za-z0-9_.-]+", settings["shm"])
+        if (not re.fullmatch(r"(?:unix://|tcp://)?[A-Za-z0-9_.:/-]+", settings["shm"])
+                or not (settings["shm"].startswith("/") or settings["shm"].startswith("unix://") or settings["shm"].startswith("tcp://"))
                 or not settings["system_id"].isdigit()
                 or settings["track_commit_timestamp"] not in ("on", "off")
                 or parse_lsn(receipt["fork_lsn"]) % settings["segsize"]):
@@ -2382,7 +2385,7 @@ class OnlineCompute:
             conf.write(f"""
 shared_preload_libraries = 'pagestore'
 pagestore.backend = 'localsvc'
-pagestore.localsvc_shm = '{settings["shm"]}'
+pagestore.endpoint = '{settings["shm"]}'
 pagestore.route_all = on
 pagestore.timeline = {cfg.new_timeline}
 pagestore.walredo_datadir = '{self.root / "scratch"}'
